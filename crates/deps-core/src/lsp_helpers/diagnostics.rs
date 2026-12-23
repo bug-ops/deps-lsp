@@ -3030,16 +3030,20 @@ fn held_message<F: DependencyFormatter>(
         newest,
     ) {
         HeldOutcome::Silent => None,
-        HeldOutcome::ReportLatest => Some(format!(
-            "{}: {latest} ({latest_clause})",
-            notice_for(&package_versions.latest)
+        HeldOutcome::ReportLatest => Some(naming_declared_path(
+            ctx,
+            &package_versions.latest,
+            format!(
+                "{}: {latest} ({latest_clause})",
+                notice_for(&package_versions.latest)
+            ),
         )),
         HeldOutcome::Name {
             version,
             unverified,
         } => {
             let notice = notice_for(version);
-            let version = sanitize_and_truncate_for_diagnostic(
+            let shown = sanitize_and_truncate_for_diagnostic(
                 version.as_str(),
                 MAX_VERSION_DIAGNOSTIC_CHARS,
             );
@@ -3048,10 +3052,30 @@ fn held_message<F: DependencyFormatter>(
             } else {
                 ""
             };
-            Some(format!(
-                "{notice}: {version} ({latest} {latest_clause_after_version}){suffix}"
+            // ASSUMPTION: "it declares" refers to the version recommended here, not the held latest.
+            Some(naming_declared_path(
+                ctx,
+                version,
+                format!("{notice}: {shown} ({latest} {latest_clause_after_version}){suffix}"),
             ))
         }
+    }
+}
+
+/// Ends `message`, which recommends `version`, with the other module path that version
+/// declares, when one is known (#2618).
+fn naming_declared_path<F: DependencyFormatter>(
+    ctx: &RuleContext<'_, F>,
+    version: &ConcreteVersion,
+    message: String,
+) -> String {
+    match ctx.formatter.declared_path_at(ctx.dep, version) {
+        Some(path) => {
+            let path =
+                sanitize_and_truncate_for_diagnostic(path.as_str(), MAX_DIAGNOSTIC_NAME_CHARS);
+            format!("{message}; it declares module path {path}")
+        }
+        None => message,
     }
 }
 
@@ -3135,7 +3159,11 @@ fn apply_outdated_rule<F: DependencyFormatter>(
         }
         LatestVerdict::Unverified => (
             DiagnosticKind::Outdated,
-            format!("{notice}: {latest} (not yet verified against OSV)"),
+            naming_declared_path(
+                ctx,
+                &package_versions.latest,
+                format!("{notice}: {latest} (not yet verified against OSV)"),
+            ),
             ctx.severities.outdated,
         ),
         // Issue #1517 AC7: a confirmed-unsafe version never also reads as a benign "recently
@@ -3188,7 +3216,11 @@ fn apply_outdated_rule<F: DependencyFormatter>(
                     )
                 }
                 CooldownDisposition::Cleared | CooldownDisposition::NotEvaluated => {
-                    Some(format!("{notice}: {latest}"))
+                    Some(naming_declared_path(
+                        ctx,
+                        &package_versions.latest,
+                        format!("{notice}: {latest}"),
+                    ))
                 }
             };
             let Some(message) = message else {

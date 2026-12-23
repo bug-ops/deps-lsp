@@ -21,3 +21,9 @@ mod github;
 mod go_resolve;
 #[cfg(feature = "test-util")]
 mod library_docs;
+#[cfg(feature = "test-util")]
+mod nuget_latest;
+#[cfg(feature = "test-util")]
+mod routing_batch;
+#[cfg(feature = "test-util")]
+mod routing_holdout;

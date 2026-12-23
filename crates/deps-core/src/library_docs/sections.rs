@@ -161,10 +161,7 @@ pub fn render(docs: &ReleaseDocs, section: Option<SectionId>) -> Result<Rendered
             rendered.emptied = clean.text().is_empty();
             chunks(clean.text(), *format)
         }
-        Readme::NotPublished
-        | Readme::LinksOnly
-        | Readme::Unsupported
-        | Readme::OmittedForBudget => Vec::new(),
+        Readme::NotPublished | Readme::LinksOnly | Readme::Unsupported => Vec::new(),
     };
     rendered.sections_total = chunks.len();
     let start = section.unwrap_or(SectionId::FIRST).get() as usize - 1;

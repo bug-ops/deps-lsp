@@ -41,6 +41,7 @@ pub struct ComposerEcosystem {
     /// `deps_engine::setup::register_ecosystems` can share the same handle `deps-lsp`'s own
     /// in-use-version resolution reads, instead of each parsing `composer.lock` independently.
     lockfile_cache: Arc<deps_core::lockfile::LockFileCache>,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl ComposerEcosystem {
@@ -52,6 +53,7 @@ impl ComposerEcosystem {
             registry: Arc::new(PackagistRegistry::new(cache)),
             formatter: ComposerFormatter,
             lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
     }
 
@@ -69,7 +71,19 @@ impl ComposerEcosystem {
             registry: Arc::new(PackagistRegistry::new(cache)),
             formatter: ComposerFormatter,
             lockfile_cache,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 }
 
@@ -150,8 +164,18 @@ impl TypedEcosystem for ComposerEcosystem {
         uri: &'a url::Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<ComposerParseResult>> {
         Box::pin(async move {
-            crate::parser::parse_composer_json_with_lockfile(content, uri, &self.lockfile_cache)
-                .await
+            let mut result = crate::parser::parse_composer_json_with_lockfile(
+                content,
+                uri,
+                &self.lockfile_cache,
+            )
+            .await?;
+            self.operator_routes.apply(
+                deps_core::EcosystemId::Composer,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+            );
+            Ok(result)
         })
     }
 
@@ -754,6 +778,7 @@ mod tests {
                 )),
                 formatter: ComposerFormatter,
                 lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
+                operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
             };
             let uri = deps_core::test_util::test_uri("/test/composer.json");
             let content = r#"{"require": {"monolog/monolog": "!=2.0"}}"#;
@@ -804,6 +829,7 @@ mod tests {
                     )),
                     formatter: ComposerFormatter,
                     lockfile_cache: Arc::new(deps_core::lockfile::LockFileCache::new()),
+                    operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
                 }
             }
 

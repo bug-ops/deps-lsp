@@ -111,8 +111,6 @@ pub enum Readme {
     LinksOnly,
     /// There is no documentation source for this ecosystem.
     Unsupported,
-    /// The README exists but was not fetched, to keep within the request limit.
-    OmittedForBudget,
 }
 
 /// Unverified, publisher-supplied link strings.

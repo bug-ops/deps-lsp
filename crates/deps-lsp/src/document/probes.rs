@@ -17,7 +17,10 @@ use deps_core::lsp_helpers::{
     ProbePhase, ProbeReport, ProbeTarget, ProbeTargets, resolve_latest_status, resolve_scan_outcome,
 };
 use deps_core::osv::ScanOutcome;
-use deps_core::{ConcreteVersion, Ecosystem, EcosystemId, PackageKey, RefreshEvent, RefreshEvents};
+use deps_core::{
+    ConcreteVersion, Ecosystem, EcosystemId, FreshnessSettings, NetworkMode, PackageKey,
+    ParsedManifest, RefreshEvent, RefreshEvents, UpdateCandidate, VersionData,
+};
 use deps_engine::probe::{run_background_probes, run_target_probes};
 use tokio::sync::RwLock;
 use tower_lsp_server::Client;
@@ -191,32 +194,63 @@ pub(crate) fn collect_osv_fix_probe_targets(doc: &super::state::DocumentState) -
     targets
 }
 
+/// Collects the cached `latest` versions the "Update N outdated" lens would write, so a probe
+/// can tell an ecosystem about them before an action or the lens offers one (#2618).
+fn collect_latest_probe_targets(doc: &super::state::DocumentState) -> ProbeTargets {
+    let Some(manifest) = doc.manifest() else {
+        return ProbeTargets::default();
+    };
+    let versions = VersionData::new(&doc.signals.cached_versions, &doc.signals.resolved_versions);
+    let mut targets = ProbeTargets::default();
+    // No freshness hold or OSV verdict is applied: both change without a new probe pass, and a
+    // version they release must not be offered unprobed.
+    for candidate in
+        manifest.collect_update_candidates(&doc.content, versions, FreshnessSettings::Disabled)
+    {
+        if let UpdateCandidate::Planned(planned) = candidate {
+            targets.insert(ProbeTarget {
+                package: planned.key.normalized().clone(),
+                name_range: planned.name_range,
+                version: planned.target,
+            });
+        }
+    }
+    targets
+}
+
+/// [`run_target_probes`], skipped when there is nothing to check.
+async fn probe_targets(
+    manifest: &dyn ParsedManifest,
+    targets: &ProbeTargets,
+    network: NetworkMode,
+) -> ProbeReport {
+    if targets.is_empty() {
+        return ProbeReport::default();
+    }
+    run_target_probes(manifest, targets, network).await
+}
+
 /// One probe pass over the document's current parse result, if it is still open.
 async fn run_pass(state: &ServerState, uri: &Uri) {
-    let Some((manifest, osv_targets)) = state
+    let Some((manifest, osv_targets, latest_targets)) = state
         .with_document(uri, |doc| {
             let manifest = doc.manifest_arc()?;
             let osv_targets = collect_osv_fix_probe_targets(doc);
-            Some((manifest, osv_targets))
+            let latest_targets = collect_latest_probe_targets(doc);
+            Some((manifest, osv_targets, latest_targets))
         })
         .flatten()
     else {
         return;
     };
-    // Probe OSV fix targets before general PostFetch window probes so an anonymous
-    // rate-limit bucket (capacity 4) is never exhausted before verifying a security fix target.
-    let target_report = if osv_targets.is_empty() {
-        ProbeReport::default()
-    } else {
-        run_target_probes(manifest.as_ref(), &osv_targets, state.network_mode()).await
-    };
-    let report = run_background_probes(
-        manifest.as_ref(),
-        ProbePhase::PostFetch,
-        state.network_mode(),
-    )
-    .await;
-    let total = target_report.merge(report);
+    // The order spends an anonymous rate-limit bucket (capacity 4) on security fix targets
+    // first, then on the post-fetch window probes (SHA pins), and on `latest` targets last.
+    let network = state.network_mode();
+    let osv_report = probe_targets(manifest.as_ref(), &osv_targets, network).await;
+    let window_report =
+        run_background_probes(manifest.as_ref(), ProbePhase::PostFetch, network).await;
+    let latest_report = probe_targets(manifest.as_ref(), &latest_targets, network).await;
+    let total = osv_report.merge(window_report).merge(latest_report);
     tracing::debug!(
         issued = total.issued,
         skipped_over_budget = total.skipped_over_budget,
@@ -525,6 +559,190 @@ mod tests {
             )
             .collect();
         assert_eq!(collected, vec![&ConcreteVersion::new("1.2.0")]);
+    }
+
+    #[cfg(feature = "github-actions")]
+    mod targets {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use deps_core::ecosystem::BoxFuture;
+        use deps_core::osv::{
+            Advisory, Capped, DependencyVulnerabilities, OsvVersion, UpgradeStatus, VulnSeverity,
+        };
+        use deps_core::{
+            Dependency as _, EcosystemBase, Metadata, NormalizedName, PackageVersions, ParsedView,
+            Registry, TypedEcosystem, TypedParseResult as _,
+        };
+        use deps_github_actions::{
+            GithubActionsEcosystem, GithubActionsFormatter, GithubActionsParseResult,
+        };
+
+        use super::*;
+        use crate::document::DocumentState;
+
+        /// Records the probe passes it is asked for and answers none, so nothing leaves the
+        /// process.
+        struct Recording {
+            inner: GithubActionsEcosystem,
+            calls: Mutex<Vec<Call>>,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Call {
+            Window,
+            Targets(Vec<String>),
+        }
+
+        impl deps_core::ecosystem::private::Sealed for Recording {}
+
+        impl EcosystemBase for Recording {
+            fn ecosystem_id(&self) -> EcosystemId {
+                EcosystemId::GithubActions
+            }
+
+            fn display_name(&self) -> &'static str {
+                "recording"
+            }
+
+            fn manifest_filenames(&self) -> &[&'static str] {
+                &[]
+            }
+
+            fn registry(&self) -> Arc<dyn Registry> {
+                self.inner.registry()
+            }
+
+            fn completion_insert_text(&self, _metadata: &dyn Metadata) -> Option<String> {
+                None
+            }
+        }
+
+        impl TypedEcosystem for Recording {
+            type Parsed = GithubActionsParseResult;
+            type Formatter = GithubActionsFormatter;
+
+            fn own_formatter(&self) -> &GithubActionsFormatter {
+                self.inner.own_formatter()
+            }
+
+            fn parse<'a>(
+                &'a self,
+                content: &'a str,
+                uri: &'a url::Url,
+            ) -> BoxFuture<'a, deps_core::Result<GithubActionsParseResult>> {
+                self.inner.parse(content, uri)
+            }
+
+            fn probes<'a>(
+                &'a self,
+                _parsed: ParsedView<'a, GithubActionsParseResult>,
+                _phase: ProbePhase,
+            ) -> BoxFuture<'a, ProbeReport> {
+                self.calls.lock().unwrap().push(Call::Window);
+                Box::pin(async { ProbeReport::default() })
+            }
+
+            fn target_probes<'a>(
+                &'a self,
+                parsed: ParsedView<'a, GithubActionsParseResult>,
+                targets: &'a ProbeTargets,
+            ) -> BoxFuture<'a, ProbeReport> {
+                let versions = parsed
+                    .own_dependencies()
+                    .iter()
+                    .flat_map(|dep| {
+                        let package = NormalizedName::for_test(dep.name().as_str());
+                        targets
+                            .for_dependency(&package, &dep.name_range())
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                self.calls.lock().unwrap().push(Call::Targets(versions));
+                Box::pin(async { ProbeReport::default() })
+            }
+        }
+
+        async fn open(state: &ServerState) -> (Uri, Arc<Recording>) {
+            let url = deps_core::test_util::test_uri("/a/.github/workflows/a.yml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let ecosystem = Arc::new(Recording {
+                inner: GithubActionsEcosystem::new(Arc::new(deps_core::HttpCache::new())),
+                calls: Mutex::default(),
+            });
+            let content = "steps:\n  - uses: actions/checkout@v4.0.0\n";
+            let as_dyn: Arc<dyn Ecosystem> = ecosystem.clone();
+            let parse_result = deps_core::parse_manifest_blocking(&as_dyn, content, &url)
+                .await
+                .unwrap();
+            let mut doc = DocumentState::new_from_parse_result(
+                EcosystemId::GithubActions,
+                content.to_string(),
+                parse_result,
+            );
+            doc.update_cached_versions(HashMap::from([(
+                NormalizedName::for_test("actions/checkout"),
+                PackageVersions::new(
+                    ConcreteVersion::new("v5.0.0"),
+                    ["v5.0.0", "v4.2.0"].map(ConcreteVersion::new).into(),
+                ),
+            )]));
+            state.update_document(uri.clone(), doc);
+            (uri, ecosystem)
+        }
+
+        #[tokio::test]
+        async fn latest_targets_are_collected_without_vulnerabilities() {
+            let state = ServerState::new();
+            let (uri, _) = open(&state).await;
+
+            let doc = state.get_document(&uri).unwrap();
+            let dep_range = doc.manifest().unwrap().dependencies()[0].name_range();
+            let targets = collect_latest_probe_targets(&doc);
+
+            let versions: Vec<_> = targets
+                .for_dependency(&NormalizedName::for_test("actions/checkout"), &dep_range)
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(versions, ["v5.0.0"]);
+        }
+
+        #[tokio::test]
+        async fn a_pass_probes_osv_fix_then_window_then_latest() {
+            let state = ServerState::new();
+            let (uri, ecosystem) = open(&state).await;
+            let advisory = Advisory::new(
+                "GHSA-2618-0001-0001".to_string(),
+                "2025-01-01T00:00:00Z".to_string(),
+                VulnSeverity::High,
+            )
+            .unwrap()
+            .with_fixed_versions(vec![OsvVersion::new("4.2.0")]);
+            let dv = DependencyVulnerabilities::new(Capped::new(vec![Arc::new(advisory)], 1))
+                .with_fix_target_status(UpgradeStatus::CandidateClean {
+                    version: ConcreteVersion::new("4.2.0"),
+                });
+            state
+                .documents
+                .get_mut(&uri)
+                .unwrap()
+                .update_vulnerabilities(HashMap::from([(
+                    deps_core::test_util::vuln_key("actions/checkout"),
+                    ScanOutcome::Vulnerable(dv),
+                )]));
+
+            run_pass(&state, &uri).await;
+
+            assert_eq!(
+                *ecosystem.calls.lock().unwrap(),
+                [
+                    Call::Targets(vec!["4.2.0".to_string()]),
+                    Call::Window,
+                    Call::Targets(vec!["v5.0.0".to_string()]),
+                ]
+            );
+        }
     }
 
     #[cfg(feature = "github-actions")]

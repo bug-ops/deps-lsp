@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use deps_core::config_trust::OperatorPath;
 use deps_core::net_policy::MapEnv;
+use deps_core::operator_routing::{OperatorRoute, OperatorRouting};
 use deps_core::{EcosystemId, PackageName};
 use tempfile::TempDir;
 
 #[cfg(unix)]
 use super::ConfigFile;
-use super::{Routing, RoutingOracle, RoutingScope};
+use super::{OperatorConfig, Routing, RoutingOracle, RoutingScope};
 
 struct Fixture {
     workspace: TempDir,
@@ -1352,8 +1353,6 @@ fn an_apply_that_is_not_understood_keeps_names_private() {
         "apply to: [project], from: 'r.gradle'",
         "subprojects { p -> p.apply { from(corpScript) } }",
         "subprojects { p -> p.apply from: corpScript }",
-        // Looks like Kotlin's scope function, which cannot be told from a script's receiver.
-        "tasks.named('x').get().apply { from(sourceSets.main.output) }",
         "apply from: 'a.gradle' ?: y",
     ] {
         assert!(
@@ -1423,4 +1422,1234 @@ fn the_older_address_of_nuget_org_stays_public() {
         let fixture = Fixture::new().file("nuget.config", &config(&sources));
         assert!(!fixture.private(EcosystemId::NuGet, "A"), "{sources}");
     }
+}
+
+/// #2623: without a build script named, the included projects and their parents are judged.
+#[test]
+fn included_gradle_projects_are_judged_for_a_version_catalog() {
+    let private = "repositories { maven { url = uri(\"https://m.corp.invalid\") } }";
+    let catalog = "[libraries]\n";
+    let fixture = |settings: &str, script: &str| {
+        Fixture::new()
+            .file("settings.gradle", settings)
+            .file(script, private)
+            .file("gradle/libs.versions.toml", catalog)
+    };
+    for (settings, script) in [
+        ("include ':app'", "app/build.gradle"),
+        ("include(\":app\", \":lib\")", "lib/build.gradle.kts"),
+        ("include ':a:b'", "a/build.gradle"),
+        ("include ':a:b'", "a/b/build.gradle"),
+        (
+            "include ':app'\nproject(':app').projectDir = file('apps/x')",
+            "apps/x/build.gradle",
+        ),
+        ("include name", "app/build.gradle"),
+        ("include \":$name\"", "app/build.gradle"),
+        ("rootProject.buildFileName = 'x.gradle'", "app/build.gradle"),
+        (
+            "include ':app'\nproject(':app').projectDir = dir",
+            "other/build.gradle",
+        ),
+        ("apply from: 'modules.gradle'", "lib/build.gradle"),
+    ] {
+        let fixture = fixture(settings, script).file("modules.gradle", "include ':lib'");
+        assert!(
+            fixture.private(EcosystemId::Gradle, "a:b"),
+            "{settings} {script}"
+        );
+        assert!(
+            fixture.private_for(EcosystemId::Gradle, "a:b", "gradle/libs.versions.toml"),
+            "{settings} {script}"
+        );
+    }
+    for settings in [
+        "includeBuild 'app'",
+        "include ':lib'",
+        "include ':app'\nproject(':app').projectDir = file('apps/x')",
+    ] {
+        let fixture = fixture(settings, "app/build.gradle");
+        assert!(!fixture.private(EcosystemId::Gradle, "a:b"), "{settings}");
+    }
+}
+
+/// #2624: moving a subproject shadows no directory name, and a task's `apply` is a copy.
+#[test]
+fn gradle_moves_and_copy_specs_do_not_hide_applied_scripts() {
+    for (script, private) in [
+        ("project(':a').projectDir = file('x')", false),
+        ("project(':').projectDir = file('x')", true),
+        ("rootProject.projectDir = file('x')", true),
+        ("projectDir = file('x')", true),
+    ] {
+        let script = format!("{script}\napply from: \"$rootDir/r.gradle\"");
+        let fixture = Fixture::new()
+            .file("build.gradle", &script)
+            .file("r.gradle", "");
+        assert_eq!(
+            fixture.private(EcosystemId::Gradle, "a:b"),
+            private,
+            "{script}"
+        );
+    }
+    for (script, private) in [
+        (
+            "tasks.named<Jar>(\"jar\").get().apply { from(sources) }",
+            false,
+        ),
+        ("tasks.jar.apply { from(sources) }", false),
+        (
+            "tasks.named('x').get().apply { from(sourceSets.main.output) }",
+            false,
+        ),
+        ("tasks.first().project.apply { from(sources) }", true),
+        ("project.apply { from(sources) }", true),
+        ("apply { from(sources) }", true),
+    ] {
+        let fixture = Fixture::new().file("build.gradle.kts", script);
+        assert_eq!(
+            fixture.private(EcosystemId::Gradle, "a:b"),
+            private,
+            "{script}"
+        );
+    }
+}
+
+fn operator_verdict(fixture: &Fixture, ecosystem: EcosystemId, saved: bool) -> OperatorRoute {
+    let home = OperatorPath::for_test(fixture.home.path().to_path_buf());
+    OperatorConfig::new(Some(home), Arc::new(fixture.env.clone()))
+        .with_system_root(fixture.system.path().to_path_buf())
+        .judge(ecosystem, saved.then(|| fixture.workspace.path()))
+}
+
+/// #2614: settings that move nothing leave the parsers' registry dependencies alone.
+#[test]
+fn harmless_operator_settings_are_not_reported() {
+    use EcosystemId::{Bundler, Composer, Dart, Gradle, Maven, Pypi};
+    let cases = [
+        (
+            Pypi,
+            Fixture::new().var("PIP_INDEX_URL", "https://pypi.org/simple"),
+        ),
+        (
+            Pypi,
+            Fixture::new()
+                .var("PIP_CONSTRAINT", "pins.txt")
+                .file("pins.txt", "urllib3<3"),
+        ),
+        (Bundler, Fixture::new().var("BUNDLE_GEMFILE", "Gemfile")),
+        (
+            Bundler,
+            Fixture::new().home_file(".bundle/config", "BUNDLE_GEMFILE: Gemfile"),
+        ),
+        (Maven, Fixture::new().var("MAVEN_OPTS", "-Xss4m -server")),
+        (
+            Maven,
+            Fixture::new().var("MAVEN_ARGS", "-B -V -ntp --strict-checksums"),
+        ),
+        (
+            Dart,
+            Fixture::new().var("PUB_HOSTED_URL", "https://pub.dev/"),
+        ),
+        (
+            Composer,
+            Fixture::new().home_file(".composer/config.json", "{}"),
+        ),
+        (
+            Gradle,
+            Fixture::new().home_file(".gradle/init.gradle", "allprojects { }"),
+        ),
+    ];
+    for (ecosystem, fixture) in cases {
+        assert_eq!(
+            operator_verdict(&fixture, ecosystem, true),
+            OperatorRoute::Default,
+            "{ecosystem:?} {:?}",
+            fixture.env
+        );
+    }
+}
+
+/// #2614: a setting that moves a registry is named, without its value.
+#[test]
+fn operator_settings_that_reroute_are_named() {
+    use EcosystemId::{Bundler, Composer, Dart, Gradle, Maven, Pypi};
+    let url = "https://r.corp.invalid/x";
+    let mirror = format!(
+        "<settings><mirrors><mirror><mirrorOf>*</mirrorOf><url>{url}</url></mirror></mirrors></settings>"
+    );
+    let repository = format!("allprojects {{ repositories {{ maven {{ url '{url}' }} }} }}");
+    let cases = [
+        (
+            Pypi,
+            Fixture::new().var("PIP_INDEX_URL", url),
+            "PIP_INDEX_URL",
+        ),
+        (
+            Pypi,
+            Fixture::new().var("UV_CONSTRAINT", "nowhere.txt"),
+            "UV_CONSTRAINT",
+        ),
+        (
+            Pypi,
+            Fixture::new().home_file(".pip/pip.conf", "[global]\nconstraint = pins.txt"),
+            "a pip configuration file",
+        ),
+        (
+            Bundler,
+            Fixture::new().var("BUNDLE_MIRROR__ALL", url),
+            "BUNDLE_MIRROR__*",
+        ),
+        (
+            Dart,
+            Fixture::new().var("PUB_HOSTED_URL", url),
+            "PUB_HOSTED_URL",
+        ),
+        (
+            Composer,
+            Fixture::new().home_file(
+                ".composer/config.json",
+                &format!(r#"{{"repositories":[{{"type":"composer","url":"{url}"}}]}}"#),
+            ),
+            "a Composer configuration file",
+        ),
+        (
+            Maven,
+            Fixture::new().home_file(".m2/settings.xml", &mirror),
+            "a Maven settings file",
+        ),
+        (
+            Maven,
+            Fixture::new().var("MAVEN_ARGS", "-s corp.xml"),
+            "MAVEN_ARGS",
+        ),
+        (
+            Gradle,
+            Fixture::new().home_file(".gradle/init.gradle", &repository),
+            "a Gradle init script",
+        ),
+    ];
+    for (ecosystem, fixture, named) in cases {
+        for saved in [true, false] {
+            let OperatorRoute::NotPublic(setting) = operator_verdict(&fixture, ecosystem, saved)
+            else {
+                panic!("{ecosystem:?} {named}: public");
+            };
+            assert_eq!(setting.to_string(), named);
+        }
+    }
+}
+
+/// Unsaved text reads no project file.
+#[test]
+fn unsaved_text_is_not_judged_by_project_files() {
+    let fixture = Fixture::new()
+        .file("uv.toml", "index-url = \"https://r.corp.invalid/simple\"")
+        .file(
+            ".bundle/config",
+            "BUNDLE_MIRROR__ALL: \"https://r.corp.invalid\"",
+        );
+    for ecosystem in [EcosystemId::Pypi, EcosystemId::Bundler] {
+        assert_ne!(
+            operator_verdict(&fixture, ecosystem, true),
+            OperatorRoute::Default
+        );
+        assert_eq!(
+            operator_verdict(&fixture, ecosystem, false),
+            OperatorRoute::Default
+        );
+    }
+}
+
+/// #2626: a hooked import is followed, and what cannot be followed is private.
+#[cfg(feature = "nuget")]
+#[test]
+fn msbuild_import_hooks_are_followed() {
+    let hooked = |name: &str, value: &str| {
+        format!("<Project><PropertyGroup><{name}>{value}</{name}></PropertyGroup></Project>")
+    };
+    for (name, value) in [
+        ("DirectoryPackagesPropsPath", "eng/feeds.props"),
+        (
+            "customaftercsharpx",
+            "$(MSBuildProjectDirectory)/eng/feeds.props",
+        ),
+        ("CustomBeforeMicrosoftCommonProps", "$(SolutionDir)x.props"),
+        ("DirectoryBuildTargetsPath", "missing.targets"),
+    ] {
+        let project = hooked(name, value);
+        assert!(
+            private_with(
+                EcosystemId::NuGet,
+                "app.csproj",
+                &[("app.csproj", &project), ("eng/feeds.props", MOVED_PROPS)]
+            ),
+            "{name} {value}"
+        );
+    }
+    let project = hooked("DirectoryPackagesPropsPath", "eng/feeds.props");
+    assert!(!private_with(
+        EcosystemId::NuGet,
+        "app.csproj",
+        &[("app.csproj", &project), ("eng/feeds.props", PLAIN_PROPS)]
+    ));
+    for name in [
+        "DirectoryBuildPropsPath",
+        "CustomBeforeThing",
+        "vstoolspath",
+    ] {
+        let fixture = Fixture::new()
+            .var(name, "/opt/tools")
+            .file("app.csproj", PLAIN_PROPS);
+        assert!(
+            fixture.private_for(EcosystemId::NuGet, "Serilog", "app.csproj"),
+            "{name}"
+        );
+    }
+}
+
+/// #2624: an import whose file name takes a property judges every file it can mean.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_property_in_an_imported_file_name_judges_every_candidate() {
+    let project = |properties: &str| {
+        format!(
+            "<Project><PropertyGroup>{properties}</PropertyGroup>\
+             <Import Project=\"eng/$(Kind).targets\" /></Project>"
+        )
+    };
+    let private = |files: &[(&str, &str)]| private_with(EcosystemId::NuGet, "app.csproj", files);
+    let plain = project("<KIND>Library</KIND>");
+    let candidates = [
+        ("app.csproj", plain.as_str()),
+        ("eng/Library.targets", PLAIN_PROPS),
+    ];
+
+    assert!(!private(&candidates));
+    assert!(private(&[
+        candidates[0],
+        candidates[1],
+        ("eng/Feeds.TARGETS", MOVED_PROPS)
+    ]));
+    assert!(private(&[("app.csproj", &plain)]));
+    for moved in [
+        "<Kind>..\\feeds</Kind>",
+        "<KIND>sub/feeds</KIND>",
+        "<kind>$(Other)</kind>",
+    ] {
+        let project = project(moved);
+        assert!(
+            private(&[("app.csproj", &project), candidates[1]]),
+            "{moved}"
+        );
+    }
+    // Reassigned where only the computed import leads, in another letter case.
+    let reassigned = "<Project><PropertyGroup><kInD>Other</kInD></PropertyGroup></Project>";
+    assert!(private(&[
+        candidates[0],
+        ("eng/Library.targets", reassigned)
+    ]));
+    // Set outside the files.
+    assert!(private(&[
+        candidates[0],
+        candidates[1],
+        ("Directory.Build.rsp", "/p:kind=x")
+    ]));
+    let fixture = Fixture::new()
+        .var("KIND", "x")
+        .file("app.csproj", &plain)
+        .file("eng/Library.targets", PLAIN_PROPS);
+    assert!(fixture.private_for(EcosystemId::NuGet, "Serilog", "app.csproj"));
+    // A property from `Directory.Build.props` counts the same.
+    let props = "<Project><PropertyGroup><Kind>a/b</Kind></PropertyGroup></Project>";
+    let bare = project("");
+    assert!(private(&[
+        ("app.csproj", &bare),
+        candidates[1],
+        ("Directory.Build.props", props)
+    ]));
+}
+
+/// #2624: the directory functions and reserved directory properties are evaluated.
+#[cfg(feature = "nuget")]
+#[test]
+fn msbuild_directory_functions_are_evaluated() {
+    for import in [
+        "$(MSBuildProjectDirectory)\\eng\\f.props",
+        "$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), common.props))/eng/f.props",
+        "$([MSBuild]::GetPathOfFileAbove(common.props, $(MSBuildThisFileDirectory)))",
+        "$([MSBuild]::GetPathOfFileAbove('common.props'))",
+        "eng/$(MSBuildProjectName).props",
+    ] {
+        let project = format!("<Project><Import Project=\"{import}\" /></Project>");
+        let private = |content: &str| {
+            private_with(
+                EcosystemId::NuGet,
+                "app.csproj",
+                &[
+                    ("app.csproj", &project),
+                    ("common.props", content),
+                    ("eng/f.props", content),
+                    ("eng/app.props", content),
+                ],
+            )
+        };
+        assert!(!private(PLAIN_PROPS), "{import}");
+        assert!(private(MOVED_PROPS), "{import}");
+    }
+    let project =
+        "<Project><Import Project=\"$([MSBuild]::GetPathOfFileAbove(none.props))\" /></Project>";
+    assert!(private_with(
+        EcosystemId::NuGet,
+        "app.csproj",
+        &[("app.csproj", project)]
+    ));
+}
+
+/// A property nothing read here assigns can be a path the toolset or a command line sets.
+#[cfg(feature = "nuget")]
+#[test]
+fn an_unassigned_property_is_not_a_file_name() {
+    for import in [
+        "$(SolutionDir)feeds.props",
+        "$(MSBuildStartupDirectory)feeds.props",
+    ] {
+        let project = format!("<Project><Import Project=\"{import}\" /></Project>");
+        assert!(
+            private_with(
+                EcosystemId::NuGet,
+                "app.csproj",
+                &[("app.csproj", &project), ("web.feeds.props", PLAIN_PROPS)]
+            ),
+            "{import}"
+        );
+    }
+    let project = "<Project><Import Project=\"eng/$(Configuration).props\" /></Project>";
+    assert!(!private_with(
+        EcosystemId::NuGet,
+        "app.csproj",
+        &[("app.csproj", project), ("eng/Debug.props", PLAIN_PROPS)]
+    ));
+}
+
+/// Every property the SDK, `NuGet` and the language targets import, however it is set.
+#[cfg(feature = "nuget")]
+#[test]
+fn every_import_hook_of_the_sdk_is_judged() {
+    for name in [
+        "NuGetPropsFile",
+        "NuGetRestoreTargets",
+        "AlternateCommonProps",
+        "AfterMicrosoftNETSdkProps",
+        "BeforeMicrosoftNETSdkTargets",
+        "AfterMicrosoftNETSdkTargets",
+        "BeforeTargetFrameworkInferenceTargets",
+        "AfterTargetFrameworkInferenceTargets",
+        "ILCompilerTargetsPath",
+        "ILLinkTargetsPath",
+        "NuGetBuildTasksPackTargets",
+        "VisualBasicCoreTargetsPath",
+        "CrossGenTargetsPath",
+    ] {
+        let props = format!(
+            "<Project><PropertyGroup><{name}>eng/feeds.props</{name}></PropertyGroup></Project>"
+        );
+        assert!(
+            private_with(
+                EcosystemId::NuGet,
+                "app.csproj",
+                &[
+                    ("app.csproj", PLAIN_PROPS),
+                    ("Directory.Build.props", &props),
+                    ("eng/feeds.props", MOVED_PROPS)
+                ]
+            ),
+            "{name}"
+        );
+        let fixture = Fixture::new()
+            .var(name, "/opt/x.props")
+            .file("app.csproj", PLAIN_PROPS);
+        assert!(
+            fixture.private_for(EcosystemId::NuGet, "Serilog", "app.csproj"),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(feature = "nuget")]
+#[test]
+fn a_response_file_setting_an_import_is_not_judged() {
+    for arguments in [
+        "-p:CustomBeforeMicrosoftCommonProps=eng/x.targets",
+        "/p:DirectoryBuildPropsPath=eng/x.props",
+        "--property:VSToolsPath=tools",
+        "-p:MSBuildUserExtensionsPath=ext",
+        "@eng/more.rsp",
+        "-nologo \"@more.rsp\"",
+    ] {
+        let private = private_with(
+            EcosystemId::NuGet,
+            "app.csproj",
+            &[
+                ("app.csproj", PLAIN_PROPS),
+                ("Directory.Build.rsp", arguments),
+            ],
+        );
+        assert!(private, "{arguments}");
+    }
+    assert!(!private_with(
+        EcosystemId::NuGet,
+        "app.csproj",
+        &[
+            ("app.csproj", PLAIN_PROPS),
+            ("Directory.Build.rsp", "-maxcpucount -nologo")
+        ]
+    ));
+}
+
+/// `MSBuild` skips a response file line that starts with `#`, and ends a line at `\r` too.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_comment_in_a_response_file_is_no_argument() {
+    let takes_kind = "<Project><PropertyGroup><Kind>a</Kind></PropertyGroup>\
+                      <Import Project=\"eng/$(Kind).props\"/></Project>";
+    let private = |project: &str, response: &str| {
+        private_with(
+            EcosystemId::NuGet,
+            "app.csproj",
+            &[
+                ("app.csproj", project),
+                ("eng/a.props", PLAIN_PROPS),
+                ("Directory.Build.rsp", response),
+            ],
+        )
+    };
+
+    for comment in [
+        "# -p:RestoreSources=https://n.corp.invalid/v3/index.json",
+        "-nologo\r\n \t# @other.rsp",
+        "#/p:CustomBeforeDirectoryBuildProps=x.props",
+    ] {
+        assert!(!private(PLAIN_PROPS, comment), "{comment:?}");
+    }
+    assert!(!private(takes_kind, "# the kind"));
+    let after = "# note\r-p:RestoreSources=https://n.corp.invalid/v3/index.json";
+    assert!(private(PLAIN_PROPS, after));
+}
+
+/// Gradle places a child below where its parent is when it is included.
+#[test]
+fn an_included_child_follows_its_moved_parent() {
+    let private = "repositories { maven { url = uri(\"https://m.corp.invalid\") } }";
+    for (settings, script) in [
+        (
+            "include ':a'\nproject(':a').projectDir = file('modules/a')\ninclude ':a:b'",
+            "modules/a/b/build.gradle",
+        ),
+        (
+            "include(\":a\")\nproject(\":a\").projectDir = file(\"modules/a\")\ninclude(\":a:b:c\")",
+            "modules/a/b/c/build.gradle.kts",
+        ),
+        // A move that may not happen leaves the project where it was.
+        (
+            "include ':a'\nif (flag) { project(':a').projectDir = file('x') }",
+            "a/build.gradle",
+        ),
+        (
+            "include ':a'\nif (flag) project(':a').projectDir = file('x')",
+            "a/build.gradle",
+        ),
+    ] {
+        let fixture = Fixture::new()
+            .file("settings.gradle", settings)
+            .file(script, private);
+        assert!(
+            fixture.private(EcosystemId::Gradle, "a:b"),
+            "{settings} {script}"
+        );
+    }
+}
+
+#[test]
+fn a_task_chain_that_leads_elsewhere_is_no_copy_spec() {
+    let repository = "repositories { maven { url 'https://m.corp.invalid' } }";
+    for script in [
+        "tasks.named('jar').map { it.project }.get().apply { from('feeds.gradle') }",
+        "tasks.named('jar').map { owner }.get().apply { from('feeds.gradle') }",
+        "tasks.named('jar').get().run { this }.apply { from('feeds.gradle') }",
+        "tasks.named('jar') { dependsOn(rootProject) }.get().apply { from('feeds.gradle') }",
+    ] {
+        let fixture = Fixture::new()
+            .file("build.gradle", script)
+            .file("feeds.gradle", repository);
+        assert!(fixture.private(EcosystemId::Gradle, "a:b"), "{script}");
+    }
+}
+
+/// In a `subprojects` block, and in what it applies, a project path is each subproject's.
+#[test]
+fn a_project_path_applied_for_other_projects_is_not_read() {
+    let block = "subprojects { apply from: \"$rootDir/common.gradle\" }";
+    for (root, common) in [
+        ("subprojects { apply from: 'feeds.gradle' }", ""),
+        (block, "apply from: \"$projectDir/feeds.gradle\""),
+    ] {
+        let fixture = Fixture::new()
+            .file("build.gradle", root)
+            .file("common.gradle", common)
+            .file("feeds.gradle", "");
+        assert!(fixture.private(EcosystemId::Gradle, "a:b"), "{root}");
+    }
+    let fixture = Fixture::new()
+        .file("build.gradle", block)
+        .file("common.gradle", "");
+    assert!(!fixture.private(EcosystemId::Gradle, "a:b"));
+}
+
+/// Scripts whose judging would take quadratic time are not judged.
+#[test]
+fn a_script_made_to_be_slow_is_not_judged() {
+    for script in [
+        format!("tasks.x{}", ".apply{}".repeat(40_000)),
+        format!("{}{}", "apply {".repeat(40_000), "}".repeat(40_000)),
+        format!("{}{}", "repositories {".repeat(40_000), "}".repeat(40_000)),
+        "publishing { ".repeat(40_000),
+    ] {
+        let fixture = Fixture::new().file("build.gradle", &script);
+        assert!(fixture.private(EcosystemId::Gradle, "a:b"));
+    }
+    let deep = format!("include '{}'", ":a".repeat(100_000));
+    let fixture = Fixture::new().file("settings.gradle", &deep);
+    assert!(fixture.private(EcosystemId::Gradle, "a:b"));
+}
+
+#[test]
+fn more_constraint_files_than_a_configuration_holds_are_not_judged() {
+    let named = |count: usize| {
+        let config = format!("[install]\nconstraint ={}", " pins.txt".repeat(count));
+        let fixture = Fixture::new()
+            .home_file(".pip/pip.conf", &config)
+            .file("pins.txt", &"urllib3<3\n".repeat(10_000));
+        operator_verdict(&fixture, EcosystemId::Pypi, true)
+    };
+    assert_eq!(named(200), OperatorRoute::Default);
+    assert_ne!(named(4_000), OperatorRoute::Default);
+}
+
+#[test]
+fn bundle_app_config_below_the_home_directory_is_read() {
+    let mirrored = "BUNDLE_MIRROR__ALL: \"https://r.corp.invalid\"";
+    let fixture = Fixture::new()
+        .var("BUNDLE_APP_CONFIG", "~/cfg")
+        .home_file("cfg/config", mirrored);
+    assert_ne!(
+        operator_verdict(&fixture, EcosystemId::Bundler, true),
+        OperatorRoute::Default
+    );
+    let other = Fixture::new().var("BUNDLE_APP_CONFIG", "~someone/cfg");
+    assert_ne!(
+        operator_verdict(&other, EcosystemId::Bundler, true),
+        OperatorRoute::Default
+    );
+}
+
+/// Bundler reads a relative `BUNDLE_APP_CONFIG` from the project and an absolute one as written.
+#[test]
+fn a_relative_bundle_app_config_is_read_from_the_project() {
+    use EcosystemId::Bundler;
+    let mirrored = "BUNDLE_MIRROR__ALL: \"https://r.corp.invalid\"";
+    let relative = Fixture::new()
+        .var("BUNDLE_APP_CONFIG", "cfg")
+        .file("cfg/config", mirrored);
+    assert!(relative.private(Bundler, "rails"));
+    assert_ne!(
+        operator_verdict(&relative, Bundler, true),
+        OperatorRoute::Default
+    );
+    // With no project directory there is nothing to read it from.
+    assert_ne!(
+        operator_verdict(&relative, Bundler, false),
+        OperatorRoute::Default
+    );
+    let absolute = Fixture::new().var_in_home("BUNDLE_APP_CONFIG", "cfg");
+    assert_eq!(
+        operator_verdict(&absolute, Bundler, false),
+        OperatorRoute::Default
+    );
+    let moved = absolute.home_file("cfg/config", mirrored);
+    assert_ne!(
+        operator_verdict(&moved, Bundler, false),
+        OperatorRoute::Default
+    );
+}
+
+/// A package that is not restored yet has no file to read, wherever the import starts.
+#[cfg(feature = "nuget")]
+#[test]
+fn an_import_from_a_package_not_restored_yet_pulls_nothing() {
+    for path in [
+        r"packages\Foo.1.0\build\Foo.props",
+        r"$(MSBuildThisFileDirectory)packages\Foo.1.0\build\Foo.props",
+        r"$(MSBuildProjectDirectory)\packages\Foo.1.0\build\Foo.props",
+    ] {
+        let project = import_of(path, "");
+        assert!(
+            !private_with(
+                EcosystemId::NuGet,
+                "app.csproj",
+                &[("app.csproj", &project)]
+            ),
+            "{path}"
+        );
+    }
+}
+
+/// Judges an app below a shared `Directory.*` or other file: once for the app's manifest and
+/// once by name only, as `(manifest, name)`.
+#[cfg(feature = "nuget")]
+fn private_below(files: &[(&str, &str)]) -> (bool, bool) {
+    let app = ("src/app/app.csproj", PLAIN_PROPS);
+    private_by(app.0, &[&[app], files].concat())
+}
+
+/// Whether `files` make a package private to the manifest `named`, and by name only.
+#[cfg(feature = "nuget")]
+fn private_by(named: &str, files: &[(&str, &str)]) -> (bool, bool) {
+    let fixture = files
+        .iter()
+        .fold(Fixture::new(), |fixture, (path, content)| {
+            fixture.file(path, content)
+        });
+    (
+        fixture.private_for(EcosystemId::NuGet, "Serilog", named),
+        fixture.private(EcosystemId::NuGet, "Serilog"),
+    )
+}
+
+#[cfg(feature = "nuget")]
+fn import_of(project: &str, attributes: &str) -> String {
+    format!("<Project><Import Project=\"{project}\" {attributes}/></Project>")
+}
+
+/// An import of `project`, conditional on the file being there.
+#[cfg(feature = "nuget")]
+fn guarded_import(project: &str) -> String {
+    import_of(project, &format!("Condition=\"Exists('{project}')\""))
+}
+
+/// A missing file whose import is conditional on it being there is no import.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_guarded_import_of_a_missing_file_pulls_nothing() {
+    let name = "$(MSBuildThisFileDirectory)artifacts/versions/$(MSBuildProjectName).props";
+    let version = "$(MSBuildProjectDirectory)/Version.props";
+    let props = "Directory.Build.props";
+
+    assert_eq!(
+        private_below(&[(props, &guarded_import(name))]),
+        (false, false)
+    );
+    assert_eq!(
+        private_below(&[(props, &import_of(name, ""))]),
+        (true, true)
+    );
+    assert_eq!(
+        private_below(&[(props, &guarded_import(version))]),
+        (false, false)
+    );
+    for (file, content) in [
+        ("artifacts/versions/app.props", MOVED_PROPS),
+        ("artifacts/versions/APP.PROPS", MOVED_PROPS),
+        ("Artifacts/Versions/app.props", MOVED_PROPS),
+    ] {
+        let files = [(props, &*guarded_import(name)), (file, content)];
+        assert_eq!(private_below(&files), (true, true), "{file}");
+    }
+    let private = [
+        (props, &*guarded_import(version)),
+        ("src/app/Version.props", MOVED_PROPS),
+    ];
+    assert_eq!(private_below(&private), (true, true));
+    for condition in [
+        "Condition=\"Exists('x')\"".to_string(),
+        format!("Condition=\"!Exists('{version}')\""),
+        format!("Condition=\"Exists('{version}') or Exists('{version}')\""),
+    ] {
+        let files = [(props, &*import_of(version, &condition))];
+        assert_eq!(private_below(&files), (true, true), "{condition}");
+    }
+}
+
+/// The guard says nothing about what the property in a file name can be.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_guarded_import_still_needs_a_plain_property() {
+    let import = guarded_import("eng/$(Kind).props");
+    let with = |kind: &str| {
+        import.replace(
+            "<Import",
+            &format!("<PropertyGroup><Kind>{kind}</Kind></PropertyGroup><Import"),
+        )
+    };
+    let props = "Directory.Build.props";
+
+    assert_eq!(private_below(&[(props, &with("x"))]), (false, false));
+    assert_eq!(private_below(&[(props, &import)]), (false, false));
+    let leading = guarded_import("$(Kind).props");
+    assert_eq!(private_below(&[(props, &leading)]), (true, true));
+    let moved = [
+        (props, &*with("../src/feeds")),
+        ("src/feeds.props", MOVED_PROPS),
+    ];
+    assert_eq!(private_below(&moved), (true, true));
+}
+
+/// A shared file is evaluated for every project that can build with it.
+#[cfg(feature = "nuget")]
+#[test]
+fn the_project_directory_of_a_shared_file_is_every_project_s() {
+    let version = "$(MSBuildProjectDirectory)/Version.props";
+    for manifest in ["Directory.Build.props", "Directory.Packages.props"] {
+        let shared = [
+            (manifest, &*import_of(version, "")),
+            ("Version.props", PLAIN_PROPS),
+            ("src/app/Version.props", MOVED_PROPS),
+        ];
+        assert_eq!(private_below(&shared), (true, true), "{manifest}");
+    }
+    let import = import_of(version, "");
+    assert!(!private_with(
+        EcosystemId::NuGet,
+        "app.csproj",
+        &[("app.csproj", &import), ("Version.props", PLAIN_PROPS)]
+    ));
+}
+
+#[cfg(feature = "nuget")]
+#[test]
+fn path_combine_of_a_reserved_directory_is_evaluated() {
+    let combine =
+        |arguments: &str| import_of(&format!("$([System.IO.Path]::Combine({arguments}))"), "");
+    let up = combine("$(MSBuildThisFileDirectory), '..', 'Directory.Build.props'");
+    let (src, root) = ("src/Directory.Build.props", "Directory.Build.props");
+
+    assert_eq!(
+        private_below(&[(src, &up), (root, PLAIN_PROPS)]),
+        (false, false)
+    );
+    assert_eq!(
+        private_below(&[(src, &up), (root, MOVED_PROPS)]),
+        (true, true)
+    );
+    // By name nothing below the root is read, so only the manifest verdict tells these apart.
+    for (arguments, file) in [
+        (
+            "$(MSBuildThisFileDirectory), 'feeds.props'",
+            ("src/feeds.props", MOVED_PROPS),
+        ),
+        (
+            "$(MSBuildThisFileDirectory), 'x', '/feeds.props'",
+            ("src/x/feeds.props", PLAIN_PROPS),
+        ),
+        (
+            "$(MSBuildThisFileDirectory), 'C:feeds.props'",
+            ("src/C:feeds.props", PLAIN_PROPS),
+        ),
+        (
+            "$(MSBuildThisFileDirectory), 'a,b.props'",
+            ("src/a/b.props", PLAIN_PROPS),
+        ),
+        (
+            "$(MSBuildThisFileDirectory), $(Kind)",
+            ("src/x", PLAIN_PROPS),
+        ),
+        (
+            "$(MSBuildThisFileDirectory), 'a/packages/x.props'",
+            ("src/x", PLAIN_PROPS),
+        ),
+        (
+            "$(MSBuildProjectDirectory), 'feeds.props'",
+            ("src/app/feeds.props", MOVED_PROPS),
+        ),
+    ] {
+        let files = [
+            (src, &*combine(arguments)),
+            ("src/app/feeds.props", PLAIN_PROPS),
+            file,
+        ];
+        assert!(private_below(&files).0, "{arguments}");
+    }
+}
+
+/// `MSBuild` trims a path before it imports it or asks whether it exists.
+#[cfg(feature = "nuget")]
+#[test]
+fn white_space_around_an_import_hides_nothing() {
+    for path in [
+        "src/feeds.props ",
+        " src/feeds.props",
+        "&#9;src/feeds.props&#10;",
+        "src/feeds.props\u{a0}",
+        "$(MSBuildThisFileDirectory)src/feeds.props ",
+    ] {
+        let files = [
+            ("Directory.Build.props", &*guarded_import(path)),
+            ("src/feeds.props", MOVED_PROPS),
+        ];
+        assert_eq!(private_below(&files), (true, true), "{path:?}");
+    }
+    let broken = guarded_import("src/my\nfeeds.props");
+    let files = [
+        ("Directory.Build.props", &*broken),
+        ("src/my feeds.props", MOVED_PROPS),
+    ];
+    assert_eq!(private_below(&files), (true, true));
+    let absent = guarded_import("src/none.props ");
+    assert_eq!(
+        private_below(&[("Directory.Build.props", &absent)]),
+        (false, false)
+    );
+}
+
+/// What only a computed import leads to can depend on the project directory too.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_computed_import_can_lead_to_the_project_directory() {
+    let version = "$(MSBuildProjectDirectory)/feeds.props";
+    let root = "<Project><PropertyGroup><Flavor>a</Flavor></PropertyGroup>\
+                <Import Project=\"eng/$(Flavor).props\"/></Project>";
+    for import in [import_of(version, ""), guarded_import(version)] {
+        let files = [
+            ("Directory.Packages.props", root),
+            ("eng/a.props", &*import),
+            ("feeds.props", PLAIN_PROPS),
+            ("src/app/feeds.props", MOVED_PROPS),
+        ];
+        assert_eq!(private_below(&files), (true, true), "{import}");
+    }
+}
+
+/// A shared manifest in a directory of its own is used by projects elsewhere.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_shared_manifest_is_judged_for_the_projects_of_the_workspace() {
+    let version = "$(MSBuildProjectDirectory)/feeds.props";
+    for import in [import_of(version, ""), guarded_import(version)] {
+        for other in ["eng/other.txt", "eng/other.csproj"] {
+            let fixture = Fixture::new()
+                .file("eng/Directory.Packages.props", &import)
+                .file("eng/feeds.props", PLAIN_PROPS)
+                .file(other, PLAIN_PROPS)
+                .file("src/app/app.csproj", PLAIN_PROPS)
+                .file("src/app/feeds.props", MOVED_PROPS);
+            assert!(
+                fixture.private_for(
+                    EcosystemId::NuGet,
+                    "Serilog",
+                    "eng/Directory.Packages.props"
+                ),
+                "{import} {other}"
+            );
+        }
+    }
+    // With no project anywhere, the directory cannot be told.
+    let project = [("Directory.Packages.props", &*guarded_import(version))];
+    assert!(private_with(
+        EcosystemId::NuGet,
+        "Directory.Packages.props",
+        &project
+    ));
+}
+
+/// The projects below a shared manifest set the properties its imports take.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_property_a_project_below_assigns_is_judged() {
+    let root = "<Project><Import Project=\"eng/$(Configuration).props\"/></Project>";
+    let assigns = |value: &str| {
+        format!(
+            "<Project><PropertyGroup><Configuration>{value}</Configuration></PropertyGroup></Project>"
+        )
+    };
+    for (file, value, private) in [
+        ("src/app/app.csproj", "../secret/x", true),
+        ("src/Directory.Build.props", "../secret/x", true),
+        ("src/app/app.csproj", "Release", false),
+    ] {
+        let assigned = assigns(value);
+        let files = [
+            ("Directory.Packages.props", root),
+            ("eng/Debug.props", PLAIN_PROPS),
+            (file, &*assigned),
+        ];
+        assert_eq!(private_below(&files).1, private, "{file} {value}");
+    }
+}
+
+#[test]
+fn a_variable_named_tasks_is_not_the_task_container() {
+    let repository = "repositories { maven { url 'https://m.corp.invalid' } }";
+    for script in [
+        "def tasks = project\ntasks.apply { from('feeds.gradle') }",
+        "tasks = project\ntasks.apply { from('feeds.gradle') }",
+        "with(project) { tasks -> tasks.apply { from('feeds.gradle') } }",
+    ] {
+        let fixture = Fixture::new()
+            .file("build.gradle", script)
+            .file("feeds.gradle", repository);
+        assert!(fixture.private(EcosystemId::Gradle, "a:b"), "{script}");
+    }
+}
+
+/// A `.props` or `.targets` file assigning the property `Kind`.
+#[cfg(feature = "nuget")]
+fn kind_of(value: &str) -> String {
+    format!("<Project><PropertyGroup><Kind>{value}</Kind></PropertyGroup></Project>")
+}
+
+/// A root `Directory.Build.targets` importing whatever `Kind` names.
+#[cfg(feature = "nuget")]
+fn kinds_import() -> String {
+    import_of(
+        "$(MSBuildThisFileDirectory)eng/$(Kind).targets",
+        "Condition=\"$(Kind) != ''\"",
+    )
+}
+
+/// The toolset can set a property to a path, which stays below the text written before it.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_property_in_a_file_name_judges_every_file_below_the_written_directory() {
+    let (targets, library) = ("Directory.Build.targets", "eng/Library.targets");
+    let kinds = kinds_import();
+    let set = kind_of("Library");
+    let app = "src/app/app.csproj";
+    let base = [(targets, &*kinds), (library, PLAIN_PROPS)];
+    let public = (false, false);
+    let private = (true, true);
+
+    for extra in [
+        vec![(app, &*set)],
+        vec![(app, &*set), ("src/b/b.csproj", PLAIN_PROPS)],
+        vec![(app, PLAIN_PROPS)],
+    ] {
+        assert_eq!(
+            private_below(&[&base[..], &extra].concat()),
+            public,
+            "{extra:?}"
+        );
+    }
+    for candidate in ["eng/Test.targets", "eng/srv/x/feeds.TARGETS"] {
+        let files = [&base[..], &[(app, &*set), (candidate, MOVED_PROPS)]].concat();
+        assert_eq!(private_below(&files), private, "{candidate}");
+    }
+    assert_eq!(private_below(&[(targets, &kinds)]), private);
+    let guarded = guarded_import("eng/$(Kind).targets");
+    assert_eq!(private_below(&[(targets, &guarded)]), public);
+}
+
+/// A shared import that depends on the project is judged once for each, never over merged
+/// assignments.
+#[cfg(feature = "nuget")]
+#[test]
+fn each_project_of_the_workspace_is_judged_on_its_own() {
+    let (targets, library) = ("Directory.Build.targets", "eng/Library.targets");
+    let kinds = kinds_import();
+    let set = kind_of("Library");
+    let moved = kind_of("../secret/x");
+    let imports = import_of("b.props", "");
+    let base = [
+        (targets, &*kinds),
+        (library, PLAIN_PROPS),
+        ("src/app/app.csproj", &*set),
+        ("secret/x.targets", MOVED_PROPS),
+    ];
+    for other in [
+        vec![("src/b/b.csproj", &*moved)],
+        vec![("src/b/b.csproj", &*imports), ("src/b/b.props", &*moved)],
+        vec![("src/b/b.sqlproj", &*moved)],
+    ] {
+        let files = [&base[..], &other].concat();
+        assert_eq!(private_below(&files), (false, true), "{other:?}");
+    }
+    let nested = [
+        (targets, &*kinds),
+        (library, PLAIN_PROPS),
+        ("src/Directory.Build.props", &*set),
+    ];
+    assert_eq!(private_below(&nested), (false, false));
+    let no_project = [(targets, &*kinds), (library, PLAIN_PROPS)];
+    assert_eq!(private_by(targets, &no_project), (true, true));
+}
+
+/// A solution build overrides what a file assigns, so nothing bounds where the path starts.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_file_name_that_starts_with_a_property_is_unknown() {
+    let targets = "Directory.Build.targets";
+    let app = "src/app/app.csproj";
+    let assigned = "<Project><PropertyGroup><SolutionDir>x</SolutionDir></PropertyGroup></Project>";
+    for import in [
+        import_of("$(SolutionDir)feeds.props", ""),
+        guarded_import("$(SolutionDir)feeds.props"),
+    ] {
+        let files = [
+            (targets, &*import),
+            (app, assigned),
+            ("sln/feeds.props", MOVED_PROPS),
+            ("xfeeds.props", PLAIN_PROPS),
+        ];
+        assert_eq!(private_by(app, &files), (true, true), "{import}");
+    }
+    let optional = import_of(
+        "$(SolutionDir)feeds.props",
+        "Condition=\"$(SolutionDir) != ''\"",
+    );
+    let elsewhere = [
+        (targets, &*optional),
+        (app, PLAIN_PROPS),
+        ("src/b/b.csproj", assigned),
+        ("sln/feeds.props", MOVED_PROPS),
+        ("xfeeds.props", PLAIN_PROPS),
+    ];
+    assert_eq!(private_by(app, &elsewhere), (true, true));
+}
+
+/// What another project assigns says nothing about what this one can be given.
+#[cfg(feature = "nuget")]
+#[test]
+fn another_project_s_plain_value_bounds_nothing() {
+    let kinds = kinds_import();
+    let library = kind_of("Library");
+    let moved = kind_of("../secret/x");
+    let base = [
+        ("Directory.Build.targets", &*kinds),
+        ("eng/Library.targets", PLAIN_PROPS),
+        ("src/b/b.csproj", &*library),
+    ];
+    let own_import = [
+        ("src/app/app.csproj.user", &*moved),
+        ("secret/x.targets", MOVED_PROPS),
+    ];
+    let further_down = [("eng/bin/Debug/x.targets", MOVED_PROPS)];
+    for extra in [&own_import[..], &further_down] {
+        let files = [&base[..], extra].concat();
+        assert_eq!(private_below(&files), (true, true), "{extra:?}");
+    }
+}
+
+/// The SDK derives such a property from paths the project sets, which can climb out of the
+/// judged files.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_property_named_like_a_path_is_not_a_file_name() {
+    let app = "src/app/app.csproj";
+    let moved = "<Project><PropertyGroup><BaseIntermediateOutputPath>../../obj/\
+                 </BaseIntermediateOutputPath></PropertyGroup></Project>";
+    for property in ["IntermediateOutputPath", "OutDir", "PublishDIR"] {
+        let import = import_of(
+            &format!("$(MSBuildThisFileDirectory)src/app/$({property})feeds.props"),
+            "",
+        );
+        let files = [
+            (app, moved),
+            ("Directory.Build.targets", &*import),
+            ("src/app/x.feeds.props", PLAIN_PROPS),
+        ];
+        assert_eq!(private_by(app, &files), (true, true), "{property}");
+    }
+}
+
+/// A tree is listed once, whatever suffix the import that asked first was looking for.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_directory_listed_for_one_import_serves_the_next() {
+    let shared = import_of(
+        "$(MSBuildProjectDirectory)/none.props",
+        "Condition=\"Exists('$(MSBuildProjectDirectory)/none.props')\"",
+    );
+    let takes = |suffix: &str| {
+        import_of(
+            &format!("$(MSBuildThisFileDirectory)../../eng/$(Kind).{suffix}"),
+            "",
+        )
+    };
+    let (props, targets) = (takes("props"), takes("targets"));
+    let files = [
+        ("Directory.Build.targets", &*shared),
+        ("src/a/a.csproj", &*props),
+        ("src/b/b.csproj", &*targets),
+        ("eng/Library.props", PLAIN_PROPS),
+        ("eng/Library.targets", MOVED_PROPS),
+    ];
+    assert_eq!(private_by("src/a/a.csproj", &files), (false, true));
+}
+
+/// A property-dependent import can lead to one that depends on the project, or be assigned
+/// a path by the project itself.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_shared_manifest_behind_a_property_is_judged_for_each_project() {
+    let version = "$(MSBuildProjectDirectory)/feeds.props";
+    let packages = "Directory.Packages.props";
+    let app = "src/app/app.csproj";
+    let flavored = "<Project><PropertyGroup><Flavor>a</Flavor></PropertyGroup>\
+                    <Import Project=\"eng/$(Flavor).props\"/></Project>";
+    let guarded = guarded_import(version);
+    let bare = import_of(version, "");
+    let named =
+        |files: &[(&str, &str)]| private_by(packages, &[&[(app, PLAIN_PROPS)], files].concat());
+
+    let reached = [
+        (packages, flavored),
+        ("eng/a.props", &*guarded),
+        ("src/app/feeds.props", MOVED_PROPS),
+    ];
+    assert_eq!(named(&reached), (true, true));
+    let harmless = [
+        (packages, flavored),
+        ("eng/a.props", &*bare),
+        ("feeds.props", PLAIN_PROPS),
+        ("eng/feeds.props", PLAIN_PROPS),
+        ("src/app/feeds.props", MOVED_PROPS),
+    ];
+    assert_eq!(named(&harmless), (true, true));
+    assert_eq!(
+        named(&[(packages, flavored), ("eng/a.props", &guarded)]),
+        (false, false)
+    );
+
+    let configured = "<Project><PropertyGroup><Configuration>../secret/x</Configuration></PropertyGroup></Project>";
+    let by_configuration = import_of("eng/$(Configuration).props", "");
+    let files = [
+        (app, configured),
+        (packages, &*by_configuration),
+        ("eng/Debug.props", PLAIN_PROPS),
+        ("secret/x.props", MOVED_PROPS),
+    ];
+    assert_eq!(private_by(packages, &files), (true, true));
+    let unrelated = [(packages, PLAIN_PROPS), ("src/b/b.csproj", MOVED_PROPS)];
+    assert_eq!(named(&unrelated), (false, false));
+}
+
+/// A shared manifest a project points at from elsewhere is judged with that project.
+#[cfg(feature = "nuget")]
+#[test]
+fn a_shared_manifest_elsewhere_takes_the_directory_of_each_project() {
+    let version = "$(MSBuildProjectDirectory)/feeds.props";
+    let packages = "eng/Directory.Packages.props";
+    let app = "src/app/app.csproj";
+    let points = "<Project><PropertyGroup><DirectoryPackagesPropsPath>\
+                  ../../eng/Directory.Packages.props\
+                  </DirectoryPackagesPropsPath></PropertyGroup></Project>";
+    let guarded = guarded_import(version);
+
+    let pointed = [
+        (app, points),
+        (packages, &*guarded),
+        ("src/app/feeds.props", MOVED_PROPS),
+    ];
+    assert_eq!(private_by(packages, &pointed), (true, false));
+    let public = [(app, PLAIN_PROPS), (packages, &*guarded)];
+    assert_eq!(private_by(packages, &public), (false, false));
 }

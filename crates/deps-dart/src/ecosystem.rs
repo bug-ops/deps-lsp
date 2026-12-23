@@ -26,6 +26,7 @@ const VERSION_OPERATOR_CHARS: &[char] = &['^', '>', '<', '='];
 pub struct DartEcosystem {
     registry: Arc<PubDevRegistry>,
     formatter: DartFormatter,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl DartEcosystem {
@@ -34,7 +35,19 @@ impl DartEcosystem {
         Self {
             registry: Arc::new(PubDevRegistry::new(cache)),
             formatter: DartFormatter,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 
     /// Test-only: wraps an already-constructed [`PubDevRegistry`] (e.g. one built via
@@ -47,6 +60,7 @@ impl DartEcosystem {
         Self {
             registry: Arc::new(registry),
             formatter: DartFormatter,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
     }
 }
@@ -131,7 +145,15 @@ impl TypedEcosystem for DartEcosystem {
         content: &'a str,
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<DartParseResult>> {
-        Box::pin(async move { crate::parser::parse_pubspec_yaml(content, uri) })
+        Box::pin(async move {
+            let mut result = crate::parser::parse_pubspec_yaml(content, uri)?;
+            self.operator_routes.apply(
+                deps_core::EcosystemId::Dart,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+            );
+            Ok(result)
+        })
     }
 
     #[cfg(feature = "lsp-responses")]

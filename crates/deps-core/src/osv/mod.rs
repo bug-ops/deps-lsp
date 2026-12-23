@@ -17,6 +17,7 @@
 mod advisory;
 mod endpoint;
 mod go_module_index;
+mod go_unindexed_spellings;
 mod local_match;
 mod lock_fan_out;
 mod severity;
@@ -30,7 +31,7 @@ use dashmap::DashMap;
 
 pub use advisory::{AdvisoryLookup, AdvisoryRecord, AffectedPackage};
 pub use endpoint::{OSV_BASE_URL_ENV, OperatorOrigin, OsvEndpoint, OsvEndpointError};
-pub use go_module_index::GoIndexNotice;
+pub use go_module_index::{GoIndexNotice, observe_go_index_gap};
 use go_module_index::{GoModuleIndexCache, NameCasing, PendingNotice};
 use local_match::{LocalVersion, Verdict, match_affected};
 pub use severity::to_diagnostic_severity as diagnostic_severity_for;
@@ -653,8 +654,8 @@ impl OsvClient {
     ///
     /// Go names are also queried under every published spelling the Go vulnerability database
     /// lists for them (#2594). When that list cannot be loaded from an operator endpoint, no
-    /// result changes and [`GoIndexNotice`] is raised. A failed load never takes time from the
-    /// queries' budget.
+    /// result changes and [`GoIndexNotice`] is raised, also for [`observe_go_index_gap`]. A
+    /// failed load never takes time from the queries' budget.
     ///
     /// A clean answer for an [`OsvQueryName::Provisional`] target, or for a Go `+incompatible`
     /// version whose published spelling could not be looked up, is downgraded to
@@ -693,6 +694,7 @@ impl OsvClient {
                     .any(|t| NameCasing::Unavailable.leaves_unconfirmed(t))
                 {
                     self.go_index_notice.raise();
+                    go_module_index::record_gap();
                 }
                 NameCasing::AsGiven
             }
@@ -1888,6 +1890,102 @@ mod tests {
         );
         assert!(client.take_go_index_notice().is_some());
         assert!(client.take_go_index_notice().is_none(), "given once");
+    }
+
+    /// Unlike the one-shot notice, the per-call report repeats, and only for the call that has
+    /// the gap.
+    #[tokio::test]
+    async fn the_go_index_gap_is_observed_per_call() {
+        let mut server = mockito::Server::new_async().await;
+        let endpoint = operator_endpoint(&server.url());
+        let client = OsvClient::with_endpoint(Arc::new(HttpCache::new()), &endpoint);
+        serve_go_index(&mut server, 404, "", 1).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .create_async()
+            .await;
+        let incompatible = [target("github.com/docker/docker", "24.0.7+incompatible")];
+        let tagged = [target("golang.org/x/net", "0.33.0")];
+
+        for _ in 0..2 {
+            let (_, gap) =
+                observe_go_index_gap(client.scan(EcosystemId::Go, &incompatible, TEST_TIMEOUT))
+                    .await;
+            assert_eq!(gap, Some(GoIndexNotice));
+        }
+        let (_, gap) =
+            observe_go_index_gap(client.scan(EcosystemId::Go, &tagged, TEST_TIMEOUT)).await;
+
+        assert_eq!(gap, None);
+        assert!(client.take_go_index_notice().is_some(), "still due");
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_do_not_see_each_others_go_index_gap() {
+        let mut server = mockito::Server::new_async().await;
+        let endpoint = operator_endpoint(&server.url());
+        let client = OsvClient::with_endpoint(Arc::new(HttpCache::new()), &endpoint);
+        serve_go_index(&mut server, 404, "", 1).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let incompatible = [target("github.com/docker/docker", "24.0.7+incompatible")];
+        let tagged = [target("golang.org/x/net", "0.33.0")];
+
+        let ((_, with_gap), (_, without_gap)) = tokio::join!(
+            observe_go_index_gap(client.scan(EcosystemId::Go, &incompatible, TEST_TIMEOUT)),
+            observe_go_index_gap(client.scan(EcosystemId::Go, &tagged, TEST_TIMEOUT)),
+        );
+
+        assert_eq!((with_gap, without_gap), (Some(GoIndexNotice), None));
+    }
+
+    #[tokio::test]
+    async fn the_public_endpoint_has_no_go_index_gap_to_report() {
+        let (mut server, client) = mock_client().await;
+        serve_go_index(&mut server, 500, "", 1).await;
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .create_async()
+            .await;
+        let incompatible = [target("github.com/docker/docker", "24.0.7+incompatible")];
+
+        let (_, gap) =
+            observe_go_index_gap(client.scan(EcosystemId::Go, &incompatible, TEST_TIMEOUT)).await;
+
+        assert_eq!(gap, None);
+    }
+
+    #[tokio::test]
+    async fn a_module_absent_from_the_index_is_queried_under_its_published_spelling() {
+        let (mut server, client) = mock_client().await;
+        serve_go_index(&mut server, 200, "[]", 1).await;
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(mockito::Matcher::Regex(
+                "github.com/KubeOperator/KubeOperator".to_string(),
+            ))
+            .with_body(r#"{"results":[{},{}]}"#)
+            .create_async()
+            .await;
+
+        client
+            .scan(
+                EcosystemId::Go,
+                &[target(
+                    "github.com/kubeoperator/kubeoperator",
+                    "3.0.0+incompatible",
+                )],
+                TEST_TIMEOUT,
+            )
+            .await;
+
+        batch.assert_async().await;
     }
 
     #[tokio::test]

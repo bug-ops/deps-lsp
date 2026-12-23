@@ -182,6 +182,7 @@ pub mod mtime_cache;
 pub mod native_cooldown;
 pub mod net_policy;
 pub mod netrc;
+pub mod operator_routing;
 pub mod osv;
 pub mod package;
 pub mod packagist;

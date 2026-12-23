@@ -12,14 +12,14 @@ use deps_core::lsp_helpers::{
     EcosystemFormatter, LineOffsetTable, LookupMiss, RequirementStatus, cached_package_versions,
     is_judgeable_requirement, requirement_contains_template_placeholder, resolve_scan_outcome,
 };
-use deps_core::osv::{ScanOutcome, UnscannedClass};
+use deps_core::osv::{ScanOutcome, UnscannedClass, observe_go_index_gap};
 use deps_core::{EcosystemId, PackageKey, RewriteRestriction};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
-use crate::tools::{bounded, manifest_name};
+use crate::tools::{CoverageNotice, bounded, manifest_name};
 use crate::workspace::load_manifest;
 
 /// Which version to move to.
@@ -58,6 +58,8 @@ pub(crate) struct Output {
     target_probes_unanswered: usize,
     /// Whether the latest version was not checked against OSV.dev.
     latest_osv_unchecked: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    coverage_notices: Vec<CoverageNotice>,
 }
 
 /// Why a declaration cannot be judged.
@@ -192,6 +194,15 @@ pub(crate) struct Range {
 }
 
 pub(crate) async fn suggest(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
+    let (output, gap) = observe_go_index_gap(Box::pin(plan(state, input))).await;
+    let mut output = output?;
+    output
+        .coverage_notices
+        .extend(gap.map(CoverageNotice::from));
+    Ok(output)
+}
+
+async fn plan(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     bounded(&input.package)?;
     let mode = match input.mode {
         UpdateMode::Latest => RunMode::Default,
@@ -249,6 +260,7 @@ pub(crate) async fn suggest(state: &Arc<State>, input: Input) -> Result<Output, 
             updates: Vec::new(),
             target_probes_unanswered: 0,
             latest_osv_unchecked: true,
+            coverage_notices: Vec::new(),
         });
     }
 
@@ -289,6 +301,7 @@ pub(crate) async fn suggest(state: &Arc<State>, input: Input) -> Result<Output, 
         target_probes_unanswered: checked.unanswered_target_probes(),
         latest_osv_unchecked: checked.latest_osv_unchecked()
             || !state.policy.osv_checks().is_active(),
+        coverage_notices: Vec::new(),
     })
 }
 

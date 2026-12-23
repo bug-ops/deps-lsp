@@ -207,6 +207,25 @@ In the editor, hover shows a "Vulnerability data not checked" footer for private
 dependencies, for unverified mirrors (such as an npm dependency routed by a top-level `registry=`)
 and for dependencies bound to a repository that cannot be queried.
 
+<a id="operator-registry-settings"></a>**Your own registry settings.** An environment variable or a
+user- or machine-level file can send every package of an ecosystem to another source. For PyPI,
+Bundler, Dart, Composer, Maven and Gradle, for example through `PIP_INDEX_URL`, `PUB_HOSTED_URL`, a
+Maven `settings.xml` mirror or a Gradle init script, `deps-cli`,
+`deps-lsp` and `check_manifest` of [`deps-mcp`](mcp.md) do not ask a public registry about those
+packages, so they have no version data and count as unchecked: `--fail-on unchecked` fails on them.
+Each setting is named once, without its value:
+
+```text
+PIP_INDEX_URL may send PyPI packages to another source, so they were not checked against public registries
+```
+
+`deps-cli` prints this on stderr and the editor shows it as a warning. A setting that cannot be read
+or understood counts the same way. To get the checks back, run without the setting.
+
+For PyPI, the same applies to a `PIP_CONSTRAINT`, `PIP_REQUIREMENT` or `UV_CONSTRAINT` that is a URL
+or a relative file found neither in the project directory nor above it. Use an absolute path to a
+readable file.
+
 ### GitHub token in CI
 
 Use a short-lived `GITHUB_TOKEN`: the token GitHub Actions issues to each job, or a fine-grained

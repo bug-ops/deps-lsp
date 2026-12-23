@@ -304,6 +304,12 @@ async fn publish_with<F, Fut>(
             .show_message(MessageType::WARNING, format!("deps-lsp: {notice}"))
             .await;
     }
+    for notice in state.take_operator_notices() {
+        tracing::warn!("{notice}");
+        client
+            .show_message(MessageType::WARNING, format!("deps-lsp: {notice}"))
+            .await;
+    }
 }
 
 /// [`publish_with`] over an injectable `send`, so tests can observe and stall the publish.
@@ -1341,6 +1347,59 @@ mod tests {
 
         assert_eq!(generated.value, 1, "the second generation is the one kept");
         assert!(generated.current);
+    }
+
+    #[derive(Debug)]
+    struct MovedIndex;
+
+    impl deps_core::operator_routing::OperatorRouting for MovedIndex {
+        fn judge(
+            &self,
+            _: EcosystemId,
+            _: Option<&std::path::Path>,
+        ) -> deps_core::operator_routing::OperatorRoute {
+            use deps_core::config_trust::OperatorEnvName;
+            use deps_core::operator_routing::{OperatorRoute, OperatorSetting};
+
+            OperatorRoute::NotPublic(OperatorSetting::Variable(OperatorEnvName::fixed(
+                "PIP_INDEX_URL",
+            )))
+        }
+    }
+
+    /// #2614: the setting that kept packages from a public registry is shown to the user.
+    #[tokio::test]
+    async fn an_operator_notice_is_shown_to_the_user() {
+        use deps_core::operator_routing::OperatorRoutes;
+        use futures::StreamExt as _;
+
+        let routes = OperatorRoutes::new(Arc::new(MovedIndex));
+        let uri = epoch_test_uri();
+        let mut source = deps_core::DependencySource::Registry;
+        routes.apply(
+            EcosystemId::Pypi,
+            &deps_core::test_util::test_uri("/test/requirements.txt"),
+            [&mut source],
+        );
+        let state = ServerState::with_operator_routes(routes);
+        let (service, mut socket) =
+            tower_lsp_server::LspService::build(crate::server::Backend::new).finish();
+        let client = service.inner().client.clone();
+        let config = RwLock::new(DepsConfig::default());
+
+        let publish = publish_with(&state, &client, &uri, &config, |_snapshot| async {
+            Vec::new()
+        });
+        let ((), message) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(publish, socket.next())
+        })
+        .await
+        .expect("a message to the client");
+
+        let message = message.expect("an open client socket");
+        assert_eq!(message.method(), "window/showMessage");
+        let text = message.params().expect("params")["message"].to_string();
+        assert!(text.contains("PIP_INDEX_URL"), "{text}");
     }
 
     #[tokio::test]

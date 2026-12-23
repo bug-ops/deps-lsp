@@ -37,7 +37,7 @@ Decisions: no third-party documentation service and no new dependency; no local 
 | PyPI, Bundler, Maven, Gradle | 1 | 2 |
 | Go | 2 | 2 |
 | npm, Deno `npm:`, Dart, Composer | 1 | 2 |
-| NuGet | 3 | 3 (README omitted while the service index is cold) |
+| NuGet | 5 | 6 (requirement or newest listed release) |
 | Swift, GitHub Actions, pre-commit, GitLab CI, private | 0 | 0 |
 
 Immutable bodies (the only zero-request reuse): crates.io static readme, NuGet nuspec and readme, JSR version metadata and README, Maven POM. Everything else is revalidated.

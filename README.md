@@ -52,7 +52,10 @@ extensions to install and keep in sync.
 - **Unverified-registry signal** — dependencies resolved through a non-public mirror (including PyPI extra and named indexes, additive NuGet feeds, and Bundler and Composer mirrors) are marked as
   not checked for vulnerabilities instead of silently reported clean; `diagnostics.suppress`
   silences chosen diagnostics, and `diagnostics.ignore` all of a package's outdated, deprecated, yanked
-  and license findings, for named packages or globs.
+  and license findings, for named packages or globs. When your own settings (such as
+  `PIP_INDEX_URL` or a Maven mirror) redirect packages, they are
+  [reported as unchecked](https://bug-ops.github.io/deps-lsp/cli.html#operator-registry-settings)
+  and not looked up publicly.
 - **One-click fixes** — Code actions to bump a version, resolve an unsatisfiable range, or patch a
   known vulnerability; code lenses batch-update outdated dependencies in the file at once (plus opt-in `code_lens.scoped_updates` lenses for patch/minor/major updates).
 - **Fast** — Parallel registry fetching and aggressive caching keep hover and inlay hints
@@ -207,7 +210,8 @@ read-only tools:
 - **`check_manifest`**: outdated, yanked, vulnerable and license findings for a manifest file or
   unsaved text
 - **`resolve_latest`**: the latest version of a package, optionally satisfying a requirement, from
-  the default public registry, with the OSV.dev verdict on each pick
+  the default public registry, with the OSV.dev verdict on each pick; `path` applies a
+  subproject's configuration
 - **`suggest_update`**: the edit that would update one dependency, without writing it
 - **`explain_advisory`**: the details of an OSV.dev advisory
 - **`library_docs`**: the README, or metadata and links, of the exact dependency version your

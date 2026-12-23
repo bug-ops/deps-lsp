@@ -728,15 +728,140 @@ pub struct ReleaseStatus {
     pub deprecation: Option<deps_core::Deprecation>,
 }
 
-/// Where a registration index says one release is described.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IndexedRelease {
-    /// In the index itself.
-    Inline(ReleaseStatus),
-    /// In the page document at this URL, which lies within the registration prefix.
-    Page(String),
+/// Where a package's registration hive describes one release, as far as it has been read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedRelease<'a> {
+    /// In a document already read.
+    Known(&'a ReleaseStatus),
+    /// In the page document at this URL, not read yet; it lies within the registration prefix.
+    Page(&'a str),
     /// Nowhere the index allows reading.
     Absent,
+}
+
+/// The releases of one package, as read so far from its registration index and pages.
+///
+/// Built by [`NuGetRegistry::read_registration`]. Any spelling of a version matches.
+#[derive(Debug)]
+pub struct Registration {
+    /// Keyed by the normalized version.
+    releases: HashMap<String, ReleaseStatus>,
+    unread: Vec<UnreadPage>,
+    trust: ReplacementTrust,
+}
+
+/// An externalized registration page within the trusted prefix.
+#[derive(Debug)]
+struct UnreadPage {
+    /// The first and last version the page holds, both inclusive.
+    lower: String,
+    upper: String,
+    url: String,
+}
+
+impl Registration {
+    /// What is known about `version`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::assert_matches;
+    /// use std::sync::Arc;
+    /// use deps_core::{HttpCache, net_policy::TrustedPrefix};
+    /// use deps_nuget::{IndexedRelease, NuGetRegistry, RegistrationFiles};
+    ///
+    /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+    /// let files = RegistrationFiles {
+    ///     index: "https://api.nuget.org/v3/registration/a/index.json".into(),
+    ///     prefix: TrustedPrefix::parse("https://api.nuget.org/v3/registration").unwrap(),
+    /// };
+    /// let body = br#"{"items":[{"lower":"1.0.0","upper":"1.0.0",
+    ///     "items":[{"catalogEntry":{"version":"1.0.0","listed":false}}]}]}"#;
+    /// let registration = registry.read_registration(&files, body).unwrap();
+    ///
+    /// let found = registration.release("1.0");
+    /// assert_matches!(found, IndexedRelease::Known(status) if status.unlisted);
+    /// assert_matches!(registration.release("2.0.0"), IndexedRelease::Absent);
+    /// ```
+    #[must_use]
+    pub fn release(&self, version: &str) -> IndexedRelease<'_> {
+        use std::cmp::Ordering;
+
+        if let Some(status) = self
+            .releases
+            .get(&crate::version::normalize_version(version))
+        {
+            return IndexedRelease::Known(status);
+        }
+        self.unread
+            .iter()
+            .find(|page| {
+                compare_versions(&page.lower, version) != Ordering::Greater
+                    && compare_versions(version, &page.upper) != Ordering::Greater
+            })
+            .map_or(IndexedRelease::Absent, |page| {
+                IndexedRelease::Page(&page.url)
+            })
+    }
+
+    /// Adds the releases of the page document `body`, read from `url`, which is not offered
+    /// by [`Self::release`] again.
+    ///
+    /// # Errors
+    ///
+    /// When `body` is not a registration page.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::assert_matches;
+    /// use std::sync::Arc;
+    /// use deps_core::{HttpCache, net_policy::TrustedPrefix};
+    /// use deps_nuget::{IndexedRelease, NuGetRegistry, RegistrationFiles};
+    ///
+    /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
+    /// let files = RegistrationFiles {
+    ///     index: "https://api.nuget.org/v3/registration/a/index.json".into(),
+    ///     prefix: TrustedPrefix::parse("https://api.nuget.org/v3/registration").unwrap(),
+    /// };
+    /// let url = "https://api.nuget.org/v3/registration/a/page/1.json";
+    /// let index = format!(r#"{{"items":[{{"@id":"{url}","lower":"1.0.0","upper":"2.0.0"}}]}}"#);
+    /// let mut registration = registry.read_registration(&files, index.as_bytes()).unwrap();
+    /// assert_matches!(registration.release("2.0.0"), IndexedRelease::Page(page) if page == url);
+    ///
+    /// registration.read_page(url, br#"{"items":[{"catalogEntry":{"version":"2.0.0"}}]}"#)?;
+    ///
+    /// assert_matches!(registration.release("2.0.0"), IndexedRelease::Known(_));
+    /// # Ok::<(), deps_core::DepsError>(())
+    /// ```
+    pub fn read_page(&mut self, url: &str, body: &[u8]) -> Result<()> {
+        let page: RegistrationPageBody = deps_core::parse_json_checked(body)?;
+        self.unread.retain(|unread| unread.url != url);
+        self.add(&page.items);
+        Ok(())
+    }
+
+    /// The first entry of a version wins.
+    fn add(&mut self, entries: &[CatalogEntryWrapper]) {
+        for wrapper in entries {
+            let entry = &wrapper.catalog_entry;
+            self.releases
+                .entry(crate::version::normalize_version(&entry.version))
+                .or_insert_with(|| {
+                    let deprecation = entry.deprecation.as_ref().map(|found| {
+                        let mut deprecation = found.to_deprecation();
+                        if self.trust == ReplacementTrust::PrivateFeed {
+                            deprecation.replacement = None;
+                        }
+                        deprecation
+                    });
+                    ReleaseStatus {
+                        unlisted: entry.is_unlisted(),
+                        deprecation,
+                    }
+                });
+        }
+    }
 }
 
 /// Registry client implementing [`deps_core::Registry`] for NuGet, resolving packages
@@ -1124,6 +1249,24 @@ impl NuGetRegistry {
         .await
     }
 
+    /// Where the registration documents of `name` live, resolving the service index if needed;
+    /// `None` when the feed exposes no registration hive.
+    ///
+    /// # Errors
+    ///
+    /// When the service index cannot be resolved, or `name` cannot be a URL path segment.
+    pub async fn registration_files(&self, name: &str) -> Result<Option<RegistrationFiles>> {
+        let name_segment = safe_name(name)?;
+        let index = self.service_index().await?;
+        Ok(index
+            .registrations_base_url
+            .as_ref()
+            .map(|base| RegistrationFiles {
+                index: registration_index_url(base.base(), name_segment),
+                prefix: base.prefix().clone(),
+            }))
+    }
+
     /// Where the files of `name` `version` live, resolving the service index if needed.
     ///
     /// # Errors
@@ -1134,15 +1277,8 @@ impl NuGetRegistry {
         let id = safe_name(name)?.as_str().to_lowercase();
         let version = crate::version::normalize_version(version);
         let version = safe_name(&version)?.as_str().to_string();
+        let registration = self.registration_files(name).await?;
         let index = self.service_index().await?;
-        let name_segment = safe_name(name)?;
-        let registration = index
-            .registrations_base_url
-            .as_ref()
-            .map(|base| RegistrationFiles {
-                index: registration_index_url(base.base(), name_segment),
-                prefix: base.prefix().clone(),
-            });
         let directory = format!(
             "{}/{}/{}",
             index.package_base_address.base().trim_end_matches('/'),
@@ -1157,109 +1293,56 @@ impl NuGetRegistry {
         })
     }
 
-    /// What the registration index `body` of `files` says about `version`. Any spelling of the
-    /// version matches. An unreadable index reads as [`IndexedRelease::Absent`].
+    /// The registration index `body` of `files`, ready to be asked about releases.
+    ///
+    /// Pages whose URL lies outside the prefix of `files` are ignored: the feed chooses them.
+    ///
+    /// # Errors
+    ///
+    /// When `body` is not a registration index.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::assert_matches;
     /// use std::sync::Arc;
     /// use deps_core::{HttpCache, net_policy::TrustedPrefix};
-    /// use deps_nuget::{IndexedRelease, NuGetRegistry, RegistrationFiles};
+    /// use deps_nuget::{NuGetRegistry, RegistrationFiles};
     ///
     /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
     /// let files = RegistrationFiles {
     ///     index: "https://api.nuget.org/v3/registration/a/index.json".into(),
     ///     prefix: TrustedPrefix::parse("https://api.nuget.org/v3/registration").unwrap(),
     /// };
-    /// let body = br#"{"items":[{"@id":"p","lower":"1.0.0","upper":"1.0.0",
-    ///     "items":[{"catalogEntry":{"version":"1.0.0","listed":false}}]}]}"#;
     ///
-    /// let found = registry.release_in_index(&files, body, "1.0");
-    /// assert_matches!(found, IndexedRelease::Inline(status) if status.unlisted);
+    /// assert!(registry.read_registration(&files, br#"{"items":[]}"#).is_ok());
+    /// assert!(registry.read_registration(&files, b"<html>").is_err());
     /// ```
-    #[must_use]
-    pub fn release_in_index(
+    pub fn read_registration(
         &self,
         files: &RegistrationFiles,
         body: &[u8],
-        version: &str,
-    ) -> IndexedRelease {
-        use std::cmp::Ordering;
-
-        let Ok(index) = deps_core::parse_json_checked::<RegistrationIndex>(body) else {
-            return IndexedRelease::Absent;
+    ) -> Result<Registration> {
+        let index: RegistrationIndex = deps_core::parse_json_checked(body)?;
+        let mut registration = Registration {
+            releases: HashMap::new(),
+            unread: Vec::new(),
+            trust: self.replacement_trust(),
         };
-        for page in &index.items {
-            match &page.items {
-                Some(entries) => {
-                    if let Some(status) = self.release_status(entries, version) {
-                        return IndexedRelease::Inline(status);
-                    }
-                }
+        for page in index.items {
+            match page.items {
+                Some(entries) => registration.add(&entries),
                 None => {
-                    let holds = crate::version::compare_versions(&page.lower, version)
-                        != Ordering::Greater
-                        && crate::version::compare_versions(version, &page.upper)
-                            != Ordering::Greater;
-                    let trusted =
-                        url::Url::parse(&page.id).is_ok_and(|id| files.prefix.permits(&id));
-                    if holds && trusted {
-                        return IndexedRelease::Page(page.id.clone());
+                    if url::Url::parse(&page.id).is_ok_and(|id| files.prefix.permits(&id)) {
+                        registration.unread.push(UnreadPage {
+                            lower: page.lower,
+                            upper: page.upper,
+                            url: page.id,
+                        });
                     }
                 }
             }
         }
-        IndexedRelease::Absent
-    }
-
-    /// What the registration page `body` says about `version`, or `None` when it is unreadable
-    /// or does not hold it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    /// use deps_core::HttpCache;
-    /// use deps_nuget::NuGetRegistry;
-    ///
-    /// let registry = NuGetRegistry::new(Arc::new(HttpCache::new()));
-    /// let body = br#"{"items":[{"catalogEntry":{"version":"2.0.0"}}]}"#;
-    ///
-    /// let status = registry.release_in_page(body, "2.0.0").unwrap();
-    /// assert!(!status.unlisted);
-    /// assert!(registry.release_in_page(body, "3.0.0").is_none());
-    /// ```
-    #[must_use]
-    pub fn release_in_page(&self, body: &[u8], version: &str) -> Option<ReleaseStatus> {
-        let page = deps_core::parse_json_checked::<RegistrationPageBody>(body).ok()?;
-        self.release_status(&page.items, version)
-    }
-
-    fn release_status(
-        &self,
-        entries: &[CatalogEntryWrapper],
-        version: &str,
-    ) -> Option<ReleaseStatus> {
-        let entry = entries
-            .iter()
-            .map(|wrapper| &wrapper.catalog_entry)
-            .find(|entry| {
-                crate::version::compare_versions(&entry.version, version)
-                    == std::cmp::Ordering::Equal
-            })?;
-        let deprecation = entry.deprecation.as_ref().map(|found| {
-            let mut deprecation = found.to_deprecation();
-            if self.replacement_trust() == ReplacementTrust::PrivateFeed {
-                deprecation.replacement = None;
-            }
-            deprecation
-        });
-        Some(ReleaseStatus {
-            unlisted: entry.is_unlisted(),
-            deprecation,
-        })
+        Ok(registration)
     }
 
     /// Fetches all available versions for `name` from the flat-container endpoint,
@@ -2086,6 +2169,30 @@ mod tests {
                 ]
             }}"#
         )
+    }
+
+    #[test]
+    fn registration_matches_any_spelling_and_drops_a_private_feeds_replacement() {
+        let files = RegistrationFiles {
+            index: "https://feed.example/v3/registration/a/index.json".into(),
+            prefix: TrustedPrefix::parse("https://feed.example/v3/registration").unwrap(),
+        };
+        let body = br#"{"items":[{"items":[{"catalogEntry":{"version":"1.2.0-Beta+build",
+            "deprecation":{"reasons":["Legacy"],"alternatePackage":{"id":"Widget.Next"}}}}]},
+            {"lower":"2.0.0","upper":"3.0.0","@id":"https://elsewhere.example/page.json"}]}"#;
+        let public = NuGetRegistry::new(Arc::new(HttpCache::new()));
+        let private = workspace_client("https://feed.example/v3", &all_policy());
+
+        for (registry, replacement) in [(public, Some("Widget.Next")), (private, None)] {
+            let registration = registry.read_registration(&files, body).unwrap();
+
+            let IndexedRelease::Known(status) = registration.release("1.2-beta") else {
+                panic!("1.2-beta is on the inline page");
+            };
+            let found = status.deprecation.as_ref().unwrap().replacement.as_ref();
+            assert_eq!(found.map(deps_core::ReplacementName::as_str), replacement);
+            assert_eq!(registration.release("2.0.0"), IndexedRelease::Absent);
+        }
     }
 
     #[test]

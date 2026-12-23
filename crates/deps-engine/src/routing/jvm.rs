@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
+use deps_core::operator_routing::OperatorSetting;
 
 use super::xml::{self, Element};
 use super::{
-    ConfigFile, Evidence, Manifest, Project, RoutingOracle, check_file, check_files, files_in,
-    gradle, is_public_url, read_config,
+    ConfigFile, Evidence, Finding, Manifest, Project, RoutingOracle, check_file, check_files,
+    files_in, finding, gradle, is_public_url, read_config, unknown_if, variable, verdict,
 };
 
 /// The property Maven 4 takes the address of Central from.
@@ -34,7 +35,7 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     };
     let above = config_ancestors(&project.dir).map(|dir| dir.join("pom.xml"));
     Evidence::first(
-        std::iter::once_with(|| operator_maven(oracle, &project.dir))
+        std::iter::once_with(|| verdict(maven_operator(oracle, Some(&project.dir))))
             .chain(project.manifests.iter().map(|m| declared(&m.content)))
             .chain(std::iter::once_with(|| check_files(above, declared)))
             .chain(
@@ -46,42 +47,61 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     )
 }
 
-/// The operator's settings, and whether the command line is redirected to other ones.
-fn operator_maven(oracle: &RoutingOracle, dir: &Path) -> Evidence {
-    let mut settings = vec![oracle.system("etc/maven/settings.xml")];
-    settings.extend(oracle.in_home(".m2/settings.xml"));
-    // Maven 4 reads the project's own settings.
-    settings.extend(config_ancestors(dir).map(|dir| dir.join(".mvn").join("settings.xml")));
+/// The operator's settings and property files, and whether the command line is redirected to
+/// other ones. Without a project directory its `.mvn` files are not read.
+pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
+    let judged = |name: &'static str, check: fn(&str) -> Evidence| {
+        let evidence = oracle.var(name).map_or_else(
+            |unknown| unknown,
+            |value| value.map_or(Evidence::Default, |value| check(&value)),
+        );
+        finding(variable(name), evidence)
+    };
+    let mut installed = Vec::new();
     for name in ["MAVEN_HOME", "M2_HOME"] {
         match oracle.var_path(name) {
-            Ok(home) => settings.extend(home.map(|home| home.join("conf").join("settings.xml"))),
-            Err(unknown) => return unknown,
+            Ok(home) => installed.extend(home.map(|home| home.join("conf"))),
+            Err(unknown) => return finding(variable(name), unknown),
         }
     }
-    let arguments = ["MAVEN_ARGS", "MAVEN_OPTS"]
-        .iter()
-        .map(|&name| match oracle.var(name) {
-            Ok(value) => value.map_or(Evidence::Default, |value| command_line(&value)),
-            Err(unknown) => unknown,
-        });
-    let configured = config_ancestors(dir).map(|dir| dir.join(".mvn").join("maven.config"));
-    let jvm = config_ancestors(dir).map(|dir| dir.join(".mvn").join("jvm.config"));
-    Evidence::first(
-        arguments
-            .chain(std::iter::once_with(|| central_variable(oracle)))
-            .chain(std::iter::once_with(|| {
-                check_files(configured, command_line)
-            }))
-            .chain(std::iter::once_with(|| {
-                check_files(jvm, |options| {
-                    Evidence::rerouted_if(options.contains(CENTRAL_PROPERTY))
-                })
-            }))
-            .chain(std::iter::once_with(|| central_properties(oracle, dir)))
-            .chain(std::iter::once_with(|| {
-                check_files(settings, maven_settings)
-            })),
-    )
+    let project: Vec<PathBuf> = dir
+        .into_iter()
+        .flat_map(config_ancestors)
+        .map(|dir| dir.join(".mvn"))
+        .collect();
+    judged("MAVEN_ARGS", command_line)
+        // It holds options of the JVM, not of Maven.
+        .or_else(|| judged("MAVEN_OPTS", jvm_options))
+        .or_else(|| finding(variable("MAVEN_REPO_CENTRAL"), central_variable(oracle)))
+        .or_else(|| {
+            let configured = project.iter().map(|dir| dir.join("maven.config"));
+            let jvm = project.iter().map(|dir| dir.join("jvm.config"));
+            let evidence = Evidence::first([
+                check_files(configured, command_line),
+                check_files(jvm, jvm_options),
+            ]);
+            finding(OperatorSetting::MavenConfig, evidence)
+        })
+        .or_else(|| {
+            let evidence = central_properties(oracle, &installed, &project);
+            finding(OperatorSetting::MavenProperties, evidence)
+        })
+        .or_else(|| {
+            let mut settings = vec![oracle.system("etc/maven/settings.xml")];
+            settings.extend(oracle.in_home(".m2/settings.xml"));
+            // Maven 4 reads the project's own settings.
+            settings.extend(project.iter().map(|dir| dir.join("settings.xml")));
+            settings.extend(installed.iter().map(|dir| dir.join("settings.xml")));
+            finding(
+                OperatorSetting::MavenSettings,
+                check_files(settings, maven_settings),
+            )
+        })
+}
+
+/// Options of the JVM, where only the property giving Central another address counts.
+fn jvm_options(options: &str) -> Evidence {
+    Evidence::rerouted_if(options.contains(CENTRAL_PROPERTY))
 }
 
 /// The arguments of a Maven command line.
@@ -100,28 +120,26 @@ fn central_variable(oracle: &RoutingOracle) -> Evidence {
     }
 }
 
-/// The property files Maven 4 reads: the installation's, the user's and the project's.
-fn central_properties(oracle: &RoutingOracle, dir: &Path) -> Evidence {
+/// The property files Maven 4 reads: the installation's `conf`, the user's and the project's
+/// `.mvn`.
+fn central_properties(
+    oracle: &RoutingOracle,
+    installed: &[PathBuf],
+    project: &[PathBuf],
+) -> Evidence {
     const NAMES: [&str; 3] = [
         "maven.properties",
         "maven-user.properties",
         "maven-system.properties",
     ];
-    let mut installed = Vec::new();
-    for name in ["MAVEN_HOME", "M2_HOME"] {
-        match oracle.var_path(name) {
-            Ok(home) => installed.extend(
-                home.iter()
-                    .flat_map(|home| NAMES.map(|name| home.join("conf").join(name))),
-            ),
-            Err(unknown) => return unknown,
-        }
-    }
+    let installed = installed
+        .iter()
+        .flat_map(|dir| NAMES.map(|name| dir.join(name)));
     let own = oracle
         .home()
         .map(|home| home.join(".m2"))
         .into_iter()
-        .chain(config_ancestors(dir).map(|dir| dir.join(".mvn")))
+        .chain(project.iter().cloned())
         .flat_map(|dir| NAMES.map(|name| dir.join(name)));
     Evidence::first([
         check_files(installed, |content| {
@@ -150,29 +168,24 @@ fn moves_central(properties: &str) -> bool {
     })
 }
 
-const fn unknown_if(unknown: bool) -> Evidence {
-    if unknown {
-        Evidence::Unknown
-    } else {
-        Evidence::Default
-    }
-}
-
 /// Whether the arguments name a settings file, which would not be the one read here.
 fn names_settings(arguments: &str) -> bool {
-    const FLAGS: [&str; 8] = [
-        "-s",
-        "-gs",
-        "-ps",
-        "-is",
+    // A short flag takes its file apart or attached, a long one apart or after `=`.
+    const SHORT: [&str; 4] = ["-s", "-gs", "-ps", "-is"];
+    const LONG: [&str; 4] = [
         "--settings",
         "--global-settings",
         "--project-settings",
         "--install-settings",
     ];
     arguments.split_whitespace().any(|argument| {
-        let argument = argument.trim_start_matches(['"', '\'']);
-        FLAGS.iter().any(|flag| argument.starts_with(flag))
+        let argument = argument.trim_matches(['"', '\'']);
+        SHORT.iter().any(|flag| argument.starts_with(flag))
+            || LONG.iter().any(|flag| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
     })
 }
 
@@ -313,16 +326,27 @@ pub(super) fn gradle(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence 
         .map(|name| dir.join(name))
     });
     // A version catalog is a manifest too, and declares no repository.
-    let named = project
-        .manifests
-        .iter()
-        .filter(|manifest| is_script(manifest.file_name()))
-        .map(|manifest| judged(&manifest.path, &manifest.content));
+    let scripts = || {
+        project
+            .manifests
+            .iter()
+            .filter(|manifest| is_script(manifest.file_name()))
+    };
+    let named = scripts().map(|manifest| judged(&manifest.path, &manifest.content));
     let above = above.map(|path| check_file(&path, |content| judged(&path, content)));
+    // Without a build script named, any included project may be the one asking.
+    let included = std::iter::once_with(|| {
+        if scripts().next().is_some() {
+            Evidence::Default
+        } else {
+            gradle::included_projects(oracle, &project.dir)
+        }
+    });
     Evidence::first(
         named
             .chain(above)
-            .chain(std::iter::once_with(|| init_scripts(oracle))),
+            .chain(included)
+            .chain(std::iter::once_with(|| verdict(gradle_operator(oracle)))),
     )
 }
 
@@ -331,6 +355,10 @@ fn is_script(name: &str) -> bool {
         .extension()
         .is_some_and(|extension| extension == "gradle")
         || name.ends_with(".gradle.kts")
+}
+
+pub(super) fn gradle_operator(oracle: &RoutingOracle) -> Finding {
+    finding(OperatorSetting::GradleInitScript, init_scripts(oracle))
 }
 
 /// The scripts Gradle runs before every build of this operator.

@@ -3,13 +3,15 @@
 //! name public: anything else done to `repositories`, and any script that cannot be tokenised,
 //! does not.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use deps_core::config_trust::may_exist;
 use deps_core::fs_probe::config_ancestors;
 
-use super::follow::{self, Findings, Pull};
-use super::{Evidence, RoutingOracle};
+use super::follow::{self, Findings, MAX_FILES, Pull};
+use super::{Evidence, RoutingOracle, check_file};
 
 const PUBLIC_REPOSITORIES: [&str; 4] = ["mavenCentral", "google", "gradlePluginPortal", "jcenter"];
 
@@ -67,24 +69,90 @@ enum Applied<'a> {
 struct Script<'a> {
     declares: Evidence,
     applies: Vec<Applied<'a>>,
+    tokens: Vec<Token<'a>>,
+}
+
+/// Most parts of an included project's path that are followed.
+const MAX_SEGMENTS: usize = 32;
+
+/// The words whose handling scans the brackets around them, so that a script holding very many
+/// is not judged.
+const SCANNING_WORDS: [&str; 4] = ["apply", "repositories", "getRepositories", "publishing"];
+
+/// The words for blocks that run for other projects, where a project path is theirs.
+const OTHER_PROJECTS: [&str; 2] = ["subprojects", "allprojects"];
+
+/// The calls of a `tasks` chain that still answer with tasks.
+const TASK_CALLS: [&str; 17] = [
+    "tasks",
+    "named",
+    "getByName",
+    "getByPath",
+    "findByName",
+    "findByPath",
+    "register",
+    "create",
+    "maybeCreate",
+    "withType",
+    "matching",
+    "all",
+    "configureEach",
+    "configure",
+    "get",
+    "first",
+    "single",
+];
+
+/// The words that lead from a task to a project, which a script can be applied to.
+const PROJECT_WORDS: [&str; 3] = ["project", "getProject", "rootProject"];
+
+/// The directories a written-out `projectDir` gives one project.
+#[derive(Debug, Default)]
+struct Moved {
+    dirs: BTreeSet<PathBuf>,
+    /// An assignment outside any block or condition, so the project is nowhere else.
+    certain: bool,
+}
+
+/// The subprojects a settings script, and the scripts it applies, include.
+#[derive(Debug, Default)]
+struct Subprojects {
+    /// The literal `include` paths and their parents, without the leading colon.
+    included: BTreeSet<String>,
+    moved: HashMap<String, Moved>,
+    /// An include, a project directory or a build file name is computed.
+    unknown: bool,
 }
 
 /// The local Maven repository counts: what it holds cannot be told apart from what is published.
 fn read(script: &str) -> Script<'_> {
+    let unread = || Script {
+        declares: Evidence::Unknown,
+        applies: Vec::new(),
+        tokens: Vec::new(),
+    };
     let mut tokens = Vec::new();
     if (Lexer { rest: script }).code(0, &mut tokens).is_none() {
-        return Script {
-            declares: Evidence::Unknown,
-            applies: Vec::new(),
-        };
+        return unread();
+    }
+    let scans = tokens.iter().filter(|token| {
+        matches!(token, Token::Word(word)
+            if SCANNING_WORDS.contains(word) || PUBLIC_REPOSITORIES.contains(word))
+    });
+    if scans.count() > MAX_FILES {
+        return unread();
     }
     let tokens = without_publishing(&tokens);
     let shadowed = shadows_directory(&tokens);
+    let own_tasks = rebinds_tasks(&tokens);
     let mut applies = Vec::new();
     for at in 0..tokens.len() {
         let (before, from) = tokens.split_at(at);
         if let [Token::Word("apply"), arguments @ ..] = from {
-            applies.extend(applied(before, arguments));
+            applies.extend(applied(before, arguments, own_tasks));
+        }
+        if applies.len() > MAX_FILES {
+            return unread();
         }
     }
     if shadowed {
@@ -99,6 +167,7 @@ fn read(script: &str) -> Script<'_> {
             (0..tokens.len()).any(|at| declaration(tokens.split_at(at).1)),
         ),
         applies,
+        tokens,
     }
 }
 
@@ -110,10 +179,58 @@ pub(super) fn script(
     path: &Path,
     content: &str,
 ) -> Evidence {
+    judge(oracle, project, path, content, |_| {})
+}
+
+/// The build scripts of the projects that the settings scripts above `project` include, for a
+/// caller that names no build script itself.
+pub(super) fn included_projects(oracle: &RoutingOracle, project: &Path) -> Evidence {
+    Evidence::first(config_ancestors(project).flat_map(|top| {
+        ["settings.gradle", "settings.gradle.kts"]
+            .map(|name| check_settings(oracle, top, &top.join(name)))
+    }))
+}
+
+fn check_settings(oracle: &RoutingOracle, top: &Path, path: &Path) -> Evidence {
+    check_file(path, |content| {
+        let subprojects = RefCell::new(Subprojects::default());
+        let settings = judge(oracle, top, path, content, |tokens| {
+            subprojects.borrow_mut().collect(top, tokens);
+        });
+        if settings != Evidence::Default {
+            return settings;
+        }
+        subprojects.into_inner().judge(oracle, top)
+    })
+}
+
+/// [`script`], handing the tokens of every script read to `inspect`.
+fn judge(
+    oracle: &RoutingOracle,
+    project: &Path,
+    path: &Path,
+    content: &str,
+    inspect: impl Fn(&[Token<'_>]),
+) -> Evidence {
     let top = path.parent().unwrap_or(project);
     let roots = root_dirs(top);
+    let per_project = Cell::new(false);
     follow::text(oracle, path, content, |from, content| {
-        let script = read(content);
+        let mut script = read(content);
+        inspect(&script.tokens);
+        let other_projects = script
+            .tokens
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) if OTHER_PROJECTS.contains(word)));
+        per_project.set(per_project.get() || other_projects);
+        // In such a block, and in what it applies, a project path is another project's.
+        if per_project.get() {
+            for applied in &mut script.applies {
+                if matches!(applied, Applied::FromProject(_) | Applied::Relative(_)) {
+                    *applied = Applied::Unread;
+                }
+            }
+        }
         // Gradle reads a relative path from the project, which for a script applied by another
         // is the one that started the chain or the one judged.
         let relative: Vec<&Path> = [from.parent(), Some(top), Some(project)]
@@ -131,6 +248,182 @@ pub(super) fn script(
     })
 }
 
+impl Subprojects {
+    /// Records what the settings script holding `tokens`, in `top`, says about subprojects.
+    fn collect(&mut self, top: &Path, tokens: &[Token<'_>]) {
+        use Token::{Punct, Word};
+        let mut depth = 0_usize;
+        for at in 0..tokens.len() {
+            let (before, from) = tokens.split_at(at);
+            match from {
+                [Punct('{'), ..] => depth += 1,
+                [Punct('}'), ..] => depth = depth.saturating_sub(1),
+                [Word("include"), arguments @ ..]
+                    if !matches!(before, [.., Word("fun" | "void" | "def")]) =>
+                {
+                    self.include(arguments);
+                }
+                [
+                    Word("includeFlat" | "setProjectDir" | "setBuildFileName"),
+                    ..,
+                ]
+                | [Word("buildFileName"), Punct('='), ..] => self.unknown = true,
+                [Word("projectDir"), Punct('='), value @ ..]
+                    if value.first() != Some(&Punct('=')) =>
+                {
+                    self.relocate(top, depth, before, value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The literal arguments of one `include`; anything else is computed.
+    fn include(&mut self, arguments: &[Token<'_>]) {
+        use Token::{Punct, Text};
+        let (mut rest, parenthesized) = match arguments {
+            [Punct('('), rest @ ..] => (rest, true),
+            rest => (rest, false),
+        };
+        while let [Text(path), tail @ ..] = rest {
+            let segments: Vec<&str> = path.split(':').filter(|part| !part.is_empty()).collect();
+            if segments.len() > MAX_SEGMENTS
+                || segments
+                    .iter()
+                    .any(|part| part.contains(['$', '/', '\\']) || matches!(*part, "." | ".."))
+            {
+                break;
+            }
+            self.included.extend(
+                (1..=segments.len())
+                    .filter_map(|len| segments.get(..len).map(|parents| parents.join(":"))),
+            );
+            rest = match tail {
+                [Punct(','), Punct(')'), ..] if parenthesized => return,
+                [Punct(','), next @ ..] => next,
+                [Punct(')'), after @ ..] if parenthesized && ends_value(after) => return,
+                after if !parenthesized && ends_value(after) => return,
+                _ => break,
+            };
+        }
+        self.unknown = true;
+    }
+
+    /// An assignment to `projectDir`, of which only `project(':a').projectDir = file('…')` is
+    /// understood.
+    fn relocate(&mut self, top: &Path, depth: usize, before: &[Token<'_>], value: &[Token<'_>]) {
+        let conditional = depth > 0
+            || matches!(
+                before,
+                [
+                    ..,
+                    Token::Punct(')') | Token::Word("else"),
+                    Token::Word("project"),
+                    Token::Punct('('),
+                    Token::Text(_),
+                    Token::Punct(')'),
+                    Token::Punct('.'),
+                ]
+            );
+        let project = relocated_project(before);
+        let written = match target(value).0 {
+            Applied::Relative(path) | Applied::FromProject(path) | Applied::FromRoot(path) => {
+                Some(top.join(path))
+            }
+            Applied::Unread => None,
+        };
+        match (project, written) {
+            (Some(project), Some(dir)) => {
+                let moved = self.moved.entry(project).or_default();
+                moved.dirs.insert(dir);
+                moved.certain |= !conditional;
+                if moved.dirs.len() > MAX_FILES {
+                    self.unknown = true;
+                }
+            }
+            _ => self.unknown = true,
+        }
+    }
+
+    /// The build scripts of every included project, in the settings directory `top`.
+    fn judge(self, oracle: &RoutingOracle, top: &Path) -> Evidence {
+        if self.unknown || self.included.len() > MAX_FILES || self.moved.len() > MAX_FILES {
+            return Evidence::Unknown;
+        }
+        let mut dirs = BTreeSet::new();
+        for project in &self.included {
+            self.directories(top, project, &mut dirs);
+            if dirs.len() > MAX_FILES {
+                return Evidence::Unknown;
+            }
+        }
+        Evidence::first(dirs.iter().map(|dir| build_scripts(oracle, top, dir)))
+    }
+
+    /// Every directory `project` can be in. Gradle places a child below where its parent is
+    /// when it is included, which may be before or after the parent moves, so both count.
+    fn directories(&self, top: &Path, project: &str, dirs: &mut BTreeSet<PathBuf>) {
+        if let Some(moved) = self.moved.get(project) {
+            dirs.extend(moved.dirs.iter().cloned());
+            if moved.certain {
+                return;
+            }
+        }
+        let parts: Vec<&str> = project.split(':').collect();
+        let below = |base: &Path, rest: &[&str]| {
+            rest.iter()
+                .fold(base.to_path_buf(), |dir, part| dir.join(part))
+        };
+        dirs.insert(below(top, &parts));
+        for len in 1..parts.len() {
+            let (parent, rest) = parts.split_at(len);
+            if let Some(moved) = self.moved.get(&parent.join(":")) {
+                dirs.extend(moved.dirs.iter().map(|dir| below(dir, rest)));
+            }
+        }
+    }
+}
+
+/// The evidence of the build scripts of the project in `dir`, which must stay in the workspace
+/// or below the settings directory `top`.
+fn build_scripts(oracle: &RoutingOracle, top: &Path, dir: &Path) -> Evidence {
+    let target = match std::fs::canonicalize(dir) {
+        Ok(target) => target,
+        // Gradle would not find a script there either.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Evidence::Default,
+        Err(_) => return Evidence::Unknown,
+    };
+    let inside = [&oracle.root, top]
+        .into_iter()
+        .any(|allowed| std::fs::canonicalize(allowed).is_ok_and(|root| target.starts_with(root)));
+    if !inside {
+        return Evidence::Unknown;
+    }
+    Evidence::first(["build.gradle", "build.gradle.kts"].map(|name| {
+        let path = dir.join(name);
+        check_file(&path, |content| script(oracle, dir, &path, content))
+    }))
+}
+
+/// The project whose directory `before`, ending `project(':a').`, assigns, without the leading
+/// colon. The root project is not one.
+fn relocated_project(before: &[Token<'_>]) -> Option<String> {
+    use Token::{Punct, Text, Word};
+    let [
+        ..,
+        Word("project"),
+        Punct('('),
+        Text(path),
+        Punct(')'),
+        Punct('.'),
+    ] = before
+    else {
+        return None;
+    };
+    let path = path.trim_matches(':');
+    (!path.is_empty() && !path.contains('$')).then(|| path.to_string())
+}
+
 /// The evidence of a script of the operator's, outside any project: what it applies is not read.
 pub(super) fn operator_script(content: &str) -> Evidence {
     let script = read(content);
@@ -146,15 +439,23 @@ pub(super) fn operator_script(content: &str) -> Evidence {
 fn shadows_directory(tokens: &[Token<'_>]) -> bool {
     use Token::{Punct, Word};
     let names = |name: &&str| DIRECTORY_NAMES.contains(name);
-    (0..tokens.len()).any(|at| match tokens.split_at(at).1 {
-        [
-            Word("def" | "val" | "var" | "String" | "File"),
-            Word(name),
-            ..,
-        ]
-        | [Word(name), Punct('-'), Punct('>'), ..] => names(name),
-        [Word(name), Punct('='), next, ..] => names(name) && *next != Punct('='),
-        _ => false,
+    (0..tokens.len()).any(|at| {
+        let (before, from) = tokens.split_at(at);
+        match from {
+            [
+                Word("def" | "val" | "var" | "String" | "File"),
+                Word(name),
+                ..,
+            ]
+            | [Word(name), Punct('-'), Punct('>'), ..] => names(name),
+            [Word(name), Punct('='), next, ..] => {
+                names(name)
+                    && *next != Punct('=')
+                    // Moving a subproject leaves the script's own directories alone.
+                    && !(*name == "projectDir" && relocated_project(before).is_some())
+            }
+            _ => false,
+        }
     })
 }
 
@@ -189,7 +490,7 @@ fn pull(applied: Applied<'_>, roots: &[PathBuf], relative: &[&Path]) -> Pull {
 
 /// The scripts named by the `apply` that `arguments` follow and `before` precedes. A call whose
 /// shape is not understood names a script that is not read.
-fn applied<'a>(before: &[Token<'a>], arguments: &[Token<'a>]) -> Vec<Applied<'a>> {
+fn applied<'a>(before: &[Token<'a>], arguments: &[Token<'a>], own_tasks: bool) -> Vec<Applied<'a>> {
     use Token::{Punct, Word};
     match before {
         // Adds a plugin, or declares a method of that name.
@@ -197,6 +498,12 @@ fn applied<'a>(before: &[Token<'a>], arguments: &[Token<'a>]) -> Vec<Applied<'a>
             return Vec::new();
         }
         [.., Word("fun" | "void" | "def")] => return Vec::new(),
+        // A copy specification of a task, not a script.
+        [chain @ .., Punct('.')]
+            if !own_tasks && matches!(arguments, [Punct('{'), ..]) && starts_with_tasks(chain) =>
+        {
+            return Vec::new();
+        }
         _ => {}
     }
     match arguments {
@@ -206,6 +513,85 @@ fn applied<'a>(before: &[Token<'a>], arguments: &[Token<'a>]) -> Vec<Applied<'a>
         [Punct('{'), body @ ..] => applied_in_closure(body),
         _ => applied_by_name(arguments).unwrap_or_else(|| vec![Applied::Unread]),
     }
+}
+
+/// Whether the script may give `tasks` another meaning, such as a variable or a parameter:
+/// every use of the container itself reads a member, indexes it or calls it.
+fn rebinds_tasks(tokens: &[Token<'_>]) -> bool {
+    use Token::{Punct, Word};
+    tokens.iter().enumerate().any(|(at, token)| {
+        *token == Word("tasks")
+            && !matches!(
+                tokens.get(at + 1),
+                Some(Punct('.' | '{' | '[' | '(' | '?' | '<'))
+            )
+    })
+}
+
+/// Whether the member chain ending `tokens`, such as `tasks.named("jar").get()`, starts at
+/// `tasks` and still answers with tasks: it names no project, and calls nothing that could
+/// answer with something else.
+fn starts_with_tasks(mut tokens: &[Token<'_>]) -> bool {
+    use Token::{Punct, Word};
+    let mut called = false;
+    loop {
+        match tokens {
+            // Arguments, type arguments and closures of a link in the chain.
+            [head @ .., Punct(close @ (')' | '>' | ']' | '}'))] => {
+                let open = match close {
+                    ')' => '(',
+                    '>' => '<',
+                    ']' => '[',
+                    _ => '{',
+                };
+                let Some(start) = opening(head, open, *close) else {
+                    return false;
+                };
+                let (before, group) = head.split_at(start);
+                if group
+                    .iter()
+                    .any(|token| matches!(token, Word(word) if PROJECT_WORDS.contains(word)))
+                {
+                    return false;
+                }
+                called = true;
+                tokens = before;
+            }
+            // `?.` and `!!.`.
+            [head @ .., Punct('?' | '!')] => tokens = head,
+            [head @ .., Word(name)] => {
+                let answers_tasks = if called {
+                    TASK_CALLS.contains(name)
+                } else {
+                    !PROJECT_WORDS.contains(name)
+                };
+                match head {
+                    [head @ .., Punct('.')] if answers_tasks => {
+                        called = false;
+                        tokens = head;
+                    }
+                    _ => return answers_tasks && *name == "tasks",
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Where the group closed just after `tokens` was opened.
+fn opening(tokens: &[Token<'_>], open: char, close: char) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (at, token) in tokens.iter().enumerate().rev() {
+        if *token == Token::Punct(close) {
+            depth += 1;
+        } else if *token == Token::Punct(open) {
+            if depth == 0 {
+                return Some(at);
+            }
+            depth -= 1;
+        }
+    }
+    None
 }
 
 /// The `from` calls of the `apply { … }` closure `tokens` starts inside of.

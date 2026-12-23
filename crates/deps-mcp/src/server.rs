@@ -215,9 +215,11 @@ impl Server {
 
     #[tool(
         description = "Resolve the latest version of one package from its ecosystem's default \
-                       registry, optionally also the latest satisfying a requirement. A name \
-                       the workspace or the operator routes elsewhere, or whose routing cannot \
-                       be determined, is refused as `private_source` and sent nowhere.",
+                       registry, optionally also the latest satisfying a requirement. Pass \
+                       `path`, a manifest in the workspace, to apply the configuration of a \
+                       subproject. A name the workspace or the operator routes elsewhere, or \
+                       whose routing cannot be determined, is refused as `private_source` and \
+                       sent nowhere.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn resolve_latest(

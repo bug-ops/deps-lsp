@@ -698,15 +698,17 @@ pub struct NuGetConfig {
     /// value="https://api.nuget.org/v3/index.json"/>` still resurrects it as a normal
     /// declared hop, exactly as it does after `<clear/>`.
     nuget_org_removed: bool,
+    /// The keys of the `<fallbackPackageFolders>` in effect, where restore looks first.
+    fallback_folders: Vec<String>,
     mapping: PackageSourceMapping,
-    /// A config file was there but could not be read, so a source may be missing.
+    /// A config file was there but could not be read, so a source may be missing: nothing
+    /// resolves to nuget.org, neither as the answer nor as the implicit tail of a chain.
     undetermined: bool,
 }
 
 impl NuGetConfig {
-    /// Whether a config file was there but could not be read, so
-    /// [`Self::resolve_source_for`] answering the public registry proves nothing. Only
-    /// [`resolve_for_routing`] looks.
+    /// Whether a config file that applies was there but could not be read or parsed, so
+    /// [`Self::resolve_source_for`] never answers the public registry.
     ///
     /// # Examples
     ///
@@ -724,6 +726,8 @@ impl NuGetConfig {
     ///
     /// [`Self::resolve_source_for`] answers which sources can be queried from here, so a local,
     /// UNC, V2 or otherwise rejected feed is missing from it although `NuGet` restores from it.
+    /// Restore also takes packages from a `<fallbackPackageFolders>` folder before asking any
+    /// source, so one of those in effect answers `false`.
     ///
     /// # Examples
     ///
@@ -735,8 +739,9 @@ impl NuGetConfig {
     /// ```
     #[must_use]
     pub fn asks_only_public(&self, package: &PackageName) -> bool {
-        // TODO(#2627): `fallbackPackageFolders` are not read, though restore takes packages
-        // from them before asking any source.
+        if !self.fallback_folders.is_empty() {
+            return false;
+        }
         // The V3 index, and the V2 addresses older configurations name.
         let nuget_org = |url: &str| {
             let url = url.trim_end_matches('/');
@@ -799,13 +804,19 @@ impl NuGetConfig {
     /// public [`DependencySource::Registry`] or has no usable source.
     #[must_use]
     pub fn resolve_for(&self, package: &PackageName) -> (DependencySource, Option<NuGetFeedRoute>) {
-        if !self.mapping.is_empty() {
+        let route = if self.mapping.is_empty() {
+            self.resolve_plain()
+        } else {
             let source = self.resolve_via_mapping(package);
             let route = matches!(source, DependencySource::AlternateRegistry { .. })
                 .then_some(NuGetFeedRoute::Mapped);
-            return (source, route);
+            (source, route)
+        };
+        // A file that could not be read may name another source.
+        if self.undetermined && route.0 == DependencySource::Registry {
+            return (DependencySource::UnresolvedRepository, None);
         }
-        self.resolve_plain()
+        route
     }
 
     /// Mirrors [`Self::resolve_source_for`]'s exact branching (mapping first, plain chain
@@ -1103,6 +1114,9 @@ impl NuGetConfig {
     fn resolve_plain(&self) -> (DependencySource, Option<NuGetFeedRoute>) {
         let valid_hops = self.valid_hops();
         if valid_hops.is_empty() {
+            if self.undetermined {
+                return (DependencySource::UnresolvedRepository, None);
+            }
             if self.implicit_public_fallback() {
                 return (DependencySource::Registry, None);
             }
@@ -1145,9 +1159,9 @@ impl NuGetConfig {
     /// Whether the implicit `nuget.org` tail hop is still in effect — `false` once either an
     /// ancestor's `<clear/>` (`cleared`) or an explicit `<remove key="nuget.org"/>`
     /// (`nuget_org_removed`, S4) has taken it out; both are sticky across the whole ancestor
-    /// walk.
+    /// walk. It is never in effect while the configuration is undetermined.
     fn implicit_public_fallback(&self) -> bool {
-        !self.cleared && !self.nuget_org_removed
+        !self.cleared && !self.nuget_org_removed && !self.undetermined
     }
 
     fn valid_hops(&self) -> Vec<ResolvedHop> {
@@ -1261,6 +1275,10 @@ struct TieredCredential {
 struct RawNuGetConfigFile {
     /// The document could not be parsed, so every declaration in it is lost.
     malformed: bool,
+    /// `<fallbackPackageFolders><clear/></fallbackPackageFolders>`.
+    fallback_cleared: bool,
+    /// Keys of `<fallbackPackageFolders><add .../></fallbackPackageFolders>`.
+    fallback_folders: Vec<String>,
     sources_cleared: bool,
     sources: Vec<RawSourceAdd>,
     /// Raw keys named by `<packageSources><remove key="..."/></packageSources>` (S4,
@@ -1288,6 +1306,7 @@ enum ConfigSection {
     Disabled,
     Credentials,
     Mapping,
+    FallbackFolders,
 }
 
 /// Parses one `NuGet.Config` file's content into its raw sections. Never fails: a malformed
@@ -1354,6 +1373,7 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                             "disabledPackageSources" => Some(ConfigSection::Disabled),
                             "packageSourceCredentials" => Some(ConfigSection::Credentials),
                             "packageSourceMapping" => Some(ConfigSection::Mapping),
+                            "fallbackPackageFolders" => Some(ConfigSection::FallbackFolders),
                             _ => None,
                         };
                     }
@@ -1362,6 +1382,15 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
 
                 match (section, local.as_str()) {
                     (Some(ConfigSection::Sources), "clear") => out.sources_cleared = true,
+                    (Some(ConfigSection::FallbackFolders), "clear") => out.fallback_cleared = true,
+                    (Some(ConfigSection::FallbackFolders), "add") => {
+                        let key = e
+                            .attributes()
+                            .flatten()
+                            .find(|attr| attr.key.local_name().as_ref() == "key")
+                            .map(|attr| decode_attr(&attr.value));
+                        out.fallback_folders.push(key.unwrap_or_default());
+                    }
                     (Some(ConfigSection::Sources), "remove") => {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "key" {
@@ -1478,6 +1507,9 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                     }
                     Some(ConfigSection::Mapping) if local == "packageSource" => {
                         mapping_source_key = None;
+                    }
+                    Some(ConfigSection::FallbackFolders) if local == "fallbackPackageFolders" => {
+                        section = None;
                     }
                     Some(ConfigSection::Credentials)
                         if credential_source.as_deref() == Some(local.as_str()) =>
@@ -1809,7 +1841,11 @@ pub fn resolve_with_context(
     user_profile_config: Option<&OperatorPath>,
     user_profile_sources: &AtomicToggle<UserProfileSources>,
 ) -> NuGetConfig {
-    let ancestors = collect_config_ancestors(manifest_dir, config_cache, user_profile_config);
+    let CollectedConfigs {
+        files: ancestors,
+        lost_project,
+        lost_user,
+    } = collect_config_ancestors(manifest_dir, config_cache, user_profile_config);
     let operator = user_profile_config
         .zip(
             ancestors
@@ -1830,7 +1866,10 @@ pub fn resolve_with_context(
 
     let accumulated = accumulate_config_tiers(&ancestors, &operator, policy, user_profile_sources);
 
-    bind_credentials_and_finalize(accumulated, config_cache, config_fingerprint)
+    let mut config = bind_credentials_and_finalize(accumulated, config_cache, config_fingerprint);
+    config.undetermined =
+        lost_project || (lost_user && user_profile_sources == UserProfileSources::Enabled);
+    config
 }
 
 /// The sources of `manifest_dir`'s projects, with the user-profile `NuGet.Config` found through
@@ -1859,12 +1898,7 @@ pub fn resolve_for_routing(
     env: &impl EnvSource,
 ) -> NuGetConfig {
     let candidates = user_profile_config_candidates(home, env);
-    let lost = |path: &Path| {
-        config_trust::may_exist(path)
-            && config_cache
-                .get_or_parse(path)
-                .is_none_or(|file| file.malformed)
-    };
+    let lost = |path: &Path| config_trust::may_exist(path) && is_lost(config_cache, path);
     let undetermined = candidates.iter().any(|path| lost(path.as_path()))
         || deps_core::fs_probe::config_ancestors(manifest_dir)
             .any(|dir| CONFIG_FILENAMES.iter().any(|name| lost(&dir.join(name))));
@@ -1878,7 +1912,7 @@ pub fn resolve_for_routing(
         user_profile.as_ref(),
         &AtomicToggle::new(UserProfileSources::Enabled),
     );
-    config.undetermined = undetermined;
+    config.undetermined |= undetermined;
     config
 }
 
@@ -1912,18 +1946,20 @@ fn collect_config_ancestors(
     manifest_dir: &Path,
     config_cache: &NuGetConfigCache,
     user_profile_config: Option<&OperatorPath>,
-) -> Vec<(ConfigTier, Arc<RawNuGetConfigFile>)> {
+) -> CollectedConfigs {
     let operator_files = OperatorFiles::new(user_profile_config);
     let mut repo_ancestors: Vec<Arc<RawNuGetConfigFile>> = Vec::new();
+    let mut lost_project = false;
 
     for dir in deps_core::fs_probe::config_ancestors(manifest_dir) {
         for name in CONFIG_FILENAMES {
             let candidate: PathBuf = dir.join(name);
             if deps_core::fs_probe::is_file(&candidate) {
-                if !operator_files.claims(&candidate)
-                    && let Some(parsed) = config_cache.get_or_parse(&candidate)
-                {
-                    repo_ancestors.push(parsed);
+                if !operator_files.claims(&candidate) {
+                    lost_project |= is_lost(config_cache, &candidate);
+                    if let Some(parsed) = config_cache.get_or_parse(&candidate) {
+                        repo_ancestors.push(parsed);
+                    }
                 }
                 break;
             }
@@ -1937,10 +1973,34 @@ fn collect_config_ancestors(
         .into_iter()
         .map(|f| (ConfigTier::Project, f))
         .collect();
+    let lost_user = user_profile_config.is_some_and(|path| {
+        config_trust::may_exist(path.as_path()) && is_lost(config_cache, path.as_path())
+    });
     if let Some(user_file) = user_profile_file {
         ancestors.push((ConfigTier::User, user_file));
     }
-    ancestors
+    CollectedConfigs {
+        files: ancestors,
+        lost_project,
+        lost_user,
+    }
+}
+
+/// What [`collect_config_ancestors`] found, and what it could not read.
+struct CollectedConfigs {
+    /// Leaf to root, the user-profile file last.
+    files: Vec<(ConfigTier, Arc<RawNuGetConfigFile>)>,
+    /// A repository file was there but could not be read or parsed.
+    lost_project: bool,
+    /// Likewise for the user-profile file.
+    lost_user: bool,
+}
+
+/// Whether the declarations of the existing file at `path` cannot be known.
+fn is_lost(config_cache: &NuGetConfigCache, path: &Path) -> bool {
+    config_cache
+        .get_or_parse(path)
+        .is_none_or(|file| file.malformed)
 }
 
 /// Content-derived identity of `ancestors`' exact config state (S2 fix, impl-critic, issue
@@ -1971,6 +2031,8 @@ struct AccumulatedConfig {
     sources: Vec<PackageSourceEntry>,
     cleared: bool,
     nuget_org_removed: bool,
+    /// Keys of the fallback folders left after every `<clear/>`.
+    fallback_folders: Vec<String>,
     disabled_raw: Vec<(String, String)>,
     repo_credentialed_raw: Vec<String>,
     user_credentialed_raw: Vec<String>,
@@ -2003,6 +2065,7 @@ fn accumulate_config_tiers(
     let mut sources: Vec<PackageSourceEntry> = Vec::new();
     let mut cleared = false;
     let mut nuget_org_removed = false;
+    let mut fallback_folders: Vec<String> = Vec::new();
     let mut disabled_raw: Vec<(String, String)> = Vec::new();
     let mut repo_credentialed_raw: Vec<String> = Vec::new();
     let mut user_credentialed_raw: Vec<String> = Vec::new();
@@ -2065,6 +2128,10 @@ fn accumulate_config_tiers(
             sources.clear();
             cleared = true;
         }
+        if file.fallback_cleared {
+            fallback_folders.clear();
+        }
+        fallback_folders.extend(file.fallback_folders.iter().cloned());
         for add in &file.sources {
             upsert_source(&mut sources, add, operator, policy, tier);
         }
@@ -2090,6 +2157,7 @@ fn accumulate_config_tiers(
         sources,
         cleared,
         nuget_org_removed,
+        fallback_folders,
         disabled_raw,
         repo_credentialed_raw,
         user_credentialed_raw,
@@ -2208,6 +2276,7 @@ fn bind_credentials_and_finalize(
         sources: accumulated.sources,
         cleared: accumulated.cleared,
         nuget_org_removed: accumulated.nuget_org_removed,
+        fallback_folders: accumulated.fallback_folders,
         mapping: accumulated.mapping,
         undetermined: false,
     }
@@ -4225,7 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn test_h1_malformed_config_file_resolves_as_if_absent() {
+    fn test_h1_malformed_config_file_contributes_nothing_and_leaves_names_unresolved() {
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -4238,9 +4307,10 @@ mod tests {
         let policy = all_policy();
         let config = resolve(dir.path(), &cache, &policy);
         assert!(config.resolved_chains().is_empty());
+        // #2615: the file may name a private feed, so nuget.org is not assumed.
         assert_eq!(
             config.resolve_source_for(&pkg("Any.Package")),
-            DependencySource::Registry
+            DependencySource::UnresolvedRepository
         );
     }
 
@@ -5748,7 +5818,7 @@ mod tests {
         let (ancestors, probes) =
             deps_core::fs_probe::measure(|| collect_config_ancestors(&current, &cache, None));
 
-        assert!(ancestors.is_empty());
+        assert!(ancestors.files.is_empty());
         assert_eq!(
             probes.stats,
             CONFIG_FILENAMES.len() * MAX_CONFIG_ANCESTOR_DEPTH,
@@ -5966,5 +6036,143 @@ mod tests {
         std::fs::write(dir.path().join("NuGet.Config"), "<configuration></wrong>").unwrap();
 
         assert!(routed(dir.path(), None).is_undetermined());
+    }
+
+    #[test]
+    fn a_fallback_package_folder_is_not_only_public() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("app");
+        std::fs::create_dir(&nested).unwrap();
+        let folders = |body: &str| {
+            format!(
+                "<configuration><fallbackPackageFolders>{body}</fallbackPackageFolders></configuration>"
+            )
+        };
+        std::fs::write(
+            dir.path().join("NuGet.Config"),
+            folders(r#"<add key="corp" value="/srv/packages"/>"#),
+        )
+        .unwrap();
+        let name = PackageName::new("Contoso.Core");
+
+        let inherited = routed(&nested, None).asks_only_public(&name);
+        std::fs::write(nested.join("NuGet.Config"), folders("<clear/>")).unwrap();
+        let cleared = routed(&nested, None).asks_only_public(&name);
+
+        assert!(!inherited);
+        assert!(cleared);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_as_a_file_leaves_routing_undetermined() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("NuGet.Config")).unwrap();
+
+        assert!(routed(dir.path(), None).is_undetermined());
+    }
+
+    #[test]
+    fn a_user_profile_config_that_is_a_directory_leaves_routing_undetermined() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".nuget/NuGet/NuGet.Config")).unwrap();
+
+        assert!(routed(dir.path(), Some(home.path())).is_undetermined());
+    }
+
+    #[test]
+    fn a_malformed_user_profile_config_counts_only_with_its_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("NuGet.Config");
+        std::fs::write(&user, "<configuration></wrong>").unwrap();
+        let user = OperatorPath::for_test(user);
+        let undetermined = |sources| {
+            resolve_with_context(
+                dir.path(),
+                &NuGetConfigCache::new(),
+                &all_policy(),
+                Some(&user),
+                &AtomicToggle::new(sources),
+            )
+            .is_undetermined()
+        };
+
+        assert!(!undetermined(UserProfileSources::Disabled));
+        assert!(undetermined(UserProfileSources::Enabled));
+    }
+
+    #[test]
+    fn a_deleted_user_profile_config_is_not_a_lost_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("NuGet.Config");
+        std::fs::write(&path, "<configuration/>").unwrap();
+        let user = OperatorPath::for_test(path.clone());
+        let cache = NuGetConfigCache::new();
+        let undetermined = || {
+            resolve_with_context(
+                dir.path(),
+                &cache,
+                &all_policy(),
+                Some(&user),
+                &AtomicToggle::new(UserProfileSources::Enabled),
+            )
+            .is_undetermined()
+        };
+
+        assert!(!undetermined());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!undetermined());
+    }
+
+    #[test]
+    fn the_fallback_folders_section_ends_at_its_own_tag() {
+        let parsed = parse_nuget_config_raw(
+            r#"<configuration>
+                 <fallbackPackageFolders>
+                   <add key="a" value="/a"></add>
+                   <add key="b" value="/b"/>
+                 </fallbackPackageFolders>
+                 <packageSources>
+                   <add key="corp" value="https://nuget.corp.invalid/v3/index.json"/>
+                 </packageSources>
+               </configuration>"#,
+        );
+
+        assert_eq!(parsed.fallback_folders, ["a", "b"]);
+        assert_eq!(parsed.sources.len(), 1);
+    }
+
+    /// #2615: a parse, not only a routing check, keeps names below a lost file unresolved, and no
+    /// chain ends in the implicit public feed.
+    #[test]
+    fn a_malformed_repository_config_resolves_nothing_to_nuget_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("app");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(dir.path().join("NuGet.Config"), "<configuration></wrong>").unwrap();
+        let name = PackageName::new("Contoso.Core");
+        let parse = |dir: &Path| resolve(dir, &NuGetConfigCache::new(), &all_policy());
+
+        let plain = parse(&nested);
+        std::fs::write(
+            nested.join("NuGet.Config"),
+            r#"<configuration><packageSources>
+                 <add key="corp" value="https://nuget.corp.invalid/v3/index.json"/>
+               </packageSources></configuration>"#,
+        )
+        .unwrap();
+        let declared = parse(&nested);
+
+        assert_eq!(
+            plain.resolve_source_for(&name),
+            DependencySource::UnresolvedRepository
+        );
+        assert_matches!(
+            declared.resolve_source_for(&name),
+            DependencySource::AlternateRegistry { .. }
+        );
+        assert!(!declared.resolved_chains()[0].implicit_public_fallback);
     }
 }

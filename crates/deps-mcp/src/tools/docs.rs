@@ -18,7 +18,7 @@ use deps_core::{
 };
 use deps_core::{ResolvedCandidatesMap, ResolvedVersionsMap};
 use deps_engine::classify::resolved::load_resolved_versions_with_gaps;
-use deps_engine::library_docs::{Confirmation, DocsError};
+use deps_engine::library_docs::{Confirmation, DocsError, LatestListed};
 use deps_engine::routing::{PublicName, Routing};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -89,8 +89,6 @@ enum Availability {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
 enum Note {
-    /// The README was not fetched to stay within the request limit; call again.
-    RequestBudget,
     /// Nothing was left of the README after removing hidden and active content.
     EmptyAfterSanitizing,
 }
@@ -335,11 +333,7 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
             };
             let selected = match explicit {
                 Some(version) => explicit_only(version),
-                None => {
-                    let (listing, confirmation) =
-                        listing(state, &ecosystem, &name, lookup.source()).await?;
-                    newest(listing, confirmation)
-                }
+                None => latest(state, &ecosystem, &name, lookup.source()).await?,
             };
             (name, selected)
         }
@@ -347,7 +341,11 @@ pub(crate) async fn library_docs(state: &Arc<State>, input: Input) -> Result<Out
 
     let mut docs = state
         .docs
-        .release(&name, selected.version.as_str(), selected.confirmation)
+        .release(
+            &name,
+            selected.version.as_str(),
+            selected.confirmation.clone(),
+        )
         .await
         .map_err(failure)?;
     if docs.deprecation.is_none() {
@@ -500,7 +498,7 @@ pub(super) async fn parse(
 
 /// What the workspace root manifest at `root` declares for `wanted`, or `None` when it cannot be
 /// read or does not declare it. One private declaration there makes the package private.
-async fn workspace_scan(
+pub(super) async fn workspace_scan(
     state: &Arc<State>,
     ecosystem: &Arc<dyn Ecosystem>,
     root: &Path,
@@ -525,8 +523,8 @@ type Locked<'a> = (&'a ResolvedVersionsMap, &'a ResolvedCandidatesMap);
 /// The declarations of one package found in a manifest.
 #[derive(Default)]
 pub(super) struct Scan {
-    found: bool,
-    inherited: bool,
+    pub(super) found: bool,
+    pub(super) inherited: bool,
     pub(super) private: bool,
     public: Option<(PackageName, DependencySource)>,
     occurrences: Vec<Occurrence>,
@@ -641,10 +639,10 @@ async fn select(
         .filter_map(|o| o.requirement.as_ref())
         .filter(|requirement| !requirement.as_str().is_empty())
         .collect();
-    let (listing, confirmation) = listing(state, ecosystem, name, source).await?;
     if requirements.is_empty() {
-        return Ok(newest(listing, confirmation));
+        return latest(state, ecosystem, name, source).await;
     }
+    let (listing, confirmation) = listing(state, ecosystem, name, source).await?;
     let versions = &listing.versions;
     let formatter = ecosystem.formatter();
     let mut picks = BTreeSet::new();
@@ -715,15 +713,51 @@ async fn listing(
     }
 }
 
+fn no_versions() -> Failure {
+    Failure::new(
+        FailureKind::PackageNotFound,
+        "the registry has no version of this package",
+    )
+}
+
+/// The release to document when neither the caller nor the manifest names one: the newest that
+/// the registry does not hide from its version lists.
+async fn latest(
+    state: &State,
+    ecosystem: &Arc<dyn Ecosystem>,
+    name: &PublicName,
+    source: &DependencySource,
+) -> Result<Selected, Failure> {
+    let Some(found) = state.docs.latest_listed(name).await else {
+        let (listing, confirmation) = listing(state, ecosystem, name, source).await?;
+        return Ok(newest(listing, confirmation));
+    };
+    let unselectable = |message| Failure::new(FailureKind::VersionUnselectable, message);
+    match found.map_err(failure)? {
+        LatestListed::Picked {
+            version,
+            confirmation,
+        } => Ok(Selected {
+            version,
+            method: Method::Latest,
+            locked: None,
+            confirmation,
+            deprecation: None,
+        }),
+        LatestListed::NoVersions => Err(no_versions()),
+        LatestListed::AllUnlisted => Err(unselectable(
+            "every release of this package is unlisted; pass `version`",
+        )),
+        LatestListed::NotFoundWithinLimit => Err(unselectable(
+            "no listed release found within the request limit; pass `version`",
+        )),
+    }
+}
+
 fn package_versions(versions: &[Box<dyn deps_core::Version>]) -> Result<Listing, Failure> {
     let latest = find_latest_stable(versions)
         .or_else(|| versions.first().map(AsRef::as_ref))
-        .ok_or_else(|| {
-            Failure::new(
-                FailureKind::PackageNotFound,
-                "the registry has no version of this package",
-            )
-        })?;
+        .ok_or_else(no_versions)?;
     let available = versions
         .iter()
         .map(|version| version.version_string().clone())
@@ -833,16 +867,7 @@ async fn answer(
         Readme::NotPublished => (Availability::NotPublished, links_only, None),
         Readme::LinksOnly => (Availability::LinksOnly, links_only, None),
         Readme::Unsupported => (Availability::Unsupported, None, None),
-        Readme::OmittedForBudget => (
-            Availability::Available,
-            links_only,
-            Some(Note::RequestBudget),
-        ),
     };
-    let mut omitted_fields = names(&rendered.omitted_fields);
-    if matches!(docs.readme, Readme::OmittedForBudget) {
-        omitted_fields.push("readme");
-    }
     let requested = selected.as_ref().map(|s| clean(s.version.as_str()));
     // `exactness` says whether the content, unlike the metadata, is this release's own.
     // A text the registry keeps for the whole package has no version of its own (FR-005).
@@ -858,10 +883,7 @@ async fn answer(
         .filter(|_| !matches!(availability, Availability::Unsupported) && !package_level);
     let format = match &docs.readme {
         Readme::Text { format, .. } => Some(format.as_str()),
-        Readme::NotPublished
-        | Readme::LinksOnly
-        | Readme::Unsupported
-        | Readme::OmittedForBudget => None,
+        Readme::NotPublished | Readme::LinksOnly | Readme::Unsupported => None,
     };
     let locked = selected
         .as_ref()
@@ -884,7 +906,7 @@ async fn answer(
         note,
         removed_content: removed(rendered.removed),
         truncated_fields: names(&rendered.truncated_fields),
-        omitted_fields,
+        omitted_fields: names(&rendered.omitted_fields),
         sections_total: rendered.sections_total,
         next: rendered.next.map(SectionId::get),
         untrusted: Untrusted {
@@ -907,20 +929,4 @@ async fn answer(
 fn rfc3339(time: std::time::SystemTime) -> Option<String> {
     let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     PublishTime::from_unix_secs(i64::try_from(seconds).ok()?).to_rfc3339()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_readme_left_out_for_the_budget_is_listed_as_omitted() {
-        let docs = ReleaseDocs::new(Readme::OmittedForBudget);
-
-        let output = answer(EcosystemId::NuGet, "Widget".into(), None, docs, None)
-            .await
-            .unwrap();
-
-        assert_eq!(output.omitted_fields, ["readme"]);
-    }
 }

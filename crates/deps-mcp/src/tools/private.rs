@@ -13,7 +13,7 @@ use deps_core::fs_probe::{EntryKind, read_dir_bounded};
 use deps_core::{Ecosystem, PackageKey, PackageName};
 use deps_engine::routing::{Routing, RoutingScope};
 
-use super::docs::{Scan, parse};
+use super::docs::{Scan, parse, workspace_scan};
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
 use crate::workspace::{LoadedManifest, load_manifest};
@@ -47,6 +47,45 @@ pub(super) async fn route(
         return Ok(Routing::Private);
     }
     Ok(routing)
+}
+
+/// The routing of a package for the project the caller's `manifest` belongs to; `declared_name`
+/// is its manifest spelling and `name` the registry's.
+///
+/// A private declaration of the package, in the manifest or in the workspace root it inherits
+/// from, wins. A public declaration in the manifest decides. A manifest that does not declare
+/// the package says nothing against the root, so the root is asked as well.
+pub(super) async fn route_in_manifest(
+    state: &Arc<State>,
+    ecosystem: &Arc<dyn Ecosystem>,
+    manifest: &LoadedManifest,
+    (declared_name, name): (&PackageName, &PackageName),
+) -> Result<Routing, Failure> {
+    let Ok(uri) = url::Url::from_file_path(&manifest.uri_path) else {
+        return Ok(Routing::Private);
+    };
+    let parsed = parse(ecosystem, manifest, &uri).await?;
+    let wanted = PackageKey::new(declared_name, ecosystem.formatter());
+    let locked = (&Default::default(), &Default::default());
+    let mut scan = Scan::default();
+    scan.read(parsed.as_ref(), ecosystem, &wanted, locked);
+    if scan.private {
+        return Ok(Routing::Private);
+    }
+    if scan.inherited {
+        let Some(root) = parsed.workspace_root() else {
+            return Ok(Routing::Private);
+        };
+        let inherited = workspace_scan(state, ecosystem, root, &wanted, locked).await;
+        if inherited.is_none_or(|declaration| declaration.private) {
+            return Ok(Routing::Private);
+        }
+    }
+    let routing = route(state, ecosystem, name, Some(manifest)).await?;
+    if scan.found || routing == Routing::Private {
+        return Ok(routing);
+    }
+    route(state, ecosystem, name, None).await
 }
 
 async fn blocking<T: Send + 'static>(

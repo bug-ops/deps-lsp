@@ -8,9 +8,12 @@ use crate::report::CheckContext;
 use deps_core::cache::{CacheMode, PersistenceTarget};
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::{EnvSource, RegistryAccessPolicy, RegistryEnvironment};
+use deps_core::operator_routing::OperatorRoutes;
 use deps_core::osv::{OsvClient, OsvEndpoint};
 use deps_core::policy_config::{PolicyConfig, WorkspaceRegistriesEffect};
 use deps_core::{DepsDevClient, EcosystemRegistry, HttpCache, NetworkMode};
+#[cfg(not(test))]
+use deps_engine::routing::OperatorConfig;
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,6 +100,8 @@ pub struct RuntimeHandles {
     lockfile_cache: Arc<deps_core::lockfile::LockFileCache>,
     cache: Arc<HttpCache>,
     ecosystem_registry: EcosystemRegistry,
+    /// Shared with the parsers in `ecosystem_registry`, which record notices in it.
+    operator_routes: OperatorRoutes,
 }
 
 impl std::fmt::Debug for RuntimeHandles {
@@ -113,6 +118,13 @@ impl RuntimeHandles {
     #[must_use]
     pub const fn ecosystem_registry(&self) -> &EcosystemRegistry {
         &self.ecosystem_registry
+    }
+
+    /// The operator's routing settings the parsers judge the public registry by, and the
+    /// notices of what they kept from it.
+    #[must_use]
+    pub const fn operator_routes(&self) -> &OperatorRoutes {
+        &self.operator_routes
     }
 
     /// The shared OSV client.
@@ -154,14 +166,16 @@ impl RuntimeHandles {
     }
 
     /// A guard that prints the run's one-time notices on drop: "system proxy bypassed", if a
-    /// request went over a guarded (workspace-declared) transport, and
-    /// [`deps_core::osv::GoIndexNotice`].
+    /// request went over a guarded (workspace-declared) transport,
+    /// [`deps_core::osv::GoIndexNotice`], and
+    /// [`deps_core::operator_routing::OperatorNotice`].
     #[must_use]
     pub fn egress_notice_guard(&self, binary: &'static str) -> EgressNoticeOnExit {
         EgressNoticeOnExit {
             binary,
             policy: Arc::clone(self.cache.registry_policy()),
             osv: Arc::clone(&self.osv),
+            operator_routes: self.operator_routes.clone(),
         }
     }
 }
@@ -171,6 +185,7 @@ pub struct EgressNoticeOnExit {
     binary: &'static str,
     policy: Arc<RegistryAccessPolicy>,
     osv: Arc<OsvClient>,
+    operator_routes: OperatorRoutes,
 }
 
 impl std::fmt::Debug for EgressNoticeOnExit {
@@ -192,6 +207,9 @@ impl Drop for EgressNoticeOnExit {
         }
         if let Some(notice) = self.osv.take_go_index_notice() {
             eprintln!("{}: warning: {notice}", self.binary);
+        }
+        for notice in self.operator_routes.take_notices() {
+            eprintln!("{}: {notice}", self.binary);
         }
     }
 }
@@ -262,7 +280,25 @@ fn apply_test_http_mirror(
     }
 }
 
+/// The operator's own settings, which the parsers judge the public registry by (#2614).
+#[cfg(not(test))]
+fn operator_routes(source: impl EnvSource + Send + Sync + 'static) -> OperatorRoutes {
+    OperatorRoutes::new(Arc::new(OperatorConfig::new(
+        deps_core::config_trust::OperatorPath::home(),
+        Arc::new(source),
+    )))
+}
+
+/// Unit tests must not be judged by the settings of the machine they run on.
+#[cfg(test)]
+fn operator_routes(_: impl EnvSource) -> OperatorRoutes {
+    OperatorRoutes::default()
+}
+
 /// Builds the handles for `policy`, reading registry routing from `source`.
+///
+/// The parsers of the registry also read the operator's package manager settings, from `source`,
+/// the home directory and the machine's configuration files.
 ///
 /// The warnings are returned in the order they were found; the caller reports them.
 ///
@@ -284,7 +320,7 @@ fn apply_test_http_mirror(
 #[must_use]
 pub fn build_runtime_handles(
     policy: &PolicyConfig,
-    source: &impl EnvSource,
+    source: &(impl EnvSource + Clone + Send + Sync + 'static),
     osv_endpoint: &OsvEndpoint,
 ) -> (RuntimeHandles, Vec<StartupWarning>) {
     let environment = RegistryEnvironment::read(source);
@@ -301,8 +337,10 @@ pub fn build_runtime_handles(
     // resolution hit the same mtime-keyed cache instance, instead of each parsing the lock
     // file independently — the same double-parse `deps-lsp`'s `ServerState` avoids.
     let lockfile_cache = Arc::new(deps_core::lockfile::LockFileCache::new());
+    let operator_routes = operator_routes(source.clone());
     let ecosystem_runtime = EcosystemRuntime::from_policy(policy, &environment)
-        .with_lockfile_cache(Arc::clone(&lockfile_cache));
+        .with_lockfile_cache(Arc::clone(&lockfile_cache))
+        .with_operator_routing(operator_routes.clone());
     #[cfg(all(feature = "test-util", feature = "npm"))]
     let ecosystem_runtime = with_test_npm_public_base(ecosystem_runtime, source, &mut warnings);
     #[cfg(feature = "swift")]
@@ -330,6 +368,7 @@ pub fn build_runtime_handles(
         lockfile_cache,
         cache,
         ecosystem_registry,
+        operator_routes,
     };
     (handles, warnings)
 }

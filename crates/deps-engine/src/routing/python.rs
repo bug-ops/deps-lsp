@@ -1,13 +1,18 @@
 //! `PyPI`: the index settings of pip, uv, pipenv, PDM and Poetry.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use deps_core::config_trust::may_exist;
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
+use deps_core::operator_routing::OperatorSetting;
 use toml_span::value::{Table, Value};
 
+use super::follow::MAX_FILES;
 use super::{
-    ConfigFile, Evidence, Project, RoutingOracle, check_files, is_public_url, read_config,
+    ConfigFile, Evidence, Finding, Project, RoutingOracle, check_file, check_files, finding,
+    is_public_url, read_config, variable, verdict,
 };
 
 const PUBLIC: [&str; 2] = ["https://pypi.org/simple", "https://pypi.python.org/simple"];
@@ -51,73 +56,139 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 
 pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     Evidence::first(
-        std::iter::once_with(|| environment(oracle))
-            .chain(std::iter::once_with(|| configuration(oracle, &project.dir)))
+        std::iter::once_with(|| verdict(operator(oracle, Some(&project.dir))))
             .chain(std::iter::once_with(|| manifests(project))),
     )
 }
 
-fn environment(oracle: &RoutingOracle) -> Evidence {
-    let indexes = INDEX_VARS.iter().map(|&name| match oracle.var(name) {
-        Ok(value) => Evidence::rerouted_if(
-            value.is_some_and(|value| value.split_whitespace().any(|url| !is_public_index(url))),
-        ),
-        Err(unknown) => unknown,
-    });
-    let switches = ["PIP_NO_INDEX", "UV_NO_INDEX"]
-        .iter()
-        .map(|&name| match oracle.var(name) {
-            Ok(value) => Evidence::rerouted_if(value.is_some_and(|value| is_truthy(&value))),
-            Err(unknown) => unknown,
-        });
-    let links = ["PIP_FIND_LINKS", "UV_FIND_LINKS"]
-        .iter()
-        .map(|&name| match oracle.var(name) {
-            Ok(value) => Evidence::rerouted_if(value.is_some()),
-            Err(unknown) => unknown,
-        });
-    let included = INCLUDE_VARS.iter().map(|&name| match oracle.var(name) {
-        Ok(files) => Evidence::first(
-            files
-                .iter()
-                .flat_map(|files| files.split_whitespace())
-                .map(|file| included_by_variable(Path::new(file))),
-        ),
-        Err(unknown) => unknown,
-    });
-    Evidence::first(indexes.chain(switches).chain(links).chain(included))
+/// The operator's environment and pip, uv and PDM configuration. Without a project directory
+/// only the user's and the machine's files are read.
+pub(super) fn operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
+    let includes = RefCell::default();
+    environment(oracle, dir, &includes).or_else(|| configuration(oracle, dir, &includes))
 }
 
-/// A relative file depends on where the tool is started, so it cannot be judged.
-fn included_by_variable(path: &Path) -> Evidence {
-    if !path.is_absolute() {
-        return Evidence::Unknown;
+fn environment(
+    oracle: &RoutingOracle,
+    dir: Option<&Path>,
+    includes: &RefCell<Includes>,
+) -> Finding {
+    let judged = |name: &'static str, check: &dyn Fn(&str) -> Evidence| {
+        let evidence = oracle.var(name).map_or_else(
+            |unknown| unknown,
+            |value| value.map_or(Evidence::Default, |value| check(&value)),
+        );
+        finding(variable(name), evidence)
+    };
+    let indexes = |value: &str| {
+        Evidence::rerouted_if(value.split_whitespace().any(|url| !is_public_index(url)))
+    };
+    let switch = |value: &str| Evidence::rerouted_if(is_truthy(value));
+    let links = |_: &str| Evidence::Rerouted;
+    let files = |value: &str| {
+        Evidence::first(
+            value
+                .split_whitespace()
+                .map(|file| includes.borrow_mut().judge(file, dir)),
+        )
+    };
+    INDEX_VARS
+        .into_iter()
+        .find_map(|name| judged(name, &indexes))
+        .or_else(|| {
+            ["PIP_NO_INDEX", "UV_NO_INDEX"]
+                .into_iter()
+                .find_map(|name| judged(name, &switch))
+        })
+        .or_else(|| {
+            ["PIP_FIND_LINKS", "UV_FIND_LINKS"]
+                .into_iter()
+                .find_map(|name| judged(name, &links))
+        })
+        .or_else(|| {
+            INCLUDE_VARS
+                .into_iter()
+                .find_map(|name| judged(name, &files))
+        })
+}
+
+/// The requirements files the operator's settings name, read once however often they are named.
+#[derive(Debug, Default)]
+struct Includes {
+    named: usize,
+    seen: HashSet<PathBuf>,
+}
+
+impl Includes {
+    /// A requirements file read on every run. A relative one depends on where the tool is
+    /// started, so every file of that name from the project upwards counts; a URL, a path below
+    /// a home directory, or a file found nowhere, absolute or not, cannot be judged. So do more
+    /// names than any real configuration holds.
+    fn judge(&mut self, target: &str, dir: Option<&Path>) -> Evidence {
+        self.named += 1;
+        if self.named > MAX_FILES || target.contains("://") || target.starts_with('~') {
+            return Evidence::Unknown;
+        }
+        let path = Path::new(target);
+        let candidates: Vec<PathBuf> = if path.is_absolute() {
+            vec![path.to_path_buf()]
+        } else {
+            above(dir).map(|dir| dir.join(path)).collect()
+        };
+        let found: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|path| may_exist(path))
+            .collect();
+        if found.is_empty() {
+            return Evidence::Unknown;
+        }
+        Evidence::first(found.iter().map(|path| {
+            if !self.seen.insert(path.clone()) {
+                return Evidence::Default;
+            }
+            check_file(path, |content| {
+                requirement_options(path, content, &mut self.seen, 0)
+            })
+        }))
     }
-    check_files([path.to_path_buf()], |content| requirements(path, content))
 }
 
 /// The user's and the machine's pip, uv and PDM configuration, and `uv.toml` and `pdm.toml`
 /// above the project.
-fn configuration(oracle: &RoutingOracle, dir: &Path) -> Evidence {
-    let files = (
-        pip_files(oracle, dir),
-        uv_files(oracle, dir),
-        pdm_files(oracle, dir),
-    );
-    let (pip, uv, pdm) = match files {
-        (Ok(pip), Ok(uv), Ok(pdm)) => (pip, uv, pdm),
-        (Err(unknown), ..) | (_, Err(unknown), _) | (.., Err(unknown)) => return unknown,
+fn configuration(
+    oracle: &RoutingOracle,
+    dir: Option<&Path>,
+    includes: &RefCell<Includes>,
+) -> Finding {
+    let judged = |setting: OperatorSetting,
+                  files: Result<Vec<PathBuf>, Evidence>,
+                  check: &dyn Fn(&str) -> Evidence| {
+        let evidence = files.map_or_else(|unknown| unknown, |files| check_files(files, check));
+        finding(setting, evidence)
     };
-    Evidence::first(
-        std::iter::once_with(|| check_files(pip, pip_config))
-            .chain(std::iter::once_with(|| check_files(uv, uv_config)))
-            .chain(std::iter::once_with(|| check_files(pdm, pdm_config))),
+    judged(
+        OperatorSetting::PipConfig,
+        pip_files(oracle, dir),
+        &|content| pip_config(content, dir, &mut includes.borrow_mut()),
     )
+    .or_else(|| judged(OperatorSetting::UvConfig, uv_files(oracle, dir), &uv_config))
+    .or_else(|| {
+        judged(
+            OperatorSetting::PdmConfig,
+            pdm_files(oracle, dir),
+            &pdm_config,
+        )
+    })
 }
 
-fn pdm_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+/// The directories from the project upwards, none without a project.
+fn above(dir: Option<&Path>) -> impl Iterator<Item = &Path> {
+    dir.into_iter().flat_map(config_ancestors)
+}
+
+fn pdm_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
     let config = |dir: PathBuf| dir.join("pdm").join("config.toml");
-    let mut files: Vec<PathBuf> = config_ancestors(dir)
+    let mut files: Vec<PathBuf> = above(dir)
         .flat_map(|dir| ["pdm.toml", ".pdm.toml"].map(|name| dir.join(name)))
         .collect();
     files.push(oracle.system("etc/xdg/pdm/config.toml"));
@@ -161,7 +232,7 @@ fn pdm_config(content: &str) -> Evidence {
     Evidence::rerouted_if(pypi.is_some_and(|pypi| pypi.as_table().is_none_or(names_other_url)))
 }
 
-fn pip_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+fn pip_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
     let mut files: Vec<PathBuf> = [
         "etc/pip.conf",
         "etc/xdg/pip/pip.conf",
@@ -189,7 +260,7 @@ fn pip_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidenc
     let environments = oracle
         .var_path("VIRTUAL_ENV")?
         .into_iter()
-        .chain(config_ancestors(dir).map(|dir| dir.join(".venv")));
+        .chain(above(dir).map(|dir| dir.join(".venv")));
     files.extend(environments.flat_map(|venv| ["pip.conf", "pip.ini"].map(|name| venv.join(name))));
     // The null device turns pip's configuration files off; reading the others only adds caution.
     if let Some(named) = oracle.var("PIP_CONFIG_FILE")?
@@ -201,11 +272,9 @@ fn pip_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidenc
     Ok(files)
 }
 
-fn uv_files(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+fn uv_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
     let uv_toml = |dir: PathBuf| dir.join("uv").join("uv.toml");
-    let mut files: Vec<PathBuf> = config_ancestors(dir)
-        .map(|dir| dir.join("uv.toml"))
-        .collect();
+    let mut files: Vec<PathBuf> = above(dir).map(|dir| dir.join("uv.toml")).collect();
     files.push(oracle.system("etc/uv/uv.toml"));
     files.extend(config_dirs(oracle)?.map(uv_toml));
     files.extend(oracle.config_home()?.map(uv_toml));
@@ -235,12 +304,12 @@ fn manifests(project: &Project<'_>) -> Evidence {
             "Pipfile" => pipfile(&manifest.content),
             _ => requirements(&manifest.path, &manifest.content),
         });
-    let above = config_ancestors(&project.dir).map(|dir| dir.join("pyproject.toml"));
+    let parents = config_ancestors(&project.dir).map(|dir| dir.join("pyproject.toml"));
     let hatch = config_ancestors(&project.dir).map(|dir| dir.join("hatch.toml"));
     Evidence::first(
         named
             .chain(std::iter::once_with(|| {
-                check_files(above, |content| pyproject(content, project.name))
+                check_files(parents, |content| pyproject(content, project.name))
             }))
             .chain(std::iter::once_with(|| check_files(hatch, hatch_file))),
     )
@@ -270,7 +339,7 @@ fn is_public_index(value: &str) -> bool {
 }
 
 /// Reads a `pip.conf`: INI keys of any section, with indented continuation lines.
-fn pip_config(content: &str) -> Evidence {
+fn pip_config(content: &str, dir: Option<&Path>, includes: &mut Includes) -> Evidence {
     const KEYS: [&str; 7] = [
         "constraint",
         "requirement",
@@ -304,17 +373,21 @@ fn pip_config(content: &str) -> Evidence {
             }
             None => trimmed,
         };
-        let rerouted = match current {
+        let found = match current {
             Some("index-url" | "pypi-url" | "extra-index-url") => {
-                value.split_whitespace().any(|url| !is_public_index(url))
+                Evidence::rerouted_if(value.split_whitespace().any(|url| !is_public_index(url)))
             }
-            // A file named here is not followed.
-            Some("find-links" | "constraint" | "requirement") => !value.is_empty(),
-            Some("no-index") => !value.is_empty() && is_truthy(value),
-            _ => false,
+            Some("constraint" | "requirement") => Evidence::first(
+                value
+                    .split_whitespace()
+                    .map(|file| includes.judge(file, dir)),
+            ),
+            Some("find-links") => Evidence::rerouted_if(!value.is_empty()),
+            Some("no-index") => Evidence::rerouted_if(!value.is_empty() && is_truthy(value)),
+            _ => Evidence::Default,
         };
-        if rerouted {
-            return Evidence::Rerouted;
+        if found != Evidence::Default {
+            return found;
         }
     }
     Evidence::Default
@@ -555,6 +628,9 @@ fn include(from: &Path, target: &str, seen: &mut HashSet<PathBuf>, depth: usize)
     if !seen.insert(path.clone()) {
         return Evidence::Default;
     }
+    if seen.len() > MAX_FILES {
+        return Evidence::Unknown;
+    }
     match read_config(&path) {
         ConfigFile::Missing => Evidence::Default,
         ConfigFile::Unreadable => Evidence::Unknown,
@@ -575,14 +651,22 @@ mod tests {
             "[global]\nno-index = true",
             "[global]\nfind-links = /srv/wheels",
         ] {
-            assert_eq!(pip_config(config), Evidence::Rerouted, "{config}");
+            assert_eq!(
+                pip_config(config, None, &mut Includes::default()),
+                Evidence::Rerouted,
+                "{config}"
+            );
         }
         for config in [
             "[global]\nindex-url = https://pypi.org/simple/\ntimeout = 5",
             "[global]\nno-index = false",
             "# index-url = https://r.example/simple",
         ] {
-            assert_eq!(pip_config(config), Evidence::Default, "{config}");
+            assert_eq!(
+                pip_config(config, None, &mut Includes::default()),
+                Evidence::Default,
+                "{config}"
+            );
         }
     }
 

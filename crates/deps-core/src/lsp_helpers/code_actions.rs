@@ -300,6 +300,9 @@ fn build_unsatisfiable_fix_action<F: DependencyFormatter>(
     }
 
     let latest = package_versions.latest.clone();
+    if formatter.target_lacks_called_path(dep, &latest) {
+        return None;
+    }
     // A held `latest` is never proposed as the fix.
     let gate = crate::native_cooldown::NativeGate::for_dependency(dep, &key, &versions);
     if matches!(
@@ -1106,6 +1109,9 @@ where
                 "update-to-version refactor code action",
                 item.version.as_str(),
             );
+            continue;
+        }
+        if formatter.target_lacks_called_path(dep, &item.version) {
             continue;
         }
         let (live_published_at, live_missing) = live_publish_data

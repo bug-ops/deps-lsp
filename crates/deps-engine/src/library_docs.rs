@@ -16,7 +16,7 @@ use deps_core::cache::{
 use deps_core::library_docs::sources::{self, SourceError};
 use deps_core::library_docs::{DocFormat, MAX_DOCUMENT_BYTES, Readme, ReadmeScope, ReleaseDocs};
 use deps_core::net_policy::TrustedPrefix;
-use deps_core::{DepsError, EcosystemId, HttpCache, Version, is_dot_segment};
+use deps_core::{ConcreteVersion, DepsError, EcosystemId, HttpCache, Version, is_dot_segment};
 use url::Url;
 
 use crate::routing::PublicName;
@@ -31,17 +31,19 @@ const JSON: Option<&str> = Some("application/json");
 /// How many such extracts are kept; each holds at most one README.
 const MAX_EXTRACTS: usize = 8;
 
-/// What is left of the request limit of one documentation call (spec 110, NFR-PERF-001).
+/// What is left of the request limit of one documentation call (spec 110, NFR-PERF-001), for
+/// the registration pages read while looking for the newest listed release.
 ///
-/// Counts the documents a call reads, cached or not. What is left depends on the request limit
-/// already spent finding the version and the service index, so a cold and a warm call can differ:
-/// what was not read is listed in [`ReleaseDocs::not_read`] or marked as omitted.
+/// Counts the documents a call reads, cached or not. What is left depends on whether the service
+/// index is already resolved, so a cold and a warm call can differ.
 #[cfg(feature = "nuget")]
 struct RequestBudget(u8);
 
 #[cfg(feature = "nuget")]
 impl RequestBudget {
-    const PER_CALL: u8 = 3;
+    const PER_CALL: u8 = 6;
+    /// The manifest and the README of the picked release.
+    const RELEASE: u8 = 2;
 
     const fn after(spent: u8) -> Self {
         Self(Self::PER_CALL.saturating_sub(spent))
@@ -112,15 +114,43 @@ impl Extracts {
 }
 
 /// How the version being documented is known to exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmation {
     /// Named by the caller or a lock file; the registry has not been asked yet.
     Unconfirmed,
     /// Picked from the registry's own version list.
     Listed,
-    /// Listed by a call that also had to resolve the registry's service index, which leaves
-    /// one request fewer for the release itself.
-    ListedOnColdStart,
+    /// Picked as the newest release the registry shows in its lists, which also read its status.
+    Picked(ListingStatus),
+}
+
+/// The listing state and deprecation of one release, as the registry recorded them.
+///
+/// Only [`DocsSources::latest_listed`] creates one outside this crate, so a
+/// [`Confirmation::Picked`] cannot claim a pick that was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingStatus {
+    unlisted: bool,
+    deprecation: Option<String>,
+    retrieved_at: SystemTime,
+}
+
+/// What the search for the newest listed release found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LatestListed {
+    /// The newest stable release the registry lists, else the newest listed prerelease.
+    Picked {
+        /// The release.
+        version: ConcreteVersion,
+        /// Pass to [`DocsSources::release`], which then does not read the status again.
+        confirmation: Confirmation,
+    },
+    /// The registry's version list is empty.
+    NoVersions,
+    /// Every release is unlisted.
+    AllUnlisted,
+    /// Releases remain that could not be shown to be listed within the request limit.
+    NotFoundWithinLimit,
 }
 
 /// Why a release's documentation could not be read.
@@ -336,17 +366,135 @@ impl DocsSources {
         &self,
         name: &PackageName,
     ) -> Result<(Vec<Box<dyn Version>>, Confirmation), DocsError> {
-        let confirmation = if self.nuget.has_service_index() {
-            Confirmation::Listed
-        } else {
-            Confirmation::ListedOnColdStart
-        };
         let versions = self.nuget.flat_versions(name.as_str()).await?;
         let versions = versions
             .into_iter()
             .map(|version| Box::new(version) as Box<dyn Version>)
             .collect();
-        Ok((versions, confirmation))
+        Ok((versions, Confirmation::Listed))
+    }
+
+    /// The newest release of `name` that the registry shows in its lists, for a caller who
+    /// named no version.
+    ///
+    /// `None` means the ecosystem's own version list already leaves hidden releases out, so
+    /// its latest is the one to use.
+    ///
+    /// # Errors
+    ///
+    /// The inner result fails as [`Self::release`] does, also when the listing state of a
+    /// candidate cannot be read: a pick is never made on unread data.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use deps_engine::library_docs::{DocsSources, LatestListed};
+    /// # async fn documented(
+    /// #     name: &deps_engine::routing::PublicName,
+    /// # ) -> Result<(), deps_engine::library_docs::DocsError> {
+    /// let sources = DocsSources::new(Arc::new(deps_core::HttpCache::new()));
+    ///
+    /// if let Some(found) = sources.latest_listed(name).await
+    ///     && let LatestListed::Picked { version, confirmation } = found?
+    /// {
+    ///     let _ = sources.release(name, version.as_str(), confirmation).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg_attr(
+        not(feature = "nuget"),
+        expect(
+            clippy::unused_async_trait_impl,
+            reason = "only the NuGet search awaits"
+        )
+    )]
+    pub async fn latest_listed(
+        &self,
+        name: &PublicName,
+    ) -> Option<Result<LatestListed, DocsError>> {
+        match name.ecosystem() {
+            #[cfg(feature = "nuget")]
+            EcosystemId::NuGet => Some(self.nuget_latest_listed(name.name().as_str()).await),
+            #[cfg(not(feature = "nuget"))]
+            EcosystemId::NuGet => None,
+            EcosystemId::Cargo
+            | EcosystemId::Npm
+            | EcosystemId::Deno
+            | EcosystemId::Pypi
+            | EcosystemId::Go
+            | EcosystemId::Bundler
+            | EcosystemId::Dart
+            | EcosystemId::Maven
+            | EcosystemId::Gradle
+            | EcosystemId::Composer
+            | EcosystemId::Swift
+            | EcosystemId::GithubActions
+            | EcosystemId::GitlabCi
+            | EcosystemId::PreCommit => None,
+        }
+    }
+
+    /// Takes stable releases newest first, then prereleases, until the registration hive shows
+    /// one of them as listed.
+    #[cfg(feature = "nuget")]
+    async fn nuget_latest_listed(&self, name: &str) -> Result<LatestListed, DocsError> {
+        let service_index = u8::from(!self.nuget.has_service_index());
+        let versions = self.nuget.flat_versions(name).await?;
+        if versions.is_empty() {
+            return Ok(LatestListed::NoVersions);
+        }
+        let files = self
+            .nuget
+            .registration_files(name)
+            .await?
+            .ok_or(DocsError::Unavailable)?;
+        let (mut registration, mut retrieved_at) = self.registration_index(&files).await?;
+        // The version list and the registration index are the two other requests spent.
+        let mut pages = RequestBudget::after(service_index + 2 + RequestBudget::RELEASE);
+
+        let (stable, prereleases): (Vec<_>, Vec<_>) =
+            versions.iter().partition(|version| version.is_stable());
+        let mut unproven = false;
+        for candidate in stable.into_iter().chain(prereleases) {
+            let version = candidate.version_string();
+            let status = loop {
+                match registration.release(version.as_str()) {
+                    deps_nuget::IndexedRelease::Known(status) => break Some(status.clone()),
+                    deps_nuget::IndexedRelease::Absent => break None,
+                    deps_nuget::IndexedRelease::Page(url) => {
+                        if !pages.take() {
+                            return Ok(LatestListed::NotFoundWithinLimit);
+                        }
+                        let url = url.to_string();
+                        let read_at = self
+                            .registration_page(&mut registration, &files, url)
+                            .await?;
+                        retrieved_at = retrieved_at.min(read_at);
+                    }
+                }
+            };
+            match status {
+                Some(status) if !status.unlisted => {
+                    return Ok(LatestListed::Picked {
+                        version: version.clone(),
+                        confirmation: Confirmation::Picked(ListingStatus {
+                            unlisted: false,
+                            deprecation: status.deprecation.map(deprecation_text),
+                            retrieved_at,
+                        }),
+                    });
+                }
+                Some(_) => {}
+                None => unproven = true,
+            }
+        }
+        Ok(if unproven {
+            LatestListed::NotFoundWithinLimit
+        } else {
+            LatestListed::AllUnlisted
+        })
     }
 
     /// What `version` of the publicly registered package `name` publishes.
@@ -706,14 +854,7 @@ impl DocsSources {
         version: &str,
         confirmation: Confirmation,
     ) -> Result<ReleaseDocs, DocsError> {
-        let mut budget = RequestBudget::after(match confirmation {
-            Confirmation::Unconfirmed => u8::from(!self.nuget.has_service_index()),
-            Confirmation::Listed => 1,
-            Confirmation::ListedOnColdStart => 2,
-        });
         let files = self.nuget.version_files(name, version).await?;
-        // The manifest is the answer itself, and every path above leaves room for it.
-        budget.take();
         let fetched = self
             .immutable(files.nuspec, &files.prefix, Missing::NotFound)
             .await?
@@ -725,27 +866,26 @@ impl DocsSources {
         docs.links.repository = nuspec.repository_url;
         let mut docs = fetched.docs(docs);
         if nuspec.has_readme {
-            if budget.take() {
-                let readme = self
-                    .immutable(files.readme, &files.prefix, Missing::NotFound)
-                    .await?;
-                if let Some(readme) = readme {
-                    docs = with_readme(docs, readme.url, &readme.body, DocFormat::Markdown);
-                }
-            } else {
-                docs.readme = Readme::OmittedForBudget;
+            let readme = self
+                .immutable(files.readme, &files.prefix, Missing::NotFound)
+                .await?;
+            if let Some(readme) = readme {
+                docs = with_readme(docs, readme.url, &readme.body, DocFormat::Markdown);
             }
         }
 
-        let status = match &files.registration {
-            Some(registration) => self.nuget_status(registration, version, &mut budget).await,
-            None => None,
+        let status = match (confirmation, &files.registration) {
+            (Confirmation::Picked(status), _) => Some(status),
+            (Confirmation::Unconfirmed | Confirmation::Listed, Some(registration)) => {
+                self.nuget_status(registration, version).await
+            }
+            (Confirmation::Unconfirmed | Confirmation::Listed, None) => None,
         };
         match status {
-            Some((status, retrieved_at)) => {
+            Some(status) => {
                 docs.unlisted = Some(status.unlisted);
-                docs.deprecation = status.deprecation.map(deprecation_text);
-                docs.retrieved_at = oldest(docs.retrieved_at, retrieved_at);
+                docs.deprecation = status.deprecation;
+                docs.retrieved_at = oldest(docs.retrieved_at, status.retrieved_at);
             }
             None => docs.not_read.extend([
                 deps_core::library_docs::MetadataField::Deprecation,
@@ -755,43 +895,71 @@ impl DocsSources {
         Ok(docs)
     }
 
-    /// The listing state and deprecation of `version`, with the time they were read.
+    /// The listing state and deprecation of `version`.
     ///
-    /// `None` when the request limit or a failure leaves them unread: they accompany the release
-    /// and never fail it.
+    /// `None` when a failure leaves them unread: they accompany the release and never fail it.
     #[cfg(feature = "nuget")]
     async fn nuget_status(
         &self,
         files: &deps_nuget::RegistrationFiles,
         version: &str,
-        budget: &mut RequestBudget,
-    ) -> Option<(deps_nuget::ReleaseStatus, SystemTime)> {
-        if !budget.take() {
+    ) -> Option<ListingStatus> {
+        let (mut registration, mut retrieved_at) = self.registration_index(files).await.ok()?;
+        if let deps_nuget::IndexedRelease::Page(url) = registration.release(version) {
+            let url = url.to_string();
+            let read_at = self.registration_page(&mut registration, files, url);
+            retrieved_at = retrieved_at.min(read_at.await.ok()?);
+        }
+        let deps_nuget::IndexedRelease::Known(status) = registration.release(version) else {
             return None;
-        }
+        };
+        Some(ListingStatus {
+            unlisted: status.unlisted,
+            deprecation: status.deprecation.clone().map(deprecation_text),
+            retrieved_at,
+        })
+    }
+
+    /// The registration index of `files`, with the time it was read.
+    #[cfg(feature = "nuget")]
+    async fn registration_index(
+        &self,
+        files: &deps_nuget::RegistrationFiles,
+    ) -> Result<(deps_nuget::Registration, SystemTime), DocsError> {
         let index = self
-            .mutable_within(files.index.clone(), &files.prefix, MAX_DOCUMENT_BYTES)
+            .registration_document(files.index.clone(), files)
+            .await?;
+        let registration = self.nuget.read_registration(files, &index.body.body)?;
+        Ok((registration, index.body.retrieved_at))
+    }
+
+    /// Adds the page at `url` to `registration`, returning when it was read.
+    #[cfg(feature = "nuget")]
+    async fn registration_page(
+        &self,
+        registration: &mut deps_nuget::Registration,
+        files: &deps_nuget::RegistrationFiles,
+        url: String,
+    ) -> Result<SystemTime, DocsError> {
+        let page = self.registration_document(url.clone(), files).await?;
+        registration.read_page(&url, &page.body.body)?;
+        Ok(page.body.retrieved_at)
+    }
+
+    /// A registration document of a package known to exist, so a missing one says nothing
+    /// about its releases.
+    #[cfg(feature = "nuget")]
+    async fn registration_document(
+        &self,
+        url: String,
+        files: &deps_nuget::RegistrationFiles,
+    ) -> Result<Fetched, DocsError> {
+        self.mutable_within(url, &files.prefix, MAX_DOCUMENT_BYTES)
             .await
-            .ok()?;
-        let retrieved_at = index.body.retrieved_at;
-        match self
-            .nuget
-            .release_in_index(files, &index.body.body, version)
-        {
-            deps_nuget::IndexedRelease::Inline(status) => Some((status, retrieved_at)),
-            deps_nuget::IndexedRelease::Page(url) => {
-                if !budget.take() {
-                    return None;
-                }
-                let page = self
-                    .mutable_within(url, &files.prefix, MAX_DOCUMENT_BYTES)
-                    .await
-                    .ok()?;
-                let status = self.nuget.release_in_page(&page.body.body, version)?;
-                Some((status, retrieved_at.min(page.body.retrieved_at)))
-            }
-            deps_nuget::IndexedRelease::Absent => None,
-        }
+            .map_err(|error| match error {
+                DocsError::VersionNotFound => DocsError::Unavailable,
+                error => error,
+            })
     }
 }
 
@@ -933,7 +1101,7 @@ mod tests {
 
     #[cfg(feature = "nuget")]
     #[tokio::test]
-    async fn a_nuget_status_on_an_external_page_takes_one_more_request() {
+    async fn a_nuget_status_on_an_external_page_is_read_on_a_cold_call() {
         let mut server = nuget_mirror(
             r#"{"items":[{"lower":"1.0.0","upper":"20.0.0",
                 "@id":"https://api.nuget.org/v3/registration/widget/page/1.json"}]}"#,
@@ -946,25 +1114,123 @@ mod tests {
             .await;
         let sources = mirrored(&server);
 
-        // Cold, the service index, the manifest and the registration index are the three.
-        let cold = sources
-            .nuget_release("Widget", "13.0.3", Confirmation::Unconfirmed)
-            .await
-            .unwrap();
-        let warm = sources
+        let docs = sources
             .nuget_release("Widget", "13.0.3", Confirmation::Unconfirmed)
             .await
             .unwrap();
 
-        let unread = [
-            deps_core::library_docs::MetadataField::Deprecation,
-            deps_core::library_docs::MetadataField::Unlisted,
-        ];
-        assert_eq!(cold.not_read, unread);
-        assert_eq!(cold.unlisted, None);
-        assert_eq!(warm.not_read, []);
-        assert_eq!(warm.unlisted, Some(false));
-        assert_eq!(warm.deprecation, None);
+        assert_eq!(docs.not_read, []);
+        assert_eq!(docs.unlisted, Some(false));
+        assert_eq!(docs.deprecation, None);
+    }
+
+    /// A nuget.org mirror of `widget` with these versions and this registration index.
+    #[cfg(feature = "nuget")]
+    async fn nuget_versions(versions: &str, registration: &str) -> mockito::ServerGuard {
+        let mut server = nuget_mirror(registration).await;
+        server
+            .mock("GET", "/api.nuget.org/v3-flatcontainer/widget/index.json")
+            .with_body(format!(r#"{{"versions":[{versions}]}}"#))
+            .create_async()
+            .await;
+        server
+    }
+
+    #[cfg(feature = "nuget")]
+    fn picked(found: &LatestListed) -> Option<&str> {
+        match found {
+            LatestListed::Picked { version, .. } => Some(version.as_str()),
+            LatestListed::NoVersions
+            | LatestListed::AllUnlisted
+            | LatestListed::NotFoundWithinLimit => None,
+        }
+    }
+
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn the_latest_listed_release_is_a_prerelease_when_every_stable_one_is_unlisted() {
+        let server = nuget_versions(
+            r#""1.0.0","2.0.0-rc.1","2.0.0""#,
+            r#"{"items":[{"items":[
+                {"catalogEntry":{"version":"1.0.0","listed":false}},
+                {"catalogEntry":{"version":"2.0.0-rc.1","listed":true,
+                    "deprecation":{"reasons":["Legacy"]}}},
+                {"catalogEntry":{"version":"2.0.0","listed":false}}]}]}"#,
+        )
+        .await;
+
+        let found = mirrored(&server)
+            .nuget_latest_listed("Widget")
+            .await
+            .unwrap();
+
+        assert_eq!(picked(&found), Some("2.0.0-rc.1"));
+        assert_matches!(
+            found,
+            LatestListed::Picked { confirmation: Confirmation::Picked(status), .. }
+                if !status.unlisted && status.deprecation.as_deref() == Some("legacy package")
+        );
+    }
+
+    /// A release the index does not describe, or describes only on a foreign page, is not
+    /// proven listed.
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn a_release_not_proven_listed_is_stepped_over() {
+        let server = nuget_versions(
+            r#""1.0.0","2.0.0""#,
+            r#"{"items":[
+                {"items":[{"catalogEntry":{"version":"1.0.0","listed":true}}]},
+                {"lower":"2.0.0","upper":"2.0.0","@id":"https://evil.invalid/page/1.json"}]}"#,
+        )
+        .await;
+
+        let found = mirrored(&server)
+            .nuget_latest_listed("Widget")
+            .await
+            .unwrap();
+
+        assert_eq!(picked(&found), Some("1.0.0"));
+    }
+
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn unlisted_and_undescribed_releases_are_reported_apart() {
+        for (index, expected) in [
+            (
+                r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0","listed":false}},
+                    {"catalogEntry":{"version":"2.0.0","listed":false}}]}]}"#,
+                LatestListed::AllUnlisted,
+            ),
+            (
+                r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0","listed":false}}]}]}"#,
+                LatestListed::NotFoundWithinLimit,
+            ),
+        ] {
+            let server = nuget_versions(r#""1.0.0","2.0.0""#, index).await;
+
+            let found = mirrored(&server).nuget_latest_listed("Widget").await;
+
+            assert_eq!(found, Ok(expected), "{index}");
+        }
+    }
+
+    /// An older release must not be picked because a newer one's status could not be read.
+    #[cfg(feature = "nuget")]
+    #[tokio::test]
+    async fn an_unreadable_candidate_page_fails_the_search() {
+        let server = nuget_versions(
+            r#""1.0.0","2.0.0""#,
+            r#"{"items":[
+                {"items":[{"catalogEntry":{"version":"1.0.0","listed":true}}]},
+                {"lower":"2.0.0","upper":"2.0.0",
+                 "@id":"https://api.nuget.org/v3/registration/widget/page/1.json"}]}"#,
+        )
+        .await;
+
+        let found = mirrored(&server).nuget_latest_listed("Widget").await;
+
+        assert_eq!(found, Err(DocsError::Unavailable));
     }
 
     #[test]

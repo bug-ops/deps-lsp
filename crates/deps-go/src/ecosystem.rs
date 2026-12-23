@@ -8,8 +8,8 @@ use deps_core::completion::Completions;
 use deps_core::lsp_helpers::{NormalizeName, ProbeEffect, ProbeReport, ProbeTargets, run_bounded};
 use deps_core::parser::DependencySource;
 use deps_core::{
-    ConfigReach, EcosystemBase, PackageName, ParsedView, Registry, RegistryLookup, Result,
-    TypedEcosystem, TypedParseResult, WatchedConfig, WatchedConfigEffect,
+    ConfigReach, EcosystemBase, PackageName, ParsedView, RefreshEvents, RefreshSender, Registry,
+    RegistryLookup, Result, TypedEcosystem, TypedParseResult, WatchedConfig, WatchedConfigEffect,
 };
 use std::collections::HashSet;
 #[cfg(feature = "lsp-responses")]
@@ -47,6 +47,8 @@ pub struct GoEcosystem {
     /// What the target probes read from published `go.mod` files, shared with every parsed
     /// dependency.
     module_paths: ModulePathEvidence,
+    /// Announces a module found to declare another path, so open documents are republished.
+    refreshes: RefreshSender,
 }
 
 impl GoEcosystem {
@@ -69,6 +71,7 @@ impl GoEcosystem {
             formatter: GoFormatter,
             context: ctx,
             module_paths: ModulePathEvidence::default(),
+            refreshes: RefreshSender::new(),
         }
     }
 
@@ -117,6 +120,12 @@ impl EcosystemBase for GoEcosystem {
 
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
+    }
+
+    /// Emits [`deps_core::RefreshEvent::ProbeEvidence`] for a module whose probed version
+    /// declares another path (#2618).
+    fn refresh_events(&self) -> Option<RefreshEvents> {
+        Some(self.refreshes.subscribe())
     }
 
     /// Routes a name-only lookup by the Go environment, so a `GOPRIVATE` module is never named
@@ -241,6 +250,8 @@ impl TypedEcosystem for GoEcosystem {
                         self.module_paths
                             .record(module.clone(), version.clone(), declared);
                         if self.module_paths.other_path(module, version).is_some() {
+                            self.refreshes
+                                .send_probe_evidence(self.formatter.normalize_package_name(module));
                             report.effect = ProbeEffect::Republish;
                         }
                     }
@@ -1481,5 +1492,148 @@ go 1.21
                 Some("github.com/gin-gonic/g")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod declared_path_tests {
+    use super::*;
+    use crate::parser::GoParseResult;
+    use deps_core::lsp_helpers::ProbeTarget;
+    use deps_core::{ConcreteVersion, RefreshEvent};
+
+    const OLD: &str = "github.com/acme/old";
+    const SAME: &str = "github.com/acme/same";
+
+    fn ecosystem(proxy: &str) -> GoEcosystem {
+        let env = deps_core::net_policy::MapEnv::new().with_var("GOENV", "off");
+        let context = GoParseContext {
+            process_env: Arc::new(crate::config::GoProcessEnv::from_env(&env)),
+            ..GoParseContext::default()
+        };
+        let registry = GoRegistry::with_public_base_for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            proxy.to_string(),
+        );
+        GoEcosystem::with_context(Arc::new(registry), context)
+    }
+
+    async fn parse(ecosystem: &GoEcosystem, content: &str) -> GoParseResult {
+        let uri = deps_core::test_util::test_uri("/test/go.mod");
+        TypedEcosystem::parse(ecosystem, content, &uri)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_probe_announces_only_a_version_declaring_another_path() {
+        let mut proxy = mockito::Server::new_async().await;
+        for (module, declared) in [(OLD, "github.com/acme/new"), (SAME, SAME)] {
+            proxy
+                .mock("GET", format!("/{module}/@v/v1.1.0.mod").as_str())
+                .with_body(format!("module {declared}\n"))
+                .expect(1)
+                .create_async()
+                .await;
+        }
+        let ecosystem = ecosystem(&proxy.url());
+        let content =
+            format!("module example.com/m\n\nrequire (\n\t{OLD} v1.0.0\n\t{SAME} v1.0.0\n)\n");
+        let parsed = parse(&ecosystem, &content).await;
+        let mut targets = ProbeTargets::default();
+        for dep in &parsed.dependencies {
+            targets.insert(ProbeTarget {
+                package: GoFormatter.normalize_package_name(&dep.module_path),
+                name_range: dep.module_path_range,
+                version: ConcreteVersion::new("v1.1.0"),
+            });
+        }
+        let mut events = ecosystem.refresh_events().unwrap();
+
+        let report = ecosystem
+            .target_probes(ParsedView::new(&parsed), &targets)
+            .await;
+        assert_eq!(report.issued, 2);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            RefreshEvent::ProbeEvidence(GoFormatter.normalize_package_name(&PackageName::new(OLD)))
+        );
+        assert!(events.try_recv().is_err());
+
+        let again = ecosystem
+            .target_probes(ParsedView::new(&parsed), &targets)
+            .await;
+        assert_eq!(again.issued, 0);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[cfg(feature = "lsp-responses")]
+    #[tokio::test]
+    async fn a_version_declaring_another_path_is_named_and_never_offered() {
+        use deps_core::VersionData;
+        use deps_core::lsp_helpers::{DiagnosticSeverities, PackageVersions};
+        use std::collections::HashMap;
+
+        let mut proxy = mockito::Server::new_async().await;
+        proxy
+            .mock("GET", format!("/{OLD}/@v/list").as_str())
+            .with_body("v1.0.0\nv1.1.0\n")
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let ecosystem = ecosystem(&proxy.url());
+        let content = format!("module example.com/m\n\nrequire {OLD} v1.0.0\n");
+        let parsed = parse(&ecosystem, &content).await;
+        let uri = deps_core::test_util::test_uri("/test/go.mod");
+        let position = parsed.dependencies[0].version_range.unwrap().start.into();
+        let cached = HashMap::from([(
+            GoFormatter.normalize_package_name(&PackageName::new(OLD)),
+            PackageVersions::latest_only("v1.1.0"),
+        )]);
+        let resolved = HashMap::new();
+        let versions = VersionData::new(&cached, &resolved);
+        let surfaces = async || {
+            let actions = deps_core::ecosystem::code_actions(
+                &ecosystem,
+                ParsedView::new(&parsed),
+                position,
+                &uri,
+                versions,
+                deps_core::FreshnessSettings::Disabled,
+                &content,
+            )
+            .await;
+            let diagnostics = deps_core::ecosystem::diagnostics(
+                &ecosystem,
+                ParsedView::new(&parsed),
+                versions,
+                &uri,
+                deps_core::FreshnessSettings::Disabled,
+                DiagnosticSeverities::default(),
+            )
+            .await;
+            let messages: String = diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message().to_string())
+                .collect();
+            (format!("{actions:?}"), messages)
+        };
+
+        let (actions, messages) = surfaces().await;
+        assert!(actions.contains("v1.1.0"), "{actions}");
+        assert!(!messages.contains("declares module path"), "{messages}");
+
+        ecosystem.module_paths.record(
+            PackageName::new(OLD),
+            ConcreteVersion::new("v1.1.0"),
+            PackageName::new("github.com/acme/new\u{202E}"),
+        );
+        let (actions, messages) = surfaces().await;
+        assert!(!actions.contains("v1.1.0"), "{actions}");
+        assert!(
+            messages.contains("; it declares module path github.com/acme/new"),
+            "{messages}"
+        );
+        assert!(!messages.contains('\u{202E}'), "{messages}");
     }
 }
