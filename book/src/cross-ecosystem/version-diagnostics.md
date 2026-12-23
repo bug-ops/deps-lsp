@@ -79,8 +79,8 @@ you wrote it: no update lens, "Update to" action, unsatisfiable fix or vulnerabi
 it. `deps-cli update` reports the row as `skipped`
 ([reasons](../cli.md#selecting-one-semver-level---only)).
 
-The diagnostics themselves do not change, so such a dependency can still be reported as outdated.
-Fix the requirement by hand.
+Such a requirement is not reported as outdated either, by the editor or by `deps-cli check`.
+`deps-cli update` is where you see it named. Fix the requirement by hand.
 
 "Recognised" follows each ecosystem, so an operator valid in one can be refused in another: `~>1.0`
 is fine in a `Gemfile` and refused in `Cargo.toml`. In Composer, `dev-*`, `*-dev` and `#reference`

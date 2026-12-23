@@ -16,12 +16,13 @@
 //! The open document's text is used for its own `pyproject.toml` (an unsaved edit takes effect
 //! immediately); every other file is read from disk through an mtime-gated cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deps_core::UserHome;
+use deps_core::config_trust::may_exist;
 use deps_core::fs_probe::MAX_CONFIG_ANCESTOR_DEPTH;
 use deps_core::mtime_cache::{DEFAULT_MAX_CACHED_FILES, MtimeFileCache};
 use deps_core::native_cooldown::{
@@ -29,6 +30,9 @@ use deps_core::native_cooldown::{
     TimeSpanValue, UvIndexLabel, parse_uv_span,
 };
 use toml_span::value::Table;
+
+use crate::config::UnreadDeclarations;
+use crate::parser::uv_index_declarations;
 
 const UV_TOML: &str = "uv.toml";
 const PYPROJECT_TOML: &str = "pyproject.toml";
@@ -67,6 +71,18 @@ struct UvIndex {
     setting: Option<Setting>,
 }
 
+/// Whether a `pyproject.toml` declares where every dependency of a workspace member comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum MemberIndexes {
+    /// It does not.
+    #[default]
+    Silent,
+    /// `[tool.uv]` does.
+    Declared,
+    /// The file cannot be understood, so it may declare anything.
+    Unknown,
+}
+
 /// The release-age keys of one `uv.toml` or `pyproject.toml`.
 #[derive(Debug, Default)]
 pub(crate) struct UvLayer {
@@ -81,6 +97,10 @@ pub(crate) struct UvLayer {
     /// `[tool.uv.workspace] members` and `exclude` globs, relative to this directory.
     workspace_members: Vec<String>,
     workspace_exclude: Vec<String>,
+    /// What the file declares about the indexes of workspace members.
+    member_indexes: MemberIndexes,
+    /// PEP 503-normalized names bound in `[tool.uv.sources]`.
+    bound_names: HashSet<String>,
     invalid_keys: Vec<&'static str>,
     warned: AtomicBool,
 }
@@ -93,6 +113,9 @@ impl UvLayer {
             ..Self::default()
         };
         let Ok(doc) = deps_core::parse_toml_checked(content) else {
+            if file == UvFile::Pyproject {
+                layer.member_indexes = MemberIndexes::Unknown;
+            }
             return layer;
         };
         let Some(root) = doc.as_table() else {
@@ -100,24 +123,43 @@ impl UvLayer {
         };
         match file {
             UvFile::UvToml => layer.read_uv_table(root),
-            UvFile::Pyproject => {
-                if let Some(uv) = root
-                    .get("tool")
-                    .and_then(|tool| tool.as_table())
-                    .and_then(|tool| tool.get("uv"))
-                    .and_then(|uv| uv.as_table())
-                {
-                    layer.configures_uv = true;
-                    if let Some(workspace) = uv.get("workspace").and_then(|ws| ws.as_table()) {
-                        layer.declares_workspace = true;
-                        layer.workspace_members = glob_list(workspace, "members");
-                        layer.workspace_exclude = glob_list(workspace, "exclude");
-                    }
-                    layer.read_uv_table(uv);
-                }
-            }
+            UvFile::Pyproject => layer.read_pyproject(root),
         }
         layer
+    }
+
+    fn read_pyproject(&mut self, root: &Table<'_>) {
+        let Some(tool) = root.get("tool") else {
+            return;
+        };
+        let Some(tool) = tool.as_table() else {
+            self.member_indexes = MemberIndexes::Unknown;
+            return;
+        };
+        let Some(uv) = tool.get("uv") else {
+            return;
+        };
+        let Some(uv) = uv.as_table() else {
+            self.member_indexes = MemberIndexes::Unknown;
+            return;
+        };
+        self.configures_uv = true;
+        let (declares, bound) = uv_index_declarations(uv);
+        self.bound_names = bound;
+        if declares {
+            self.member_indexes = MemberIndexes::Declared;
+        }
+        if let Some(workspace) = uv.get("workspace") {
+            match workspace.as_table() {
+                Some(workspace) => {
+                    self.declares_workspace = true;
+                    self.workspace_members = glob_list(workspace, "members");
+                    self.workspace_exclude = glob_list(workspace, "exclude");
+                }
+                None => self.member_indexes = MemberIndexes::Unknown,
+            }
+        }
+        self.read_uv_table(uv);
     }
 
     fn read_uv_table(&mut self, uv: &Table<'_>) {
@@ -230,6 +272,26 @@ impl UvLayer {
         matches(&self.workspace_members) && !matches(&self.workspace_exclude)
     }
 
+    /// Like [`has_member`](Self::has_member), but keeping apart the globs using syntax that
+    /// [`glob_matches`] does not read, which may match anything.
+    fn membership(&self, relative: &Path) -> Option<Membership> {
+        let relative = relative.to_str()?.replace('\\', "/");
+        let unsupported = |glob: &String| glob.contains(['[', '{']);
+        let matches = |glob: &String| !unsupported(glob) && glob_matches(glob, &relative);
+        if self.workspace_exclude.iter().any(matches) {
+            return None;
+        }
+        if self.workspace_members.iter().any(matches)
+            && !self.workspace_exclude.iter().any(unsupported)
+        {
+            return Some(Membership::Certain);
+        }
+        self.workspace_members
+            .iter()
+            .any(|glob| unsupported(glob) || matches(glob))
+            .then_some(Membership::Possible)
+    }
+
     fn warn_invalid_once(&self, path: &Path) {
         const MAX_NAMED_KEYS: usize = 5;
         if self.invalid_keys.is_empty() || self.warned.swap(true, Ordering::Relaxed) {
@@ -249,6 +311,13 @@ impl UvLayer {
             "ignoring malformed uv release-age settings; no window applies from them"
         );
     }
+}
+
+/// How sure it is that a workspace root has a project as a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    Certain,
+    Possible,
 }
 
 /// Which uv configuration file a layer is read from.
@@ -375,12 +444,7 @@ impl UvConfigCache {
     /// The configuration file whose release-age keys apply to the `pyproject.toml` in
     /// `manifest_dir`. `buffer` is that document's current text.
     pub(crate) fn resolve(&self, manifest_dir: &Path, buffer: &str) -> UvNativeConfig {
-        let home = UserHome::current();
-        let dirs: Vec<&Path> = manifest_dir
-            .ancestors()
-            .take(MAX_CONFIG_ANCESTOR_DEPTH)
-            .take_while(|dir| !home.is_some_and(|home| home.is(dir)))
-            .collect();
+        let dirs = dirs_below_home(manifest_dir);
 
         // Most pyprojects never mention uv, so the open buffer is parsed again only when it can.
         let buffer_layer = Arc::new(if buffer.contains("uv") {
@@ -403,19 +467,10 @@ impl UvConfigCache {
             self.layer(&dir.join(PYPROJECT_TOML))
                 .filter(|layer| layer.configures_uv)
         };
-        let is_member_of = |root: &Path, layer: &UvLayer| {
-            manifest_dir
-                .strip_prefix(root)
-                .is_ok_and(|relative| layer.has_member(relative))
-        };
-
         let workspace_root = if buffer_layer.declares_workspace {
             dirs.first().copied()
         } else {
-            dirs.iter().skip(1).copied().find(|dir| {
-                self.layer(&dir.join(PYPROJECT_TOML))
-                    .is_some_and(|layer| layer.declares_workspace && is_member_of(dir, &layer))
-            })
+            self.member_root(manifest_dir, &dirs).map(|(root, _)| root)
         };
         let layer = match workspace_root {
             Some(root) => layer_in(root),
@@ -423,6 +478,77 @@ impl UvConfigCache {
         };
         UvNativeConfig { layer }
     }
+
+    /// The nearest of `dirs` above `manifest_dir` whose `pyproject.toml` declares a workspace
+    /// that directory is a member of.
+    fn member_root<'a>(
+        &self,
+        manifest_dir: &Path,
+        dirs: &[&'a Path],
+    ) -> Option<(&'a Path, Arc<UvLayer>)> {
+        dirs.iter().skip(1).find_map(|&dir| {
+            let layer = self.layer(&dir.join(PYPROJECT_TOML)).filter(|layer| {
+                layer.declares_workspace
+                    && manifest_dir
+                        .strip_prefix(dir)
+                        .is_ok_and(|relative| layer.has_member(relative))
+            })?;
+            Some((dir, layer))
+        })
+    }
+
+    /// The index declarations a uv workspace root makes for the member whose `pyproject.toml`
+    /// is in `manifest_dir`. `buffer` is that document's current text; a root's own
+    /// declarations are read by the parser.
+    ///
+    /// Every root that may have the member counts, up to the first that certainly does, and an
+    /// ancestor `pyproject.toml` that cannot be understood, met before that, may declare
+    /// anything.
+    pub(crate) fn workspace_declarations(
+        &self,
+        manifest_dir: &Path,
+        buffer: &str,
+    ) -> UnreadDeclarations {
+        let mut found = UnreadDeclarations::default();
+        if buffer.contains("uv") && UvLayer::parse(buffer, UvFile::Pyproject).declares_workspace {
+            return found;
+        }
+        for dir in dirs_below_home(manifest_dir).into_iter().skip(1) {
+            let path = dir.join(PYPROJECT_TOML);
+            let layer = self.layer(&path);
+            found.everything |= layer.as_ref().map_or_else(
+                || may_exist(&path),
+                |layer| layer.member_indexes == MemberIndexes::Unknown,
+            );
+            found.inputs.push(path);
+            let Some(layer) = layer.filter(|layer| layer.declares_workspace) else {
+                continue;
+            };
+            let membership = manifest_dir
+                .strip_prefix(dir)
+                .ok()
+                .and_then(|relative| layer.membership(relative));
+            let Some(membership) = membership else {
+                continue;
+            };
+            found.everything |= layer.member_indexes == MemberIndexes::Declared;
+            found.names.extend(layer.bound_names.iter().cloned());
+            if membership == Membership::Certain {
+                break;
+            }
+        }
+        found
+    }
+}
+
+/// `manifest_dir` and its ancestors, nearest first, up to the user's home directory.
+fn dirs_below_home(manifest_dir: &Path) -> Vec<&Path> {
+    let home = UserHome::current();
+    manifest_dir
+        .ancestors()
+        .take(MAX_CONFIG_ANCESTOR_DEPTH)
+        .take_while(|dir| !home.is_some_and(|home| home.is(dir)))
+        .collect()
 }
 
 /// The configuration file that applies to one manifest, if any.

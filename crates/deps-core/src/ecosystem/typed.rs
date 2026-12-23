@@ -269,6 +269,27 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
         ))
     }
 
+    /// Checks the versions a code action request is about to offer as "Update to X" (#2630).
+    ///
+    /// Unlike [`Self::target_probes`] this runs on an interactive request, so an implementor also
+    /// remembers for a short while what it already asked and does not ask again, even when the
+    /// answer was inconclusive or the future was dropped. `targets` come from the same document.
+    /// Only authoritative answers are stored, and the caller reads them back through the
+    /// formatter.
+    ///
+    /// The default sends nothing: an ecosystem whose probes draw on a shared rate budget must not
+    /// spend it on every cursor move.
+    fn offered_target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, Self::Parsed>,
+        targets: &'a crate::lsp_helpers::ProbeTargets,
+    ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport> {
+        let _ = (parsed, targets);
+        Box::pin(std::future::ready(
+            crate::lsp_helpers::ProbeReport::default(),
+        ))
+    }
+
     /// Generate inlay hints for the document.
     ///
     /// Default implementation delegates to `lsp_helpers::generate_inlay_hints`
@@ -735,6 +756,23 @@ pub async fn hover<'a, E: TypedEcosystem>(
     Some(hover)
 }
 
+/// [`TypedEcosystem::offered_target_probes`] over one parsed document.
+#[cfg(feature = "lsp-responses")]
+struct OfferedTargetProbe<'a, E: TypedEcosystem> {
+    eco: &'a E,
+    parsed: ParsedView<'a, E::Parsed>,
+}
+
+#[cfg(feature = "lsp-responses")]
+impl<E: TypedEcosystem> crate::lsp_helpers::OfferProbe for OfferedTargetProbe<'_, E> {
+    fn probe<'a>(
+        &'a self,
+        targets: &'a crate::lsp_helpers::ProbeTargets,
+    ) -> BoxFuture<'a, crate::lsp_helpers::ProbeReport> {
+        self.eco.offered_target_probes(self.parsed, targets)
+    }
+}
+
 /// Generates the code actions for `position`: the shared actions, then
 /// [`TypedEcosystem::decorate_code_actions`]'s.
 ///
@@ -742,6 +780,9 @@ pub async fn hover<'a, E: TypedEcosystem>(
 /// vulnerable dependency gets a "fix vulnerability" quickfix beside the plain version updates.
 /// `content` is the manifest source, needed to refuse rewriting a `version_range` that no
 /// longer slices to its declared requirement text.
+///
+/// Before the "Update to X" actions are offered, [`TypedEcosystem::offered_target_probes`] may
+/// check their versions, for a bounded time and only while online.
 ///
 /// # Examples
 ///
@@ -772,7 +813,8 @@ pub async fn code_actions<'a, E: TypedEcosystem>(
     content: &'a str,
 ) -> Vec<CodeAction> {
     let registry = eco.registry();
-    let mut actions = crate::lsp_helpers::generate_code_actions(
+    let offer_probe = OfferedTargetProbe { eco, parsed };
+    let mut actions = crate::lsp_helpers::code_actions_with_probe(
         &parsed,
         position,
         uri,
@@ -781,6 +823,7 @@ pub async fn code_actions<'a, E: TypedEcosystem>(
         content,
         registry.as_ref(),
         eco.own_formatter(),
+        Some(&offer_probe),
     )
     .await;
     eco.decorate_code_actions(parsed, position, uri, versions, &mut actions)

@@ -189,6 +189,9 @@ pub fn config_ancestors(start_dir: &Path) -> impl Iterator<Item = &Path> {
     std::iter::successors(Some(start_dir), |d| d.parent()).take(MAX_CONFIG_ANCESTOR_DEPTH)
 }
 
+mod config_file;
+pub use config_file::{ConfigFile, read_config};
+
 mod listing;
 pub use listing::{DirListing, EntryKind, ListedEntry, read_dir_bounded};
 

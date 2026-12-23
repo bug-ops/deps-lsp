@@ -333,8 +333,8 @@ whether the file declares an explicit `--index-url` primary:
   [Your own package index](#your-own-package-index).
 - `-r`/`-c` include propagation is not implemented: a file included via `-r
   base.txt` does not inherit the includer's index declarations, and vice versa.
-  With your own index set, index options inside included files are not seen:
-  a dependency is asked at your index even if pip would use the included file's.
+  Included files are read only to decide whether
+  [your own package index](#your-own-package-index) applies.
 - A `[tool.uv.sources]` binding is only recognized for the `index = "<name>"`
   shape — `git =`, `path =`, and `workspace = true` bindings are a distinct
   concept (dependency provenance, not registry routing) and are not read.
@@ -380,6 +380,7 @@ All of them that are set must name the same URL. A setting that holds the public
   variables that reroute;
 - other source settings in any `pip.conf`, and an index in the machine-wide, virtual environment or
   `PIP_CONFIG_FILE` ones;
+- a `pip.conf` that pip cannot parse;
 - index settings in any `uv.toml` or `pdm.toml`.
 
 **Your index replaces only the default.** A dependency moves to it only when the manifest says
@@ -387,7 +388,14 @@ nothing about where it comes from. It stays unchecked when:
 
 - the file declares any index, public PyPI included, or `--no-index`, `--find-links` or a similar
   option (a `Pipfile` with a `[[source]]` is such a file);
-- `[tool.uv.sources]` has an entry for it, or `[tool.uv.pip]` sets sources.
+- `[tool.uv.sources]` has an entry for it, or `[tool.uv.pip]` sets sources;
+- a file included with `-r` or `-c` declares an index or a similar option, or is not read: included
+  files are read up to 4 MiB in all, and a file on a network share is never opened;
+- the uv workspace root declares an index, sets sources under `[tool.uv.pip]` or binds the
+  dependency in `[tool.uv.sources]`;
+- a Hatch `env-vars` table in `pyproject.toml` sets an index variable (`hatch.toml` is not read).
+
+None of these makes `deps-lsp` or `deps-cli` query the index that is named there.
 
 A dependency whose declared source never reaches public PyPI is looked up there, as before.
 

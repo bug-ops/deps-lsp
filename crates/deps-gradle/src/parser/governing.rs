@@ -32,6 +32,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Where Gradle looks for a version catalog without being told, relative to the root project.
+const CONVENTIONAL_CATALOG: &str = "gradle/libs.versions.toml";
 /// Deepest chain of `apply from:` followed.
 const MAX_APPLY_DEPTH: u8 = 4;
 /// Most applied scripts read for one parse.
@@ -1597,6 +1599,17 @@ pub(super) fn settings_dynamic_watches(
     collector.dynamic_watches
 }
 
+/// The root project of a build without a settings file that owns the catalog at `manifest`: the
+/// directory holding a build script and `gradle/libs.versions.toml`.
+fn settingsless_root_project(manifest: &Path) -> Option<&Path> {
+    let dir = manifest.parent()?.parent()?;
+    (manifest == dir.join(CONVENTIONAL_CATALOG)
+        && GradleBuildFile::ALL
+            .iter()
+            .any(|file| fs_probe::is_file(&dir.join(file.file_name()))))
+    .then_some(dir)
+}
+
 /// Repository filters declared outside `manifest` that govern it. `script` is the manifest
 /// when it is itself a build script.
 pub(super) fn governing_restrictions(
@@ -1615,12 +1628,18 @@ pub(super) fn governing_restrictions(
         .map_or(RepositoryListing::Absent, |script| script.listing);
     let mut collector = Collector::new(manifest, cache, catalogs, listing, remote_scripts);
 
-    let mut roots: Vec<PathBuf> = ancestor.map(Path::to_path_buf).into_iter().collect();
+    let root_project = ancestor.or_else(|| {
+        script
+            .is_none()
+            .then(|| settingsless_root_project(manifest))
+            .flatten()
+    });
+    let mut roots: Vec<PathBuf> = root_project.map(Path::to_path_buf).into_iter().collect();
     if script.is_none() {
         let declaring = catalogs.declaring_settings(manifest, None);
-        // A catalog an ancestor root governs, by convention or by declaring it, is not failed
+        // A catalog a root project governs, by convention or by declaring it, is not failed
         // closed for a sibling build that may be unseen.
-        let owned = ancestor.is_some_and(|root| manifest == root.join("gradle/libs.versions.toml"))
+        let owned = root_project.is_some_and(|root| manifest == root.join(CONVENTIONAL_CATALOG))
             || declaring.dirs.iter().any(|dir| manifest.starts_with(dir));
         if declaring.lookup == Lookup::Incomplete && !owned {
             collector.gap(&GoverningGap::CatalogSettingsSkipped(
@@ -1665,8 +1684,9 @@ pub(super) fn governing_restrictions(
 }
 
 /// Whether a change of the script at `path` can change how other files are routed (#2405): it
-/// is a settings file or a build script below one, a script or build-logic source that a parse
-/// read (#2432), and what it declares differs from what was last seen.
+/// is a settings file, a build script below one or one that a parse read, or a script or
+/// build-logic source that a parse read (#2432), and what it declares differs from what was
+/// last seen.
 pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCache) -> bool {
     let is_settings = is_settings_file(path);
     let below_settings = || {
@@ -1681,7 +1701,7 @@ pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCac
     let relevant = if is_settings {
         true
     } else if is_build_script {
-        below_settings()
+        below_settings() || cache.has_read(path)
     } else {
         // Any other script or source is watched by its extension, so only what a parse read
         // can matter.
@@ -2362,6 +2382,56 @@ mod tests {
             source(&root.join("build.gradle")),
             DependencySource::Registry
         );
+    }
+
+    const CATALOG: &str =
+        "[libraries]\nsecret = { module = \"com.acme:secret\", version = \"1.0\" }\n";
+
+    /// #2634: without a settings file the build script above the catalog is the root project.
+    #[test]
+    fn a_build_script_without_a_settings_file_governs_the_conventional_catalog() {
+        let private = "repositories { maven { url 'https://p.example/m2' } }\n";
+        for build in ["build.gradle", "build.gradle.kts"] {
+            for script in [private, FILTER] {
+                let (_dir, root) =
+                    project(&[("gradle/libs.versions.toml", CATALOG), (build, script)]);
+                assert_ne!(
+                    source(&root.join("gradle/libs.versions.toml")),
+                    DependencySource::Registry,
+                    "{build}: {script}"
+                );
+            }
+        }
+        let (_dir, root) = project(&[
+            ("gradle/libs.versions.toml", CATALOG),
+            ("build.gradle", "repositories { mavenCentral() }\n"),
+        ]);
+        assert_eq!(
+            source(&root.join("gradle/libs.versions.toml")),
+            DependencySource::Registry
+        );
+    }
+
+    #[test]
+    fn a_build_script_read_without_a_settings_file_is_watched_for_changes() {
+        let (_dir, root) = project(&[
+            ("gradle/libs.versions.toml", CATALOG),
+            ("build.gradle", "repositories { mavenCentral() }\n"),
+        ]);
+        let cache = GradlePropertiesCache::new();
+        let catalog = root.join("gradle/libs.versions.toml");
+        let script = root.join("build.gradle");
+        parse_gradle_with_caches(
+            CATALOG,
+            &Url::from_file_path(&catalog).unwrap(),
+            &cache,
+            &SettingsCatalogCache::new(),
+        )
+        .unwrap();
+        assert!(!governing_filters_changed(&script, &cache));
+
+        write(&script, FILTER);
+        assert!(governing_filters_changed(&script, &cache));
     }
 
     #[test]

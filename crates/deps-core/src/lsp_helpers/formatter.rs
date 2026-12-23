@@ -1700,7 +1700,8 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
 /// or filesystem access — since these run on the hot hover/diagnostic path. The default
 /// [`classify_requirement_status`](Self::classify_requirement_status) maps
 /// [`bounded_requirement_is_unresolved`](Self::bounded_requirement_is_unresolved) to its `Unresolved` variant
-/// and otherwise defers to [`is_bounded_requirement_up_to_date`](Self::is_bounded_requirement_up_to_date). Most
+/// and otherwise defers to [`is_bounded_requirement_up_to_date`](Self::is_bounded_requirement_up_to_date); text
+/// that is neither up to date nor [recognised](Self::recognises_bounded_requirement) is `Unresolved` too. Most
 /// ecosystems whose requirement syntax can be unresolved (Maven, Gradle, NuGet, Cargo, npm, ...)
 /// need only override [`bounded_requirement_is_placeholder`](Self::bounded_requirement_is_placeholder) —
 /// `requirement_is_unresolved` defaults to delegating to it. Only `deps-github-actions` and
@@ -1858,7 +1859,9 @@ pub trait RequirementResolution: Send + Sync {
     ///
     /// An implementor answers `true` only for text whose every part it understands: a
     /// renderer is handed nothing else, through [`RequirementGate::recognise_requirement`].
-    /// Placeholders are refused there first, whatever this answers.
+    /// Placeholders are refused there first, whatever this answers. The default
+    /// [`classify_requirement_status`](Self::classify_requirement_status) never reports refused
+    /// text as outdated (#2643).
     ///
     /// Default: comparators over numeric or wildcard operands
     /// ([`is_strict_comparator_list`](crate::lsp_helpers::is_strict_comparator_list)), with the
@@ -2106,8 +2109,11 @@ pub trait RequirementResolution: Send + Sync {
     /// Tri-state variant of `is_bounded_requirement_up_to_date` that distinguishes "confirmed up to
     /// date" from "could not be resolved, so we don't know."
     ///
-    /// Default: `Unresolved` when `requirement_is_unresolved` says so, otherwise maps the
-    /// boolean result of `is_bounded_requirement_up_to_date` to `UpToDate`/`Outdated`. Callers
+    /// Default: `Unresolved` when `requirement_is_unresolved` says so, `UpToDate` when
+    /// `is_bounded_requirement_up_to_date` does, and otherwise `Outdated` only for text
+    /// [`recognises_bounded_requirement`](Self::recognises_bounded_requirement) accepts, since
+    /// nothing else can be compared or updated (#2643). An override may judge text it can compare
+    /// but not rewrite, such as a Composer inline alias. Callers
     /// needing the distinction — inlay hints, in particular — use
     /// [`RequirementGate::requirement_status`] so they can tell "verified up to date"
     /// apart from "resolution failed."
@@ -2148,8 +2154,10 @@ pub trait RequirementResolution: Send + Sync {
         }
         if self.is_bounded_requirement_up_to_date(requirement, latest) {
             RequirementStatus::UpToDate
-        } else {
+        } else if self.recognises_bounded_requirement(requirement) {
             RequirementStatus::Outdated
+        } else {
+            RequirementStatus::Unresolved
         }
     }
 
@@ -2354,6 +2362,18 @@ impl<'a> RecognisedRequirement<'a> {
     #[must_use]
     pub const fn as_str(self) -> &'a str {
         self.0
+    }
+
+    /// Whether `requirement` can be resolved yet is in no syntax `formatter` recognises: it is
+    /// not reported outdated, and no update may rewrite it (#2643).
+    pub(crate) fn is_refused<F: RequirementResolution + ?Sized>(
+        formatter: &F,
+        requirement: &VersionReq,
+    ) -> bool {
+        !formatter.requirement_is_unresolved(requirement)
+            && formatter
+                .recognise_requirement(requirement.as_str())
+                .is_none()
     }
 }
 
@@ -3677,6 +3697,7 @@ pub(super) fn pin_ahead_for_offers<F: DependencyFormatter>(
     };
     let pin = ConcreteVersion::new(bounded.as_str());
     formatter.compile_bounded_requirement(bounded).is_none()
+        && !RecognisedRequirement::is_refused(formatter, requirement)
         && !is_yanked(versions, &pin)
         && formatter.requirement_status_for(dep, requirement, &versions.latest)
             != RequirementStatus::Outdated
@@ -5480,6 +5501,65 @@ mod pinned_ahead_tests {
             assert!(ahead(formatter, &["2.2.0"]));
             assert!(!ahead(formatter, &["2.1.0"]));
         }
+    }
+
+    /// #2643: text in no recognised syntax gets no verdict rather than `Outdated`.
+    #[test]
+    fn unrecognised_text_is_unresolved_not_outdated() {
+        struct Defaults;
+        impl RequirementResolution for Defaults {}
+
+        let latest = ConcreteVersion::new("2.0.0");
+        let status = |text: &str| Defaults.requirement_status(&VersionReq::new(text), &latest);
+
+        assert_eq!(status("foo:^1.0.0"), RequirementStatus::Unresolved);
+        assert_eq!(status("^1.0.0"), RequirementStatus::Outdated);
+    }
+
+    /// #2643: refused text does not start to read as ahead of latest once it is not `Outdated`.
+    #[cfg(feature = "lsp-responses")]
+    #[test]
+    fn unrecognised_text_is_not_held_ahead_for_offers() {
+        use crate::lsp_helpers::test_support::{MockDep, dep_at};
+
+        struct EverythingAhead;
+        impl PackageNaming for EverythingAhead {}
+        impl PackageRendering for EverythingAhead {
+            fn format_version_for_text_edit(&self, version: &ConcreteVersion) -> String {
+                version.to_string()
+            }
+            fn package_url(&self, name: &PackageName) -> String {
+                name.as_str().to_string()
+            }
+        }
+        impl RequirementResolution for EverythingAhead {
+            fn pin_precedence(
+                &self,
+                _a: &ConcreteVersion,
+                _b: &ConcreteVersion,
+            ) -> Option<std::cmp::Ordering> {
+                Some(std::cmp::Ordering::Greater)
+            }
+        }
+        impl DependencyFormatter for EverythingAhead {
+            type Dep = MockDep;
+        }
+        impl DiagnosticMessages for EverythingAhead {}
+        impl DiagnosticPolicy for EverythingAhead {}
+        impl SourcePolicy for EverythingAhead {}
+        impl OsvNaming for EverythingAhead {}
+
+        let held = |text: &str| {
+            pin_ahead_for_offers(
+                &EverythingAhead,
+                &dep_at("serde"),
+                &VersionReq::new(text),
+                &with_yanked(&[]),
+            )
+        };
+
+        assert!(!held("foo:^1.0.0"));
+        assert!(held("${PIN}"));
     }
 
     #[test]

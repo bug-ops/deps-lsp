@@ -186,11 +186,13 @@ fn merge_spellings(written: ScanOutcome, alias: ScanOutcome, version: &OsvVersio
 ///    and an advisory only an alternative matched carries [`MatchOrigin::LockEntry`] tags. The
 ///    list is marked incomplete when any other sub-outcome was skipped or alternatives
 ///    were truncated.
-/// 2. Otherwise a skipped primary keeps its own reason.
-/// 3. Otherwise the first skipped alternative's reason stands when it is a coverage gap, else
+/// 2. Otherwise a failed query of any sub-outcome is [`SkipReason::QueryFailed`], so a caller
+///    that must not act on an unanswered scan can see it.
+/// 3. Otherwise a skipped primary keeps its own reason.
+/// 4. Otherwise the first skipped alternative's reason stands when it is a coverage gap, else
 ///    [`SkipReason::LockAlternativesUnchecked`], so a structural reason cannot make the
 ///    dependency vanish from both "clean" and "unchecked".
-/// 4. Otherwise overflow alone is [`SkipReason::LockAlternativesUnchecked`]; it only ever turns
+/// 5. Otherwise overflow alone is [`SkipReason::LockAlternativesUnchecked`]; it only ever turns
 ///    a clean answer into a skip.
 fn merge_outcomes(
     primary: ScanOutcome,
@@ -226,6 +228,9 @@ fn merge_outcomes(
     }
 
     if primary_vulnerable.is_none() && vulnerable_alternatives.is_empty() {
+        if unanswered == TotalBound::AtLeast(Some(SkipReason::QueryFailed)) {
+            return ScanOutcome::Skipped(SkipReason::QueryFailed);
+        }
         return match (primary_skip, first_alternative_skip, overflowed) {
             (Some(reason), _, _) => ScanOutcome::Skipped(reason),
             (None, Some(reason), _) => ScanOutcome::Skipped(
@@ -511,7 +516,10 @@ mod tests {
     fn skipped_primary_keeps_its_own_reason() {
         let outcome = merged(
             ScanOutcome::Skipped(SkipReason::Truncated),
-            vec![("1.2.5", ScanOutcome::Skipped(SkipReason::QueryFailed))],
+            vec![(
+                "1.2.5",
+                ScanOutcome::Skipped(SkipReason::InvalidAdvisoryRecord),
+            )],
             false,
         );
         assert_eq!(skip(&outcome), SkipReason::Truncated);
@@ -523,11 +531,32 @@ mod tests {
             ScanOutcome::Clean,
             vec![
                 ("1.2.3", ScanOutcome::Skipped(SkipReason::Truncated)),
-                ("1.2.5", ScanOutcome::Skipped(SkipReason::QueryFailed)),
+                (
+                    "1.2.5",
+                    ScanOutcome::Skipped(SkipReason::InvalidAdvisoryRecord),
+                ),
             ],
             false,
         );
         assert_eq!(skip(&outcome), SkipReason::Truncated);
+    }
+
+    #[test]
+    fn a_failed_query_of_any_locked_version_is_not_hidden_by_another_skip() {
+        let truncated = || ScanOutcome::Skipped(SkipReason::Truncated);
+        let failed = || ScanOutcome::Skipped(SkipReason::QueryFailed);
+
+        for (primary, alternatives) in [
+            (truncated(), vec![("1.2.5", failed())]),
+            (failed(), vec![("1.2.5", truncated())]),
+            (
+                ScanOutcome::Clean,
+                vec![("1.2.3", truncated()), ("1.2.5", failed())],
+            ),
+        ] {
+            let outcome = merged(primary, alternatives, true);
+            assert_eq!(skip(&outcome), SkipReason::QueryFailed);
+        }
     }
 
     #[test]

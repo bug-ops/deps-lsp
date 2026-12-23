@@ -3,7 +3,9 @@
 //! A test that asserts `elapsed() < Duration::from_secs(N)` fails a correct linear
 //! implementation on a loaded runner and passes a slow-but-quadratic one below the bound.
 //! [`assert_scaling`] instead times the same operation at two input sizes inside one process
-//! and compares the ratio, so uniform machine load cancels out. Small and full runs are
+//! and compares the ratio, so uniform machine load cancels out. A small sample is the mean of
+//! `SIZE_FACTOR` runs in a row, so under linear growth both samples last equally long and load
+//! hits both alike. Small and full runs are
 //! interleaved, so a load step between the two sizes lands on both, and a ratio over the limit
 //! is measured a second time before the check fails: a real quadratic regression exceeds the
 //! limit on every measurement, a transient load spike does not.
@@ -164,12 +166,20 @@ pub fn assert_scaling<I, R>(
             Size::Full => &full_input,
         };
         let start = Instant::now();
-        let out = run(input);
-        let elapsed = start.elapsed();
-        if size == Size::Full {
-            result = Some(out);
+        match size {
+            Size::Small => {
+                for _ in 0..SIZE_FACTOR {
+                    std::hint::black_box(run(input));
+                }
+                start.elapsed() / SIZE_FACTOR
+            }
+            Size::Full => {
+                let out = run(input);
+                let elapsed = start.elapsed();
+                result = Some(out);
+                elapsed
+            }
         }
-        elapsed
     });
     if let Verdict::Fail { small, full, ratio } = verdict {
         panic!(
@@ -275,6 +285,22 @@ mod tests {
                 scripted(&[(1, 900)]).0
             ),
             Verdict::BelowFloor
+        );
+    }
+
+    #[test]
+    fn a_small_sample_times_size_factor_runs() {
+        let small_runs = std::cell::Cell::new(0);
+        assert_scaling(
+            "counted",
+            ExpectedGrowth::Linear,
+            80,
+            |units| units,
+            |&units| small_runs.set(small_runs.get() + u32::from(units == 10)),
+        );
+        assert_eq!(
+            small_runs.get(),
+            SIZE_FACTOR * u32::try_from(SAMPLES).unwrap()
         );
     }
 

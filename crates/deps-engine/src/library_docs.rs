@@ -668,14 +668,8 @@ impl DocsSources {
                             .put(name, version, Some((docs.clone(), validators)));
                         return Ok(docs);
                     }
-                    // Unreachable is not an answer: the old text stands, with its old time.
-                    Err(error)
-                        if error.is_offline()
-                            || matches!(error, DepsError::RegistryError { .. }) =>
-                    {
-                        return Ok(docs);
-                    }
-                    Err(error) => return Err(error.into()),
+                    // As for a cached body: the old text stands, with its old time.
+                    Err(_) => return Ok(docs),
                 }
             }
         };

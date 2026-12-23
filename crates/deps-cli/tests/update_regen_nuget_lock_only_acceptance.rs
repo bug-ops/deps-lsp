@@ -195,6 +195,36 @@ fn nuget_cooldown_fallback_fixed_lock_only_pin_is_refused_without_a_spawn() {
     assert_refused_without_a_spawn(&ran, "CooldownFallbackTarget");
 }
 
+#[test]
+fn nuget_major_star_floor_lock_only_pin_is_not_pinned_as_a_floating_one() {
+    let manifest = csproj("1*");
+    let old = lock(&[direct("Serilog", "[10, )", "2.10.0")]);
+
+    let ran = run(&case(&manifest, &old, "exit 0", false));
+
+    assert_refused_without_a_spawn(&ran, "LockfileOnlyUpdateUnsupported");
+}
+
+#[test]
+fn nuget_major_star_floor_of_another_package_does_not_refuse_a_floating_pin() {
+    let manifest = csproj("2.*").replace(
+        "  </ItemGroup>",
+        "    <PackageReference Include=\"Other.Package\" Version=\"1*\" />\n  </ItemGroup>",
+    );
+    let other = direct("Other.Package", "[10, )", "10.0.0");
+    let old = lock(&[
+        direct("Serilog", FLOATING_REQUESTED, "2.10.0"),
+        other.clone(),
+    ]);
+    let pinned = lock(&[direct("Serilog", PINNED_REQUESTED, "2.12.0"), other]);
+    let body = floating_body(&pinned, "exit 0");
+
+    let ran = run(&case(&manifest, &old, &body, false));
+
+    assert!(regenerated(&ran), "{}", ran.outcome);
+    assert_eq!(ran.read("App.csproj"), manifest.into_bytes());
+}
+
 // --- float guard over the original lock file ---
 
 #[test]

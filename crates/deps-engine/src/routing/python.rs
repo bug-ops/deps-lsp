@@ -1,42 +1,30 @@
 //! `PyPI`: the index settings of pip, uv, pipenv, PDM and Poetry.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use deps_core::config_trust::{EnvPath, OperatorEnvVar, OperatorPath, may_exist};
-use deps_core::fs_probe::{config_ancestors, lexically_normalize};
+use deps_core::fs_probe::config_ancestors;
+use deps_core::operator_routing::pip_files::{PipIncludes, PipSource, is_network_share};
 use deps_core::operator_routing::{
-    IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting, PIP_OPTIONS_NAMING_NO_SOURCE,
+    INDEX_VARS, IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting,
 };
 use toml_span::value::{Table, Value};
 
+mod pip_conf;
+
+use pip_conf::{PipKey, PipSetting, pip_settings};
+
 use super::follow::MAX_FILES;
 use super::{
-    ConfigFile, Evidence, Finding, Project, RoutingOracle, check_file, check_files, finding,
-    is_public_url, read_config, variable, verdict,
+    Evidence, Finding, Project, RoutingOracle, check_file, check_files, finding, is_public_url,
+    variable, verdict,
 };
 
 const PUBLIC: [&str; 2] = ["https://pypi.org/simple", "https://pypi.python.org/simple"];
 
-/// Variables holding one or more index URLs, space separated.
-const INDEX_VARS: [&str; 9] = [
-    "PIP_INDEX_URL",
-    "PIP_PYPI_URL",
-    "PIP_EXTRA_INDEX_URL",
-    "UV_INDEX_URL",
-    "UV_DEFAULT_INDEX",
-    "UV_INDEX",
-    "UV_EXTRA_INDEX_URL",
-    "PIPENV_PYPI_MIRROR",
-    "PDM_PYPI_URL",
-];
-
 /// Variables naming requirements files read on every run, options included.
 const INCLUDE_VARS: [&str; 3] = ["PIP_CONSTRAINT", "PIP_REQUIREMENT", "UV_CONSTRAINT"];
-
-/// Most `-r` and `-c` files followed one from another.
-const MAX_INCLUDE_DEPTH: usize = 8;
 
 pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     Evidence::first(
@@ -172,17 +160,21 @@ fn environment(
 #[derive(Debug, Default)]
 struct Includes {
     named: usize,
-    seen: HashSet<PathBuf>,
+    files: PipIncludes,
 }
 
 impl Includes {
     /// A requirements file read on every run. A relative one depends on where the tool is
-    /// started, so every file of that name from the project upwards counts; a URL, a path below
-    /// a home directory, or a file found nowhere, absolute or not, cannot be judged. So do more
+    /// started, so every file of that name from the project upwards counts; a URL, a network share, a
+    /// path below a home directory, or a file found nowhere, absolute or not, cannot be judged. So do more
     /// names than any real configuration holds.
     fn judge(&mut self, target: &str, dir: Option<&Path>) -> Evidence {
         self.named += 1;
-        if self.named > MAX_FILES || target.contains("://") || target.starts_with('~') {
+        if self.named > MAX_FILES
+            || target.contains("://")
+            || target.starts_with('~')
+            || is_network_share(target)
+        {
             return Evidence::Unknown;
         }
         let path = Path::new(target);
@@ -199,12 +191,10 @@ impl Includes {
             return Evidence::Unknown;
         }
         Evidence::first(found.iter().map(|path| {
-            if !self.seen.insert(path.clone()) {
+            if self.files.has_walked(path) {
                 return Evidence::Default;
             }
-            check_file(path, |content| {
-                requirement_options(path, content, &mut self.seen, 0)
-            })
+            check_file(path, |content| walked(&mut self.files, path, content))
         }))
     }
 }
@@ -440,65 +430,39 @@ fn is_public_index(value: &str) -> bool {
     is_public_url(url, &PUBLIC)
 }
 
-/// Reads a `pip.conf`: INI keys of any section, with indented continuation lines. `declare`
-/// takes a `[global]` `index-url` naming another index and says whether it is used as the
-/// index; one it refuses counts like every other key.
+/// Reads a `pip.conf`: its keys in any section. `declare` takes a `[global]` `index-url`
+/// naming another index and says whether it is used as the index; one it refuses counts like
+/// every other key.
 fn pip_config(
     content: &str,
     dir: Option<&Path>,
     includes: &mut Includes,
     declare: &mut dyn FnMut(&str) -> bool,
 ) -> Evidence {
-    const KEYS: [&str; 7] = [
-        "constraint",
-        "requirement",
-        "index-url",
-        "pypi-url",
-        "extra-index-url",
-        "find-links",
-        "no-index",
-    ];
-    let mut current: Option<&str> = None;
-    let mut in_global = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            current = None;
-            in_global = line.trim_end() == "[global]";
-            continue;
-        }
-        let assignment = trimmed.split_once(['=', ':']).and_then(|(key, value)| {
-            let key = key.trim().trim_start_matches('-').replace('_', "-");
-            let known = KEYS.into_iter().find(|k| k.eq_ignore_ascii_case(&key));
-            // An indented line is a continuation, unless it assigns a key read here.
-            (known.is_some() || !line.starts_with(char::is_whitespace))
-                .then(|| (known, value.trim()))
-        });
-        let value = match assignment {
-            Some((key, value)) => {
-                current = key;
-                value
-            }
-            None => trimmed,
-        };
-        let found = match current {
-            Some("index-url") if in_global && !value.split_whitespace().all(is_public_index) => {
+    // pip reads nothing of a file it rejects, so what that was meant to set is unknown.
+    let Some(settings) = pip_settings(content) else {
+        return Evidence::Unknown;
+    };
+    for PipSetting {
+        key,
+        in_global,
+        value,
+    } in settings
+    {
+        let found = match key {
+            PipKey::IndexUrl if in_global && !value.split_whitespace().all(is_public_index) => {
                 Evidence::rerouted_if(!declare(value))
             }
-            Some("index-url" | "pypi-url" | "extra-index-url") => {
+            PipKey::IndexUrl | PipKey::PypiUrl | PipKey::ExtraIndexUrl => {
                 Evidence::rerouted_if(value.split_whitespace().any(|url| !is_public_index(url)))
             }
-            Some("constraint" | "requirement") => Evidence::first(
+            PipKey::Constraint | PipKey::Requirement => Evidence::first(
                 value
                     .split_whitespace()
                     .map(|file| includes.judge(file, dir)),
             ),
-            Some("find-links") => Evidence::rerouted_if(!value.is_empty()),
-            Some("no-index") => Evidence::rerouted_if(!value.is_empty() && is_truthy(value)),
-            _ => Evidence::Default,
+            PipKey::FindLinks => Evidence::rerouted_if(!value.is_empty()),
+            PipKey::NoIndex => Evidence::rerouted_if(!value.is_empty() && is_truthy(value)),
         };
         if found != Evidence::Default {
             return found;
@@ -672,86 +636,21 @@ fn pipfile(content: &str) -> Evidence {
 
 /// The options a requirements file sets, and those of the files it includes.
 fn requirements(path: &Path, content: &str) -> Evidence {
-    let mut seen = HashSet::from([path.to_path_buf()]);
-    requirement_options(path, content, &mut seen, 0)
+    walked(&mut PipIncludes::default(), path, content)
 }
 
-fn requirement_options(
-    path: &Path,
-    content: &str,
-    seen: &mut HashSet<PathBuf>,
-    depth: usize,
-) -> Evidence {
-    let joined = content.replace("\\\r\n", " ").replace("\\\n", " ");
-    for line in joined.lines() {
-        let line = line.trim();
-        if !line.starts_with('-') {
-            continue;
-        }
-        let mut tokens = line.split_whitespace().take_while(|t| !t.starts_with('#'));
-        while let Some(token) = tokens.next() {
-            let (option, inline) = split_option(token);
-            let mut value = || inline.or_else(|| tokens.next()).unwrap_or_default();
-            let found = match option {
-                "-i" | "--index-url" | "--extra-index-url" => {
-                    Evidence::rerouted_if(!is_public_index(value()))
-                }
-                "-f" | "--find-links" | "--no-index" => Evidence::Rerouted,
-                "-r" | "--requirement" | "-c" | "--constraint" => {
-                    include(path, value(), seen, depth)
-                }
-                // pip also takes abbreviations such as `--index`, so an unknown option is not
-                // assumed to be harmless.
-                other
-                    if other.starts_with('-') && !PIP_OPTIONS_NAMING_NO_SOURCE.contains(&other) =>
-                {
-                    Evidence::Unknown
-                }
-                _ => Evidence::Default,
+/// [`requirements`] for a file read along with others, each one judged once.
+fn walked(files: &mut PipIncludes, path: &Path, content: &str) -> Evidence {
+    files
+        .walk(Some(path), content, &mut |source| {
+            let evidence = match source {
+                PipSource::Index(url) => Evidence::rerouted_if(!is_public_index(url)),
+                PipSource::OtherSource => Evidence::Rerouted,
+                PipSource::UnknownOption | PipSource::UnreadInclude => Evidence::Unknown,
             };
-            if found != Evidence::Default {
-                return found;
-            }
-        }
-    }
-    Evidence::Default
-}
-
-/// An option and the value written against it, as in `--index-url=x` or `-ix`.
-fn split_option(token: &str) -> (&str, Option<&str>) {
-    if token.starts_with("--") {
-        return token
-            .split_once('=')
-            .map_or((token, None), |(option, value)| (option, Some(value)));
-    }
-    match token.split_at_checked(2) {
-        Some((option, value)) if !value.is_empty() => (option, Some(value)),
-        _ => (token, None),
-    }
-}
-
-fn include(from: &Path, target: &str, seen: &mut HashSet<PathBuf>, depth: usize) -> Evidence {
-    // A remote or variable-named file is not read, and it can set an index.
-    if target.contains("://") || target.contains('$') || depth >= MAX_INCLUDE_DEPTH {
-        return Evidence::Unknown;
-    }
-    let Some(path) = from
-        .parent()
-        .and_then(|dir| lexically_normalize(&dir.join(target)))
-    else {
-        return Evidence::Unknown;
-    };
-    if !seen.insert(path.clone()) {
-        return Evidence::Default;
-    }
-    if seen.len() > MAX_FILES {
-        return Evidence::Unknown;
-    }
-    match read_config(&path) {
-        ConfigFile::Missing => Evidence::Default,
-        ConfigFile::Unreadable => Evidence::Unknown,
-        ConfigFile::Text(content) => requirement_options(&path, &content, seen, depth + 1),
-    }
+            (evidence != Evidence::Default).then_some(evidence)
+        })
+        .unwrap_or(Evidence::Default)
 }
 
 #[cfg(test)]
@@ -766,6 +665,8 @@ mod tests {
             "[global]\ntimeout = 5\n  index-url = https://r.example/simple",
             "[global]\nno-index = true",
             "[global]\nfind-links = /srv/wheels",
+            "[global]\rindex-url = https://r.example/simple\r",
+            "[global]\rextra-index-url = https://r.example/simple\r",
         ] {
             assert_eq!(
                 pip_config(config, None, &mut Includes::default(), &mut |_| false),
@@ -777,6 +678,7 @@ mod tests {
             "[global]\nindex-url = https://pypi.org/simple/\ntimeout = 5",
             "[global]\nno-index = false",
             "# index-url = https://r.example/simple",
+            "# comment\n; another\n\n[global] \ntimeout = 5",
         ] {
             assert_eq!(
                 pip_config(config, None, &mut Includes::default(), &mut |_| false),
@@ -784,6 +686,42 @@ mod tests {
                 "{config}"
             );
         }
+    }
+
+    #[test]
+    fn pip_configuration_that_pip_rejects_is_unknown() {
+        for config in [
+            "[global\nindex-url\n",
+            "[global]\n[other\n",
+            "index-url = https://pypi.org/simple\n[global]\n",
+            "stray\n",
+            "[global]\nindex-url\n    https://r.example/simple",
+            "[global]\ntimeout = 5\nstray",
+            "[global]\ntimeout = 5\n[global]\n",
+            "[global]\ntimeout = 5\ntimeout = 6",
+            "[global]\n[]",
+            "\u{feff}[global]\ntimeout = 5",
+        ] {
+            assert_eq!(
+                pip_config(config, None, &mut Includes::default(), &mut |_| false),
+                Evidence::Unknown,
+                "{config:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_requirement_named_as_a_network_share_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "--no-index").unwrap();
+        let config = format!("[global]\nrequirement = /{}", file.display());
+
+        assert_eq!(
+            pip_config(&config, None, &mut Includes::default(), &mut |_| false),
+            Evidence::Unknown
+        );
     }
 
     #[test]
@@ -798,6 +736,9 @@ mod tests {
             "--find-links ./wheels",
             "--no-index",
             "--pre --index-url https://r.example/simple",
+            "\u{feff}--no-index",
+            "--trusted-host x \"--index-url=https://r.example/simple\"",
+            "# comment \\\n--no-index",
         ] {
             assert_eq!(requirements(path, content), Evidence::Rerouted, "{content}");
         }
@@ -822,6 +763,27 @@ mod tests {
         let path = dir.path().join("requirements.txt");
 
         assert_eq!(requirements(&path, "-r a.txt"), Evidence::Rerouted);
+    }
+
+    #[test]
+    fn included_files_are_read_with_pip_quoting_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "--no-index").unwrap();
+        std::fs::write(dir.path().join("a b.txt"), "--no-index").unwrap();
+        std::fs::write(dir.path().join("bom.txt"), "\u{feff}--no-index").unwrap();
+        let path = dir.path().join("requirements.txt");
+
+        for content in ["-r \"a.txt\"", "-r 'a.txt'", "-r a\\ b.txt", "-r bom.txt"] {
+            assert_eq!(
+                requirements(&path, content),
+                Evidence::Rerouted,
+                "{content}"
+            );
+        }
+        assert_eq!(
+            requirements(&path, "--index-url \"https://r.example"),
+            Evidence::Unknown
+        );
     }
 
     #[test]

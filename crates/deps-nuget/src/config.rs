@@ -1277,7 +1277,8 @@ struct RawNuGetConfigFile {
     malformed: bool,
     /// `<fallbackPackageFolders><clear/></fallbackPackageFolders>`.
     fallback_cleared: bool,
-    /// Keys of `<fallbackPackageFolders><add .../></fallbackPackageFolders>`.
+    /// Keys of `<fallbackPackageFolders><add .../></fallbackPackageFolders>` that no later
+    /// `<clear/>` of the same file drops.
     fallback_folders: Vec<String>,
     sources_cleared: bool,
     sources: Vec<RawSourceAdd>,
@@ -1382,7 +1383,10 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
 
                 match (section, local.as_str()) {
                     (Some(ConfigSection::Sources), "clear") => out.sources_cleared = true,
-                    (Some(ConfigSection::FallbackFolders), "clear") => out.fallback_cleared = true,
+                    (Some(ConfigSection::FallbackFolders), "clear") => {
+                        out.fallback_cleared = true;
+                        out.fallback_folders.clear();
+                    }
                     (Some(ConfigSection::FallbackFolders), "add") => {
                         let key = e
                             .attributes()
@@ -6061,6 +6065,18 @@ mod tests {
 
         assert!(!inherited);
         assert!(cleared);
+    }
+
+    #[test]
+    fn a_clear_drops_the_fallback_folders_above_it_in_the_same_file() {
+        let parsed = parse_nuget_config_raw(
+            r#"<configuration><fallbackPackageFolders>
+                 <add key="a" value="/a"/><clear/><add key="b" value="/b"/>
+               </fallbackPackageFolders></configuration>"#,
+        );
+
+        assert!(parsed.fallback_cleared);
+        assert_eq!(parsed.fallback_folders, ["b"]);
     }
 
     #[test]

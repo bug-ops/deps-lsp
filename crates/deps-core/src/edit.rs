@@ -13,9 +13,10 @@ use crate::lsp_helpers::CooldownFallback;
 use crate::lsp_helpers::{
     DependencyFormatter, DependencyGate, EcosystemFormatter, FallbackEditRejection,
     FallbackEditVerdict, FormattedDependency, GuardCandidate, LineOffsetTable, PackageVersions,
-    RequirementGate, RequirementStatus, VersionData, is_safe_version_string, literal_span_matches,
-    requirement_is_oversized, requirement_len_exceeds_cap, resolve_in_use_version, slice_for_range,
-    strip_whitespace, verify_candidates, warn_rejected_value,
+    RecognisedRequirement, RequirementGate, RequirementStatus, VersionData, is_safe_version_string,
+    literal_span_matches, requirement_is_oversized, requirement_len_exceeds_cap,
+    resolve_in_use_version, slice_for_range, strip_whitespace, verify_candidates,
+    warn_rejected_value,
 };
 use crate::{
     ConcreteVersion, Dependency, PackageKey, ParseResult, RemovalStatus, RewriteRestriction,
@@ -823,7 +824,8 @@ impl ReportOnlyReason {
     }
 }
 
-/// One [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency's planning outcome.
+/// The planning outcome of one [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency, or
+/// of one whose requirement text the ecosystem does not recognise.
 #[derive(Debug, Clone)]
 pub enum UpdateCandidate {
     /// A safe edit was planned.
@@ -881,8 +883,8 @@ pub enum UpdateCandidate {
     },
 }
 
-/// Every [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency, classified into
-/// [`UpdateCandidate::Planned`] or [`UpdateCandidate::Unplannable`].
+/// Every [`crate::lsp_helpers::RequirementStatus::Outdated`] dependency, and every one whose
+/// requirement text the ecosystem does not recognise, classified into an [`UpdateCandidate`].
 ///
 /// `deps-cli update`'s default-mode planner consumes the whole list, so an `Unplannable`
 /// dependency is reported to the operator instead of vanishing from the plan with no signal
@@ -1131,7 +1133,8 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         }
     }
 
-    /// `dep`'s candidate against `versions`, `None` when it is not `Outdated`.
+    /// `dep`'s candidate against `versions`, `None` when it is neither `Outdated` nor text the
+    /// ecosystem refuses to rewrite.
     fn plan_dependency(&self, dep: &F::Dep, versions: VersionData<'_>) -> Option<UpdateCandidate> {
         let formatter = self.formatter;
         let version_range = dep.version_range()?;
@@ -1161,13 +1164,15 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         if !formatter.can_resolve_source(&dep.source()) {
             return None;
         }
-        if formatter.requirement_status_against(dep, version_req, cached)
-            != RequirementStatus::Outdated
-        {
-            return None;
+        match formatter.requirement_status_against(dep, version_req, cached) {
+            RequirementStatus::Outdated => {}
+            // Never reported outdated (#2643), yet `update` still names it.
+            RequirementStatus::Unresolved
+                if RecognisedRequirement::is_refused(formatter, version_req) => {}
+            RequirementStatus::Unresolved | RequirementStatus::UpToDate => return None,
         }
 
-        // From here, `dep` is a confirmed `Outdated` candidate — every remaining guard below
+        // From here, `dep` is an update candidate — every remaining guard below
         // must surface as `UpdateCandidate::Unplannable`, not a silent `None`.
         let name_range = dep.name_range();
         let unplannable = |key, reason| {
@@ -3081,6 +3086,34 @@ mod tests {
                     reason: UnplannableReason::SplitAcrossLines,
                     ..
                 }
+            );
+        }
+
+        /// #2643: refused text is never `Outdated`, yet `update` still names it.
+        #[test]
+        fn unrecognised_requirement_is_unplannable_though_not_outdated() {
+            let content = "x = \"foo:^1.0.0\"\n";
+            let pr = parse_result(vec![dep("serde", "foo:^1.0.0", range(0, 5, 0, 15))]);
+            let cached = HashMap::from([(
+                NormalizedName::for_test("serde"),
+                PackageVersions::latest_only("2.0.0"),
+            )]);
+            let resolved: HashMap<NormalizedName, ConcreteVersion> = HashMap::new();
+
+            let candidates = collect_update_candidates(
+                &pr,
+                content,
+                VersionData::new(&cached, &resolved),
+                crate::FreshnessSettings::Disabled,
+                &MOCK_FORMATTER,
+            );
+
+            assert_matches!(
+                candidates[..],
+                [UpdateCandidate::Unplannable {
+                    reason: UnplannableReason::UnrecognisedRequirement,
+                    ..
+                }]
             );
         }
 

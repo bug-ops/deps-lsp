@@ -1,0 +1,77 @@
+name: Go Spellings
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-spellings
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Regenerate unindexed Go module spellings
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH_PREFIX: chore/go-spellings-
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR targets main, so a dispatch from another branch must not carry its commits.
+          ref: main
+
+      - name: Look for an open update
+        id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          count=$(gh pr list --state open --limit 200 --json headRefName,isCrossRepository \
+            --jq "[.[] | select((.isCrossRepository | not) and (.headRefName | startswith(\"$BRANCH_PREFIX\")))] | length")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Regenerate the list
+        if: steps.open.outputs.count == '0'
+        shell: bash
+        run: python3 -I scripts/update-go-unindexed-spellings.py | tee "$RUNNER_TEMP/spellings.log"
+
+      - name: Open a PR with the new list
+        # A PR opened with GITHUB_TOKEN gets no `pull_request` checks; a maintainer closes and
+        # reopens it to start them (same limit as the digest PR in release.yml).
+        if: steps.open.outputs.count == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          list=crates/deps-core/src/osv/go_unindexed_spellings.rs
+          if git diff --quiet -- "$list"; then
+            echo "the list is already up to date"
+            exit 0
+          fi
+          title="chore(deps-core): regenerate the unindexed Go module spellings"
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "Automated update of \`$list\` from the OSV Go export and the Go vulnerability index."
+            echo
+            echo "GitHub does not run checks on a PR opened by \`GITHUB_TOKEN\`. Close and reopen it to start them, then review and merge."
+            if grep -q '^skipped: ' "$RUNNER_TEMP/spellings.log"; then
+              echo
+              echo "Names skipped because they are not plain module paths:"
+              echo
+              grep '^skipped: ' "$RUNNER_TEMP/spellings.log" | sed 's/^/    /'
+            fi
+          } > "$body"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          branch="$BRANCH_PREFIX${{ github.run_id }}"
+          git checkout -b "$branch"
+          git add "$list"
+          git commit -m "$title"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "$title" --body-file "$body"

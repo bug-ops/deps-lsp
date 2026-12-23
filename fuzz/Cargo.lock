@@ -518,7 +518,10 @@ version = "8.0.0"
 dependencies = [
  "deps-core",
  "futures",
+ "quick-xml",
+ "serde_json",
  "tokio",
+ "toml-span",
  "tracing",
  "url",
 ]

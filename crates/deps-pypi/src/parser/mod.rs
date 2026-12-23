@@ -16,6 +16,7 @@
 use crate::error::{PypiError, Result};
 use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource, SpecifierSpacing};
 use deps_core::lsp_helpers::LineOffsetTable;
+use deps_core::operator_routing::pip_files::Segment;
 use deps_core::position::{Position, Range};
 use pep508_rs::{MarkerTree, Requirement, VersionOrUrl};
 use std::str::FromStr;
@@ -25,12 +26,7 @@ pub mod pipfile;
 pub mod pyproject;
 pub mod requirements;
 
-/// A run of requirement-string bytes that is contiguous in the document.
-#[derive(Debug, Clone, Copy)]
-struct Segment {
-    logical: usize,
-    physical: usize,
-}
+pub(crate) use pyproject::uv_index_declarations;
 
 /// Maps byte offsets of a requirement string back to the document. The string is not
 /// contiguous there when `requirements.txt` joins `\`-continued lines.
@@ -519,6 +515,9 @@ pub struct ParseResult {
     /// dependency sections (#2204), read by
     /// [`deps_core::ParseResult::invalid_declarations`].
     pub invalid_declarations: Vec<deps_core::InvalidDeclarationOccurrence>,
+    /// Files beyond the manifest that decided where its dependencies come from, set only when
+    /// an operator index applies (#2644).
+    pub(crate) dynamic_watches: Vec<deps_core::ecosystem::DynamicWatch>,
 }
 
 deps_core::impl_parse_result!(
@@ -531,6 +530,7 @@ deps_core::impl_parse_result!(
         blocked_registries: blocked_registries,
         rejected_registries: rejected_registries,
         invalid_declarations: invalid_declarations,
+        dynamic_watched_paths: dynamic_watches,
     }
 );
 

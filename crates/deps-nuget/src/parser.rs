@@ -1092,6 +1092,7 @@ fn invalid_element(
 
 /// One dependency per usable version candidate, plus one unresolved dependency when any
 /// candidate is empty, undecodable or an unresolvable MSBuild reference (or none was given).
+/// The unresolved one is marked as a property reference when any such candidate is one.
 fn finalize_dep(
     content: &str,
     line_table: &LineOffsetTable,
@@ -1105,13 +1106,15 @@ fn finalize_dep(
         .iter()
         .map(|field| resolve_version_field(content, line_table, field))
         .collect();
-    let any_unresolved = resolved.iter().any(|(version, ..)| version.is_none());
-    let usable = resolved
+    let (usable, unresolved): (Vec<_>, Vec<_>) = resolved
         .into_iter()
-        .filter(|(version, ..)| version.is_some());
-    let unresolved = any_unresolved.then_some((None, None, None));
+        .partition(|(version, ..)| version.is_some());
+    let unresolved = (!unresolved.is_empty()).then(|| {
+        let indirect = unresolved.into_iter().find_map(|(.., indirect)| indirect);
+        (None, None, indirect)
+    });
 
-    let candidates: Vec<_> = usable.chain(unresolved).collect();
+    let candidates: Vec<_> = usable.into_iter().chain(unresolved).collect();
     let rewrite_restriction = (force_multiple_constraints || candidates.len() > 1)
         .then_some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
 
@@ -1139,7 +1142,8 @@ fn finalize_dep(
 /// `Version` at all), and an empty/whitespace-only `Version=""` attribute all degrade to
 /// `version_requirement: None` rather than a bogus or unresolved-looking requirement (spec
 /// §3, deferred scope) — matching the `packages.config` path's `version=""` guard in
-/// `parse_package_element` above.
+/// `parse_package_element` above. A property reference (`$(V)`) is still marked as such, so a
+/// writer can tell it from a missing version.
 fn resolve_version_field(
     content: &str,
     line_table: &LineOffsetTable,
@@ -1154,6 +1158,12 @@ fn resolve_version_field(
                 indirect_version_at(content, span, v.trim()),
             )
         }
+        VersionField::Text(v, span) if is_msbuild_reference(v) => (
+            None,
+            None,
+            indirect_version_at(content, *span, v.trim())
+                .filter(|indirect| *indirect == deps_core::IndirectVersion::Property),
+        ),
         _ => (None, None, None),
     }
 }
@@ -1875,6 +1885,50 @@ mod tests {
         assert_eq!(result.dependencies[0].name, "Serilog");
         assert!(result.dependencies[0].version_requirement.is_none());
         assert!(result.dependencies[0].version_range.is_none());
+    }
+
+    fn marks_of(version_xml: &str) -> Vec<(bool, Option<deps_core::IndirectVersion>)> {
+        let xml = format!(
+            r#"<Project><ItemGroup><PackageReference Include="Serilog">{version_xml}</PackageReference></ItemGroup></Project>"#
+        );
+        parse_project_file(&xml, &test_uri())
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| {
+                assert_eq!(
+                    dep.version_requirement.is_some(),
+                    dep.version_range.is_some()
+                );
+                (dep.version_requirement.is_some(), dep.indirect_version)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_unresolved_property_version_is_marked_as_property() {
+        use deps_core::IndirectVersion::Property;
+        for (version_xml, mark) in [
+            ("<Version>$(V)</Version>", Some(Property)),
+            ("<Version>[$(Min),2.0)</Version>", Some(Property)),
+            ("<Version>%(V)</Version>", None),
+            ("<Version>@(V)</Version>", None),
+            ("<Version></Version>", None),
+            ("", None),
+        ] {
+            assert_eq!(marks_of(version_xml), [(false, mark)], "{version_xml}");
+        }
+    }
+
+    #[test]
+    fn test_only_the_unresolved_candidate_is_marked_as_property() {
+        assert_eq!(
+            marks_of(r#"<Version>1.0.0</Version><Version Condition="'$(X)'=='1'">$(V)</Version>"#),
+            [
+                (true, None),
+                (false, Some(deps_core::IndirectVersion::Property))
+            ]
+        );
     }
 
     /// #1417 regression: `deps_core::lsp_helpers::requirement_contains_template_placeholder`

@@ -244,6 +244,7 @@ Hidden HTML means: an element with `hidden`, `popover`, `aria-hidden="true"`, or
 
 - A self-closing tag closes itself only for `svg` and `math`. `aria-hidden` does not count on a self-closing tag, so the text after `<i aria-hidden="true"/>` stays.
 - A hidden element without an end tag hides the rest of the text, unless HTML's implied end is certain: it is the only hiding element of the document and nothing in it is unreadable or doubtful (#2605, narrowed; approved by the user).
+- A `script` or `noscript` that no end tag follows removes the rest of the text, the self-closing form included, as a browser shows none of it (#2636; approved by the user). A tag that is code or escaped in Markdown, one inside a closed `textarea`, `title`, `xmp`, `noembed` or `noframes`, one in prose converted from HTML, reStructuredText or plain text, and in HTML one inside an earlier tag that has no quote up to its `>` (`<a title=<script>>`), is no element and cuts nothing.
 - Known HTML tags that carry nothing are dropped where no text is lost; `code`, `del`, `pre`, `sub` and `sup` stay (defused), and a `<pre>` block in Markdown is not split into sections.
 
 Inside a removal:
@@ -251,10 +252,14 @@ Inside a removal:
 - `script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes` and `noscript` run to their own end tag; `plaintext` never ends.
 - The elements opened inside are tracked. An end tag closes its element, the hidden one included, only when nothing open above it blocks it: any HTML "special" element, `svg` or `math` blocks an inline or unknown element; `table`, cells, `caption`, `object`, `marquee`, `applet`, `template`, `select`, `svg` and `math` block a block-level one; `li` is also blocked by `ol` and `ul`, `p` by `button`; a `table` or a part of one by a nested `table` or `template`; a table part outside any table by any hidden element inside it. A parent's end tag never implies the end of a hidden element when the parent is `svg` or `math`.
 - A `</form>` is not blocked by what the form holds. A hidden form stays removed only while something it does not close is open.
+- The end tag of the removed element ends the removal, also when hidden elements inside have no end tags, unless one of them may outlive it: a tag the removal holds may have ended the removed element earlier, a hidden formatting element is reopened, or, after a `form`, a hidden element is one `</form>` does not close (#2637).
 - A removal that starts in code also counts the tags in that code, and ends with the code only where a renderer certainly reads it as code.
 
 > [!warning] Accepted limits
-> The sanitizer is neither a CommonMark block parser nor a tree builder and reads no stylesheet. Not every browser-hidden shape is removed, and some valid markup loses visible text, such as nested hidden elements with omitted end tags (#2637).
+> The sanitizer is neither a CommonMark block parser nor a tree builder and reads no stylesheet. Not every browser-hidden shape is removed, and some valid markup loses visible text.
+> In Markdown, nested hidden markup with omitted end tags or in a `form` is followed only where no block of Markdown's own can interfere: the removal starts a line after a blank one with `<` in the first column, and holds no line break or heading end tag. Elsewhere, such as in a list item or across lines, the text after it stays removed (#2637).
+> The text also stays removed after a `form` with hidden markup where formatting elements such as `<b>` or `<a>` are used, after a table part where several tables start, and inside an unclosed `template`.
+> In Markdown, `<script>` or `<noscript>` written as a link destination or in the title of a link definition is still read as a tag, so without an end tag the text after it is removed. The same holds for one in an unquoted attribute value or a name (`<a title=<script>>`).
 
 ### NFR-SEC-003
 
@@ -394,12 +399,10 @@ None. Resolved by the user:
 
 | Issue | Limitation |
 |-------|------------|
-| #2606 | A 304 retrieval time is not persisted; npm extract on 429/5xx |
 | #2640 | Operator-configured indexes are not queried for ecosystems other than PyPI ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631) |
 | #2641 | Other PyPI operator settings than a sole replacement index stay unresolved |
-| #2636, #2637 | Sanitizer limits of NFR-SEC-002 |
 
-#2614-#2617, #2622-#2624, #2626 and #2627 are resolved by [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
+#2606 is resolved, and #2636 and #2637 are reflected in NFR-SEC-002. #2614-#2617, #2622-#2624, #2626 and #2627 are resolved by [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
 
 ## 10. See Also
 

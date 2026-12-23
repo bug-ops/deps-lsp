@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-cli**: `runtime::build_runtime_handles` takes the operator routes as a new parameter (#2632, #2647)
 - **deps-core**: `OperatorRoute` gains `Index`, and `OperatorRoutes::apply_reaching_public` is removed (#2631, #2647)
 - **deps-core**: `RequirementGate` gains the method `recognise_requirement` (#2506, #2647)
+- **all ecosystems**: requirement text the ecosystem does not recognise is unresolved instead of outdated (#2643)
 
 ### Added
 - **deps-cli, deps-lsp**: PyPI packages are checked against the single index the operator configured (`PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, user `pip.conf`) (#2631, #2647)
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `packagist` module expanding Packagist minified metadata, shared by the Composer client and `library_docs` (#2608, #2628)
 - **deps-mcp**: `library_docs` marks NuGet releases as unlisted or deprecated (#2603, #2628)
 - **deps-mcp**: `resolve_latest` accepts an optional `path`, and tools report `coverage_notices` for partial checks (#2617, #2620, #2638)
+- **deps-core**: a weekly workflow regenerates the list of Go module spellings missing from the OSV index (#2629)
 
 ### Changed
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
@@ -40,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` answers `private_source` for names that project or operator configuration routes elsewhere, including behind corporate mirrors (#2600, #2628)
 - **deps-core, deps-cli**: Go vulnerability scans fetch the module index from `vuln.go.dev`, or from the `DEPS_OSV_BASE_URL` endpoint, to find published module path casing (#2594, #2628)
 - **deps-lsp, deps-cli, deps-mcp**: packages redirected by operator registry settings are reported as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting (#2614, #2638)
+- **deps-core, deps-cli**: an invalid OSV advisory record has its own skip reason and no longer counts as a failed query (#2587)
+- **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585)
 
 ### Fixed
 - **deps-mcp**: MSBuild import directories written in different ways count once toward the listing cap (#2635, #2647)
@@ -74,6 +78,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-engine**: private repositories of Gradle subprojects, NuGet fallback folders and MSBuild property hooks keep names private (#2623, #2627, #2626, #2638)
 - **deps-engine**: computed MSBuild imports and harmless operator settings no longer make public packages private (#2624, #2638)
 - **deps-core**: Go advisories published under another letter case are found for known modules missing from the vulndb index (#2619, #2638)
+- **deps-pypi, deps-cli, deps-lsp**: index settings in included requirements files (read with pip's quoting rules), uv workspace roots and Hatch `env-vars` keep a package off the operator index (#2644)
+- **deps-cli, deps-lsp**: a `pip.conf` that pip cannot parse counts as unknown instead of silent (#2645)
+- **deps-pypi**: a package missing from another index is no longer reported as not found on PyPI (#2646)
+- **deps-core**: `library_docs` cuts the rest of a README after an unclosed `script` or `noscript` (#2636)
+- **deps-core**: `library_docs` keeps visible text after nested hidden markup, in Markdown only in part (#2637)
+- **deps-core**: a failed OSV query for any locked version is no longer hidden by another skip reason (#2587)
+- **deps-gradle, deps-cli**: a temporary directory spelled with `..` is recognised, and vulnerability keys are computed once (#2589)
+- **deps-cli**: `update --security-only` reports a NuGet version held in a property as not a plain literal (#2582)
+- **deps-cli**: subcommand `--help` no longer prints rustdoc link syntax (#2584)
+- **deps-gradle**: a version catalog in a build without `settings.gradle` is checked (#2634)
+- **deps-nuget**: `1*` is read as the minimum version `10` (#2621)
+- **deps-nuget**: `<clear/>` in `fallbackPackageFolders` drops the folders listed above it in the same file (#2633)
+- **deps-go, deps-lsp**: older Go update targets that declare another module path are not offered (#2630)
+- **deps-mcp**: `library_docs` serves the kept extract of a large npm package when revalidation fails (#2606)
 
 ## [8.0.0] - 2026-12-11
 

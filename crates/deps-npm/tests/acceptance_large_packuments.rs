@@ -68,6 +68,13 @@ fn public(server: &ServerGuard) -> NpmRegistry {
 }
 
 async fn fetch(registry: &NpmRegistry) -> Vec<Box<dyn Version>> {
+    fetch_by(registry, None).await
+}
+
+async fn fetch_by(
+    registry: &NpmRegistry,
+    deadline: Option<FetchDeadline>,
+) -> Vec<Box<dyn Version>> {
     Registry::fetch_versions(
         registry,
         deps_core::VersionQuery {
@@ -75,7 +82,7 @@ async fn fetch(registry: &NpmRegistry) -> Vec<Box<dyn Version>> {
             source: &DependencySource::Registry,
             freshness: FreshnessSettings::default(),
             demand: PublishTimeDemand::NotRequired,
-            deadline: None,
+            deadline,
         },
     )
     .await
@@ -107,8 +114,10 @@ async fn public_packument_above_32_mib_is_dated() {
         .with_body(packument)
         .create_async()
         .await;
+    // A loaded machine can take longer than the default wait to move 33 MiB.
+    let deadline = FetchDeadline::starting_now(FetchTimeout::constant::<60>());
 
-    assert!(all_dated(&fetch(&public(&server)).await));
+    assert!(all_dated(&fetch_by(&public(&server), Some(deadline)).await));
 }
 
 #[tokio::test]

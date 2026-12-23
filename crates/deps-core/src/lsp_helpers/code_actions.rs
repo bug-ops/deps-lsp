@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use tower_lsp_server::ls_types::{CodeAction, CodeActionKind, Position, Range, WorkspaceEdit};
 
+use crate::ecosystem::BoxFuture;
 use crate::edit::{FixTargetContext, replacement_text, requirement_is_placeholder_for};
 use crate::freshness::format_relative_age;
 use crate::osv::ScanOutcome;
@@ -18,12 +20,23 @@ use super::prerelease::opt_in_comparator_versions;
 use super::{
     BoundedVersionReq, CooldownDisposition, DEPRECATED_DIAGNOSTIC_CODE, DependencyFormatter,
     EcosystemFormatter, FetchContext, FixTargetAge, InteractiveFetch, InteractiveFetchRequest,
-    LatestVerdict, LineOffsetTable, NoLiveList, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData,
-    await_interactive_versions, candidate_verdict, cooldown_disposition, fix_target_age,
-    freshness_blocker, is_safe_version_string, latest_verdict, literal_span_matches,
-    requirement_is_unsatisfiable, resolve_latest_status, resolve_scan_outcome, single_file_edit,
-    slice_for_range, strip_whitespace, warn_rejected_value,
+    LatestVerdict, LineOffsetTable, NoLiveList, NormalizeName, ProbeReport, ProbeTarget,
+    ProbeTargets, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData, await_interactive_versions,
+    candidate_verdict, cooldown_disposition, fix_target_age, freshness_blocker,
+    is_safe_version_string, latest_verdict, literal_span_matches, requirement_is_unsatisfiable,
+    resolve_latest_status, resolve_scan_outcome, single_file_edit, slice_for_range,
+    strip_whitespace, warn_rejected_value,
 };
+
+/// How long a code action request waits for the versions it offers to be checked.
+const OFFER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// [`TypedEcosystem::offered_target_probes`](crate::TypedEcosystem::offered_target_probes) over
+/// one document, object-safe so the generator does not depend on the ecosystem type.
+pub(crate) trait OfferProbe: Sync {
+    /// Checks the versions about to be offered.
+    fn probe<'a>(&'a self, targets: &'a ProbeTargets) -> BoxFuture<'a, ProbeReport>;
+}
 
 /// The vulnerability-fix quickfix built by [`build_vulnerability_fix_action`],
 /// bundled with the native-namespace version it targets so callers can dedup
@@ -636,6 +649,9 @@ where
 ///
 /// Returns an empty `Vec` also when no fix action applies and the registry fetch fails.
 ///
+/// This function probes nothing; [`crate::ecosystem::code_actions`] also has the offered update
+/// targets checked first.
+///
 /// No `# Examples` here: exercising this meaningfully needs a `Registry`
 /// impl plus `ParseResult`/`Dependency` mocks, which live as private test
 /// fixtures in the sibling `test_support` module rather than as public
@@ -653,6 +669,41 @@ pub async fn generate_code_actions<P, F, R>(
     content: &str,
     registry: &R,
     formatter: &F,
+) -> Vec<CodeAction>
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+    R: Registry + ?Sized,
+{
+    code_actions_with_probe(
+        parse_result,
+        position,
+        uri,
+        versions,
+        freshness,
+        content,
+        registry,
+        formatter,
+        None,
+    )
+    .await
+}
+
+/// [`generate_code_actions`], with the "Update to X" targets checked by `offer_probe` first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "freshness is explicit so no caller can silently skip the hold"
+)]
+pub(crate) async fn code_actions_with_probe<P, F, R>(
+    parse_result: &P,
+    position: Position,
+    uri: &url::Url,
+    versions: VersionData<'_>,
+    freshness: crate::freshness::FreshnessSettings,
+    content: &str,
+    registry: &R,
+    formatter: &F,
+    offer_probe: Option<&dyn OfferProbe>,
 ) -> Vec<CodeAction>
 where
     P: TypedParseResult,
@@ -773,13 +824,12 @@ where
             freshness,
             formatter,
         };
-        latest_refactor_idx = push_refactor_actions(
-            &refactor,
-            registry,
-            registry_versions,
-            &mut emitted_texts,
-            &mut actions,
-        );
+        let mut targets = refactor_targets(&refactor, registry, registry_versions);
+        if let Some(offer_probe) = offer_probe.filter(|_| versions.network.is_online()) {
+            drop_ruled_out_targets(&mut targets, offer_probe, dep, formatter).await;
+        }
+        latest_refactor_idx =
+            push_refactor_actions(&refactor, targets, &mut emitted_texts, &mut actions);
     }
 
     // Single post-pass resolving `isPreferred`, priority order vuln fix -> unsat fix -> latest
@@ -1004,9 +1054,38 @@ struct RefactorTarget {
     new_text: String,
 }
 
+/// Lets `offer_probe` check the versions in `targets`, then drops those its answers rule out. A
+/// probe that times out or stays inconclusive leaves them offered.
+async fn drop_ruled_out_targets<F: DependencyFormatter>(
+    targets: &mut Vec<RefactorTarget>,
+    offer_probe: &dyn OfferProbe,
+    dep: &F::Dep,
+    formatter: &F,
+) {
+    let package = formatter.normalize_package_name(dep.name());
+    let mut asked = ProbeTargets::default();
+    for target in targets.iter() {
+        asked.insert(ProbeTarget {
+            package: package.clone(),
+            name_range: dep.name_range(),
+            version: target.item.version.clone(),
+        });
+    }
+    if asked.is_empty() {
+        return;
+    }
+    if tokio::time::timeout(OFFER_PROBE_TIMEOUT, offer_probe.probe(&asked))
+        .await
+        .is_err()
+    {
+        tracing::debug!("probe of the offered versions timed out");
+    }
+    targets.retain(|target| !formatter.target_lacks_called_path(dep, &target.item.version));
+}
+
 /// The display versions an "Update to X" REFACTOR action may target: stable-policy filtered,
 /// safe to write, OSV-verified, and rendered into a requirement by the ecosystem. Shared by
-/// [`push_refactor_actions`] and [`code_actions_offered`], so the hover footer and `codeAction`
+/// [`code_actions_with_probe`] and [`code_actions_offered`], so the hover footer and `codeAction`
 /// agree on whether any exist.
 fn refactor_targets<P, F, R>(
     ctx: &RefactorContext<'_, '_, P, F>,
@@ -1184,22 +1263,20 @@ where
     targets
 }
 
-/// Pushes one REFACTOR "Update to X" action per distinct, OSV-verified display version, and
-/// returns the index of the one for the registry's latest pick, if any.
-fn push_refactor_actions<P, F, R>(
+/// Pushes one REFACTOR "Update to X" action per distinct target, and returns the index of the one
+/// for the registry's latest pick, if any.
+fn push_refactor_actions<P, F>(
     ctx: &RefactorContext<'_, '_, P, F>,
-    registry: &R,
-    registry_versions: &[Box<dyn Version>],
+    targets: Vec<RefactorTarget>,
     emitted_texts: &mut HashSet<String>,
     actions: &mut Vec<CodeAction>,
 ) -> Option<usize>
 where
     P: TypedParseResult,
     F: DependencyFormatter<Dep = P::Dep>,
-    R: Registry + ?Sized,
 {
     let mut latest_refactor_idx = None;
-    for RefactorTarget { item, new_text } in refactor_targets(ctx, registry, registry_versions) {
+    for RefactorTarget { item, new_text } in targets {
         if !emitted_texts.insert(strip_whitespace(&new_text)) {
             continue;
         }
@@ -2367,6 +2444,59 @@ mod tests {
             refactor_titles(&actions).is_empty(),
             "a whitespace-only edit-text divergence must still be skipped as a no-op"
         );
+    }
+
+    /// A probe whose request never ends.
+    struct StalledProbe {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OfferProbe for StalledProbe {
+        fn probe<'a>(&'a self, _targets: &'a ProbeTargets) -> BoxFuture<'a, ProbeReport> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_offer_probe_timeout_keeps_targets_and_offline_never_asks() {
+        let (dep, version_range, content) = vulnerable_dep("1.0.0");
+        let parse_result = MockParseResult {
+            deps: vec![dep],
+            uri: crate::test_util::test_uri("/test/Cargo.toml"),
+        };
+        let cached = HashMap::new();
+        let resolved = HashMap::new();
+        let registry = FixedVersionRegistry {
+            versions: vec![("1.1.0", false)],
+        };
+
+        for (network, calls) in [
+            (crate::NetworkMode::Online, 1),
+            (crate::NetworkMode::Offline, 0),
+        ] {
+            let probe = StalledProbe {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let actions = code_actions_with_probe(
+                &parse_result,
+                version_range.start,
+                parse_result.uri(),
+                VersionData::new(&cached, &resolved).with_network(network),
+                crate::FreshnessSettings::Disabled,
+                &content,
+                &registry,
+                &IDENTITY_FORMATTER,
+                Some(&probe),
+            )
+            .await;
+
+            assert_eq!(probe.calls.into_inner(), calls, "{network:?}");
+            if network.is_online() {
+                assert_eq!(refactor_titles(&actions), ["1.1.0 (latest)"]);
+            }
+        }
     }
 
     #[tokio::test]

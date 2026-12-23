@@ -90,13 +90,7 @@ pub(crate) fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
         DocFormat::Plain => clean_chars(raw, &mut removed).into_owned(),
     };
     // A client may render any format as Markdown, so none may keep what would load on its own.
-    // Other formats were converted, so what a client renders is the converted text.
-    let shown = if format == DocFormat::Markdown {
-        raw
-    } else {
-        &text
-    };
-    let text = html::filter_markdown(&text, raw, shown, &mut removed);
+    let text = html::filter_markdown(&text, raw, format, &mut removed);
     let text = markdown::strip_images(&text, &mut removed);
     let text = markdown::filter_links(&text, &mut removed);
     let text = strip_active_uris(&text, &mut removed);
@@ -275,10 +269,128 @@ mod tests {
         }
     }
 
+    /// #2636
     #[test]
-    fn an_unclosed_script_in_prose_does_not_swallow_the_document() {
-        let text = clean("add a `<script>` tag\n\nmore", DocFormat::Markdown);
-        assert!(text.contains("more"), "{text}");
+    fn an_unclosed_script_in_prose_swallows_the_rest_of_the_document() {
+        for raw in [
+            "add a <script> tag\n\nSECRET",
+            "add a <noscript> tag\n\nSECRET",
+            "add a <script a<b> tag\n\nSECRET",
+            "<div>\n`x` <script>\n</div>\n\nSECRET",
+            "a \\\\<script> tag\n\nSECRET",
+            "<textarea></textarea><script>SECRET",
+            "<title><textarea></title><script>SECRET</textarea>",
+            "see <a title=<script>> SECRET",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+        for raw in [
+            "<p><a b<c> <script>SECRET",
+            r#"<!x <a b< x="><script>SECRET"#,
+        ] {
+            let text = clean(raw, DocFormat::Html);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2636: only markup a reader never sees as text is cut.
+    #[test]
+    fn a_script_a_reader_is_shown_does_not_swallow_the_document() {
+        for (raw, format) in [
+            ("add a `<script>` tag\n\nmore", DocFormat::Markdown),
+            ("add a \\<script> tag\n\nmore", DocFormat::Markdown),
+            ("add a \\\\\\<script> tag\n\nmore", DocFormat::Markdown),
+            ("<textarea><script></textarea>more", DocFormat::Markdown),
+            ("<textarea><script></textarea>more", DocFormat::Html),
+            ("<title><script></title>more", DocFormat::Html),
+            ("<xmp><noscript></xmp>more", DocFormat::Html),
+            ("```\n<script>\n```\n\nmore", DocFormat::Markdown),
+            (
+                "<p>add a &lt;script&gt; tag</p><p>more</p>",
+                DocFormat::Html,
+            ),
+            (
+                r#"<p><a title="the <script> tag">docs</a></p><p>more</p>"#,
+                DocFormat::Html,
+            ),
+            (
+                r#"<p><a title="the <script> tag">docs</a></p><p>more</p>"#,
+                DocFormat::Markdown,
+            ),
+            ("<img alt='a <noscript> tag'>more", DocFormat::Html),
+            ("<img alt='a <noscript> tag'>more", DocFormat::Markdown),
+            (
+                "<p><a title=<script>>docs</a></p><p>more</p>",
+                DocFormat::Html,
+            ),
+            ("<p><a b<script>docs</a></p><p>more</p>", DocFormat::Html),
+            ("<p><a<noscript>docs</p><p>more</p>", DocFormat::Html),
+            ("add a <script> tag\n\nmore", DocFormat::Rst),
+            ("add a <script> tag\n\nmore", DocFormat::Plain),
+        ] {
+            let text = clean(raw, format);
+            assert!(text.contains("more"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2637: where an element may have ended or stayed open unseen, its end tag ends nothing.
+    #[test]
+    fn a_hidden_element_that_may_outlive_its_end_tag_stays_removed() {
+        for raw in [
+            "<button><li hidden>a<button></button><span hidden>b</li>SECRET</span>",
+            "<button><dd hidden>a<button></button><span hidden>b</dd>SECRET</span>",
+            "<button><h1 hidden>a<button></button><span hidden>b</h1>SECRET</span>",
+            "<table><tr><h1 hidden>a<table></table><p hidden>b</h1>SECRET</p>",
+            "<form>a<p><u><p hidden>b</form>SECRET",
+            "<p><s></p><form><p hidden>b</form>SECRET",
+            "<template><form>a<p hidden>b</form>SECRET",
+            "<table><table><b></table><tr hidden>a<dt hidden></tr>SECRET",
+            "<table><tr><table><u></table><td hidden><div hidden></td>SECRET",
+        ] {
+            for format in [DocFormat::Html, DocFormat::Markdown] {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{raw:?} {format:?}: {text:?}");
+            }
+        }
+    }
+
+    /// #2637: Markdown opens and closes elements that are no tags in the text.
+    #[test]
+    fn a_block_of_markdown_keeps_the_hidden_element_removed() {
+        for raw in [
+            "<li hidden>\n\nnote\n\n<div hidden>\n\n- item</li>\n\nSECRET",
+            "<li hidden>a<h2 hidden>b\n\n- </li>SECRET",
+            "<svg><p hidden>a\n<option hidden>b\n</p>SECRET",
+            "<dd><form>a<option hidden>b\n\n- </form>SECRET",
+            "x\n\n<ruby><form>a</h3><option hidden>b</form>SECRET\n===",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// Each `</form>` finds what it leaves open without reading every name.
+    #[test]
+    fn many_form_end_tags_over_many_names_stay_linear() {
+        use crate::test_util::scaling::{ExpectedGrowth, assert_scaling};
+
+        let text = assert_scaling(
+            "form end tags over many names",
+            ExpectedGrowth::Linearithmic,
+            8_000,
+            |count| {
+                let names = (0..count).fold(String::new(), |mut names, i| {
+                    names.push_str("<x");
+                    names.push_str(&i.to_string());
+                    names.push_str(" hidden>");
+                    names
+                });
+                format!("<form>{names}{}SECRET", "</form>".repeat(count))
+            },
+            |raw| clean(raw, DocFormat::Html),
+        );
+        assert!(!text.contains("SECRET"), "{text:?}");
     }
 
     /// #2605: an element HTML lets end without an end tag does not swallow what follows it.
@@ -681,18 +793,47 @@ mod tests {
         assert_eq!(clean(&once, DocFormat::Markdown), once);
     }
 
+    /// Returns only if the sanitizer finishes `raw` in both formats before the test runner kills
+    /// it. One test per input keeps each under that limit on a loaded machine.
+    fn sanitize_hostile(raw: &str) {
+        let _ = sanitize(raw, DocFormat::Markdown);
+        let _ = sanitize(raw, DocFormat::Html);
+    }
+
     #[test]
-    fn hostile_nesting_and_unterminated_tags_finish() {
-        for raw in [
-            "<a x=\"".repeat(100_000),
-            "[".repeat(200_000),
-            "<div hidden>".repeat(50_000),
-            "<!--".repeat(100_000),
-            "data:".repeat(800_000),
-        ] {
-            let _ = sanitize(&raw, DocFormat::Markdown);
-            let _ = sanitize(&raw, DocFormat::Html);
-        }
+    fn hostile_unterminated_attribute_values_finish() {
+        sanitize_hostile(&"<a x=\"".repeat(100_000));
+    }
+
+    #[test]
+    fn hostile_unterminated_brackets_finish() {
+        sanitize_hostile(&"[".repeat(200_000));
+    }
+
+    #[test]
+    fn hostile_nested_hidden_elements_finish() {
+        sanitize_hostile(&"<div hidden>".repeat(50_000));
+    }
+
+    #[test]
+    fn hostile_unterminated_comments_finish() {
+        sanitize_hostile(&"<!--".repeat(100_000));
+    }
+
+    #[test]
+    fn hostile_comment_openers_in_code_finish() {
+        sanitize_hostile(&format!("```{}", "\n<!--".repeat(100_000)));
+    }
+
+    // Split by format: the two together come close to the limit on their own.
+    #[test]
+    fn hostile_data_prefixes_finish_as_markdown() {
+        let _ = sanitize(&"data:".repeat(800_000), DocFormat::Markdown);
+    }
+
+    #[test]
+    fn hostile_data_prefixes_finish_as_html() {
+        let _ = sanitize(&"data:".repeat(800_000), DocFormat::Html);
     }
 
     /// Each format of `raw` with `SECRET` in it, hidden from a browser, loses it.

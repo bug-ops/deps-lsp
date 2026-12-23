@@ -32,16 +32,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deps_core::config_trust::{OperatorEnvName, OperatorPath, may_exist};
-use deps_core::fs_probe::{self, EntryKind};
+use deps_core::config_trust::{OperatorEnvName, OperatorPath};
+use deps_core::fs_probe::{self, ConfigFile, EntryKind, read_config};
 use deps_core::net_policy::EnvSource;
 use deps_core::operator_routing::{
     OperatorRoute, OperatorRoutes, OperatorRouting, OperatorSetting,
 };
 use deps_core::{EcosystemId, PackageName};
-
-/// Largest configuration or manifest file that is read.
-const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Most entries listed from one directory of configuration files.
 const MAX_LISTED_ENTRIES: usize = 4096;
@@ -165,32 +162,6 @@ const fn variable(name: &'static str) -> OperatorSetting {
 
 fn verdict(finding: Finding) -> Evidence {
     finding.map_or(Evidence::Default, |(_, evidence)| evidence)
-}
-
-/// What a configuration path holds.
-#[derive(Debug)]
-enum ConfigFile {
-    Missing,
-    Unreadable,
-    Text(String),
-}
-
-/// Reads the file at `path`, through symlinks to a regular file only: anything else could block
-/// the read or be this process's own input, so it is unreadable and never opened.
-fn read_config(path: &Path) -> ConfigFile {
-    if !may_exist(path) {
-        return ConfigFile::Missing;
-    }
-    let regular = std::fs::canonicalize(path)
-        .ok()
-        .filter(|target| std::fs::metadata(target).is_ok_and(|metadata| metadata.is_file()));
-    let Some(target) = regular else {
-        return ConfigFile::Unreadable;
-    };
-    match fs_probe::read_to_string_capped_regular_no_follow(&target, MAX_CONFIG_BYTES) {
-        Ok(Some(text)) => ConfigFile::Text(text),
-        Ok(None) | Err(_) => ConfigFile::Unreadable,
-    }
 }
 
 /// Applies `check` to the file at `path`; a missing file is no evidence.

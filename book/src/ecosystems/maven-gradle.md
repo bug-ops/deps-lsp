@@ -351,6 +351,9 @@ Filters declared elsewhere in the build apply too. For a build script or version
 | Relocated projects | The build scripts of a project's logical parents, for a project moved with `project(':x').projectDir = file(...)` |
 | Settings declaring a catalog | For a catalog outside the build, the settings files that declare it and their build |
 
+A build does not need a settings file: a build script next to `gradle/libs.versions.toml` governs
+that catalog.
+
 ```groovy
 repositories {
     exclusiveContent {

@@ -950,8 +950,9 @@ impl OsvClient {
     /// fetches every record and matches its ranges against the in-use version locally.
     ///
     /// Fails closed: more stubs than [`MAX_ADVISORY_RECORDS`] is [`SkipReason::Truncated`] (a
-    /// cap applied before matching could drop the one record that applies), and any record that
-    /// fails to fetch is [`SkipReason::QueryFailed`].
+    /// cap applied before matching could drop the one record that applies), an invalid id is
+    /// [`SkipReason::InvalidAdvisoryRecord`], and any record that fails to fetch is
+    /// [`SkipReason::QueryFailed`].
     async fn outcome_from_local_stubs(
         &self,
         osv_eco: OsvEcosystem,
@@ -969,7 +970,7 @@ impl OsvClient {
         }
         // An unfetchable stub can never be matched, so the result cannot be called clean.
         if stubs.invalid > 0 {
-            return ScanOutcome::Skipped(SkipReason::QueryFailed);
+            return ScanOutcome::Skipped(SkipReason::InvalidAdvisoryRecord);
         }
 
         let fetched: Vec<Option<Arc<OsvVulnRecord>>> = stream::iter(stubs.valid.iter().cloned())
@@ -4784,7 +4785,7 @@ mod tests {
 
         assert_matches!(
             outcomes.get(&crate::test_util::vuln_key("actions/checkout")),
-            Some(ScanOutcome::Skipped(SkipReason::QueryFailed))
+            Some(ScanOutcome::Skipped(SkipReason::InvalidAdvisoryRecord))
         );
         any_fetch.assert_async().await;
     }

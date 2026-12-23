@@ -599,7 +599,7 @@ explicit choice.
 
   A dependency in scope that the scan does not fully cover for another reason does not stop the run
   and does not change the exit code. Examples are a truncated advisory result, an unconfirmed
-  repository name, unknown sibling tags, a private registry or a missing lock-file entry. `deps-cli`
+  repository name, unknown sibling tags, an advisory record with an invalid id, a private registry or a missing lock-file entry. `deps-cli`
   names these dependencies in one `notice:` line on stderr, so do not read exit `0` as proof that
   they were checked. To fail CI on such gaps, run
   [`deps-cli check --fail-on unchecked`](#failing-on-unchecked-vulnerability-coverage).
@@ -622,14 +622,17 @@ explicit choice.
 
   A fix is never written over a version spelled as a property or variable reference, or with XML
   character references (Maven, Gradle, NuGet). Edit the definition by hand. Such a fix is usually
-  listed as `skipped`, and the run exits `1`, with two exceptions for a NuGet property reference:
+  listed as `skipped`, and the run exits `1`, with one exception. A NuGet property reference in a
+  project without a lock file is not checked: the run can report `No eligible updates` and exit
+  `0`, with the dependency named in the "no concrete version" notice. `deps-cli check` notes that
+  vulnerability data was not checked for it, but `--fail-on unchecked` does not fail on this case.
 
-  - With a `packages.lock.json`, it can be listed as `requires-lockfile-update` (exit `1`).
-    Regenerating the lock file does not help while the property still holds the vulnerable version.
-  - Without a lock file, the dependency is not checked: the run can report `No eligible updates`
-    and exit `0`, with the dependency named in the "no concrete version" notice.
-    `deps-cli check` notes that vulnerability data was not checked for it, but
-    `--fail-on unchecked` does not fail on this case.
+  A floating version or range held in a property can already allow the fix:
+
+  - **Maven, Gradle:** the fix is listed as `requires-lockfile-update`, not `skipped`.
+  - **NuGet:** `deps-cli` does not read the property's value, so with a `packages.lock.json` the fix
+    is always listed as `skipped`, even for a value such as `12.*`. In that case the property needs
+    no edit: update the lock file yourself with `dotnet restore --force-evaluate`.
 
   A GitHub Actions fix whose called workflow or action path is known to be missing at the target tag
   is instead listed as `skipped` (`the called file or path does not exist at the target tag`), with

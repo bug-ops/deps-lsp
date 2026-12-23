@@ -153,6 +153,41 @@ async fn restart_after_the_window_revalidates_once_and_restamps() {
     assert!(age < Duration::from_mins(1), "{age:?}");
 }
 
+#[tokio::test]
+async fn restart_after_a_304_reports_the_time_of_that_confirmation() {
+    let (disk, mut server) = (disk(), registry().await);
+    let _first = ok_mock(&mut server, "/pkg", 1).await;
+    let url = format!("{}/pkg", server.url());
+    let origin = TrustedPrefix::parse(&server.url()).expect("origin");
+    let read = async |cache: &HttpCache| {
+        let dated = cache
+            .get_cached_trusted_origin_dated(&url, &origin, None, BodyLimit::DEFAULT)
+            .await
+            .expect("read");
+        flush(cache).await;
+        SystemTime::now()
+            .duration_since(dated.retrieved_at)
+            .unwrap_or_default()
+    };
+    read(&disk.process()).await;
+    disk.age_all(Duration::from_hours(48));
+    let revalidation = server
+        .mock("GET", "/pkg")
+        .match_header("if-none-match", "\"v1\"")
+        .with_status(304)
+        .expect(1)
+        .create_async()
+        .await;
+    read(&disk.process()).await;
+
+    let restarted = disk.process();
+    restarted.set_offline(NetworkMode::Offline);
+    let age = read(&restarted).await;
+
+    revalidation.assert_async().await;
+    assert!(age < Duration::from_mins(1), "{age:?}");
+}
+
 /// A `304` validates the body held in memory, so a file with another body is rewritten.
 #[tokio::test]
 async fn not_modified_rewrites_an_entry_whose_stored_body_differs() {

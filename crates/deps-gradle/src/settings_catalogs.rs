@@ -404,17 +404,20 @@ fn child_directories(dir: &Path, max_entries: usize, gaps: &mut Gaps) -> Vec<Pat
 /// The system temporary directory, resolved once per walk rather than once per ancestor.
 struct TempRoot {
     path: PathBuf,
-    /// The canonical form, kept only when it has the same file name.
+    /// The canonical form, kept only when it has the same file name as `path`.
     canonical: Option<PathBuf>,
 }
 
 impl TempRoot {
     fn resolve() -> Self {
-        let raw = std::env::temp_dir();
+        Self::of(std::env::temp_dir())
+    }
+
+    fn of(raw: PathBuf) -> Self {
+        let path = fs_probe::lexically_normalize(&raw).unwrap_or_else(|| raw.clone());
         let canonical = std::fs::canonicalize(&raw)
             .ok()
-            .filter(|canonical| canonical.file_name() == raw.file_name());
-        let path = fs_probe::lexically_normalize(&raw).unwrap_or(raw);
+            .filter(|canonical| canonical.file_name() == path.file_name());
         Self { path, canonical }
     }
 
@@ -1006,6 +1009,20 @@ mod tests {
         for why in [Unseen::Unreadable, Unseen::Symlink] {
             assert!(!denied_listing_hides_settings(why, Unsupported));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_root_spelled_with_parent_segments_is_recognised_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/tmp/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+
+        let temp_root = TempRoot::of(root.join("link/tmp/sub/.."));
+
+        assert!(temp_root.is(&root.join("link/tmp")));
+        assert!(temp_root.is(&root.join("real/tmp")));
     }
 
     fn declaration(index: usize) -> DeclaredCatalogFile {

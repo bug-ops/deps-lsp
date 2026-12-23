@@ -843,29 +843,72 @@ async fn resolve_latest_reports_an_unconfirmed_name_as_unavailable() {
     );
 }
 
-/// A name-only Swift query has no repository URL, so no retry could ever confirm its name.
+/// `OSV.dev` matches Swift names case-sensitively, so the query carries the casing the tags
+/// response confirmed, not the one asked.
 #[cfg(feature = "swift")]
 #[tokio::test]
-async fn resolve_latest_reports_swift_advisories_as_unsupported() {
+async fn resolve_latest_checks_swift_advisories_under_the_canonical_name() {
     let mut fixture = Fixture::new().await;
+    let sha = "a".repeat(40);
     fixture
-        .serve(
-            "/repos/apple/swift-nio/tags",
-            &json!([{"name": "2.0.0", "commit": {"sha": "a".repeat(40)}}]).to_string(),
+        .get(
+            mockito::Matcher::Regex("(?i)/repos/apple/swift-nio/tags".into()),
+            200,
+            &json!([{"name": "2.0.0", "commit": {
+                "sha": sha,
+                "url": format!("https://api.github.com/repos/apple/swift-nio/commits/{sha}")
+            }}])
+            .to_string(),
         )
+        .await;
+    fixture
+        .server
+        .mock(
+            "POST",
+            mockito::Matcher::Regex("/v1/querybatch$".to_string()),
+        )
+        .with_body_from_request(|request| {
+            let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+            let results: Vec<Value> = body["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|query| {
+                    if query["package"]["name"] == "github.com/apple/swift-nio" {
+                        json!({"vulns": [{"id": ADVISORY, "modified": "2024-01-01T00:00:00Z"}]})
+                    } else {
+                        json!({})
+                    }
+                })
+                .collect();
+            json!({"results": results}).to_string().into_bytes()
+        })
+        .expect_at_least(0)
+        .create_async()
+        .await;
+    let record = json!({
+        "id": ADVISORY,
+        "modified": "2024-01-01T00:00:00Z",
+        "affected": [{
+            "package": {"ecosystem": "SwiftURL", "name": "github.com/apple/swift-nio"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]
+        }]
+    });
+    fixture
+        .serve(&format!("/v1/vulns/{ADVISORY}"), &record.to_string())
         .await;
     let state = fixture.state(|_| {});
 
     let output = resolve_latest(
         &state,
-        json!({"ecosystem": "swift", "package": "apple/swift-nio"}),
+        json!({"ecosystem": "swift", "package": "Apple/Swift-NIO"}),
     )
     .await
     .unwrap();
 
     assert_eq!(
         output["latest_advisories"],
-        json!({"status": "unchecked", "reason": "unsupported_ecosystem"}),
+        json!({"status": "vulnerable", "advisory_ids": [ADVISORY], "total_advisories": 1}),
         "{output:#}"
     );
 }
@@ -1091,13 +1134,14 @@ async fn library_docs_revalidates_an_oversized_packument_on_every_call() {
     full.assert_async().await;
     unchanged.assert_async().await;
 
-    // A registry that answers with a failure is not hidden behind the kept extract.
     unchanged.remove_async().await;
-    let _failing = fixture
+    let failing = fixture
         .get(mockito::Matcher::Regex("/widget$".into()), 500, "")
         .await;
     let input = json!({"package": "widget", "ecosystem": "npm", "version": "1.0.0"});
-    assert!(library_docs(&state, input).await.is_err());
+    let body = library_docs(&state, input).await.unwrap();
+    assert_eq!(body["untrusted"]["content"], "Widget readme", "{body}");
+    failing.assert_async().await;
 }
 
 /// Any private declaration wins, npm's local protocols are private, and so is an inherited Cargo
