@@ -641,7 +641,8 @@ fn classify_vulnerable_dependency(
             VulnFixSkip::UnverifiedTarget
             | VulnFixSkip::NoRecommendedFix
             | VulnFixSkip::UnsafeVersion
-            | VulnFixSkip::UnresolvedPlaceholder,
+            | VulnFixSkip::UnresolvedPlaceholder
+            | VulnFixSkip::UnrecognisedRequirement,
         ) => unfixable_item(
             dep,
             current,

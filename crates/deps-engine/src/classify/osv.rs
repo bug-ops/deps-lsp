@@ -787,7 +787,8 @@ fn resolve_fix_target(
             | VulnFixSkip::HashPinned
             | VulnFixSkip::InlineAlias
             | VulnFixSkip::VersionElsewhere
-            | VulnFixSkip::CalledPathMissing,
+            | VulnFixSkip::CalledPathMissing
+            | VulnFixSkip::UnrecognisedRequirement,
         ) => return FixTargetResolution::Skip,
     };
 

@@ -541,6 +541,7 @@ mod write_targets_tests {
         let (handles, _) = build_runtime_handles(
             &PolicyConfig::default(),
             &deps_core::net_policy::MapEnv::new(),
+            deps_core::operator_routing::OperatorRoutes::default(),
             &OsvEndpoint::Public,
         );
         let path = std::env::temp_dir().join(".github/workflows/ci.yml");
@@ -621,8 +622,12 @@ mod gate_tests {
         policy.network.offline = offline;
         policy.diagnostics.vulnerabilities_enabled = false;
         let env = MapEnv::new().with_var("DEPS_CLI_TEST_HTTP_MIRROR", &server.url());
-        let (handles, _) =
-            crate::runtime::build_runtime_handles(&policy, &env, &OsvEndpoint::Public);
+        let (handles, _) = crate::runtime::build_runtime_handles(
+            &policy,
+            &env,
+            deps_core::operator_routing::OperatorRoutes::default(),
+            &OsvEndpoint::Public,
+        );
         let ctx = handles.check_context(
             policy,
             Arc::new(deps_core::lsp_helpers::exemption::OperatorExemptions::none()),

@@ -84,7 +84,12 @@ fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersiste
 
 /// Builds the shared handles, printing what went wrong or is ineffective on the way.
 fn build_handles(policy: &PolicyConfig, osv_endpoint: &OsvEndpoint) -> RuntimeHandles {
-    let (handles, warnings) = build_runtime_handles(policy, &ProcessEnv, osv_endpoint);
+    let (handles, warnings) = build_runtime_handles(
+        policy,
+        &ProcessEnv,
+        deps_core::operator_routing::OperatorRoutes::default(),
+        osv_endpoint,
+    );
     for warning in warnings {
         eprintln!("deps-cli: {warning}");
     }

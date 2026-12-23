@@ -2301,6 +2301,30 @@ pub trait RequirementResolution: Send + Sync {
     }
 }
 
+/// Proof that a declared requirement is in a syntax its formatter recognises (#2506).
+///
+/// Only deps-core creates it, so a renderer that takes it cannot be handed unchecked text.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lsp_helpers::RecognisedRequirement;
+///
+/// fn declared(requirement: RecognisedRequirement<'_>) -> &str {
+///     requirement.as_str()
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecognisedRequirement<'a>(&'a str);
+
+impl<'a> RecognisedRequirement<'a> {
+    /// The recognised text, exactly as declared.
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 /// The un-overridable entry point for requirement resolution questions.
 ///
 /// Rust cannot mark a trait method non-overridable, so this trait supplies the guarantee

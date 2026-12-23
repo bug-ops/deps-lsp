@@ -956,9 +956,9 @@ impl PlannedUpdateItem {
             NotEditable::Unplannable(UnplannableReason::SplitAcrossLines) => {
                 "the requirement spans several lines and is not rewritten: edit it by hand"
             }
-            NotEditable::Unplannable(UnplannableReason::NoOpRewrite) => {
-                "no single unambiguous rewrite exists for this dependency's requirement syntax"
-            }
+            NotEditable::Unplannable(
+                UnplannableReason::NoOpRewrite | UnplannableReason::UnrecognisedRequirement,
+            ) => "no single unambiguous rewrite exists for this dependency's requirement syntax",
             NotEditable::CalledPathMissing => {
                 "the called file or path does not exist at the target tag"
             }

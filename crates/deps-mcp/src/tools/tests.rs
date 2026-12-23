@@ -62,8 +62,12 @@ impl Fixture {
         policy.supply_chain.enabled = false;
         adjust(&mut policy);
         let env = MapEnv::new().with_var("DEPS_CLI_TEST_HTTP_MIRROR", &self.server.url());
-        let (handles, _) =
-            deps_cli::runtime::build_runtime_handles(&policy, &env, &OsvEndpoint::Public);
+        let (handles, _) = deps_cli::runtime::build_runtime_handles(
+            &policy,
+            &env,
+            deps_core::operator_routing::OperatorRoutes::default(),
+            &OsvEndpoint::Public,
+        );
         Arc::new(State {
             root: WorkspaceRoot::new(self.dir.path()).unwrap(),
             docs: deps_engine::library_docs::DocsSources::new(Arc::clone(handles.cache())),

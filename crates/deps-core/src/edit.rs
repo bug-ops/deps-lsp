@@ -722,6 +722,9 @@ pub enum UnplannableReason {
     /// version is never distinguishable from a flagged one at write time, so neither is ever
     /// planned.
     LatestUnverified,
+    /// The declared requirement is in a syntax the ecosystem does not recognise (#2506), so it
+    /// is never rewritten.
+    UnrecognisedRequirement,
 }
 
 impl UnplannableReason {
@@ -749,7 +752,8 @@ impl UnplannableReason {
             Self::UnsafeLatestVersion
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
-            | Self::LatestUnverified => false,
+            | Self::LatestUnverified
+            | Self::UnrecognisedRequirement => false,
         }
     }
 }
@@ -1821,6 +1825,9 @@ pub enum VulnFixSkip {
     /// A rewrite is needed, but the version is not written at this declaration
     /// ([`RewriteRestriction::VersionElsewhere`]), so no writer touches it.
     VersionElsewhere,
+    /// The declared requirement is in a syntax the ecosystem does not recognise (#2506), so it
+    /// is never rewritten. Reported after every other reason.
+    UnrecognisedRequirement,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
