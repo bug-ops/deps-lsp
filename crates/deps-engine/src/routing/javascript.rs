@@ -16,12 +16,13 @@ pub(super) fn npm(oracle: &RoutingOracle, project: &Project<'_>, name: &str) -> 
         oracle.home.clone(),
         &oracle.env,
     );
-    if config.resolve_source_for(&PackageName::new(name)) != DependencySource::Registry {
-        Evidence::Rerouted
-    } else if config.is_undetermined() {
+    let source = config.resolve_source_for(&PackageName::new(name));
+    if config.is_undetermined() {
         Evidence::Unknown
-    } else {
+    } else if source == DependencySource::Registry {
         Evidence::Default
+    } else {
+        Evidence::Rerouted
     }
 }
 

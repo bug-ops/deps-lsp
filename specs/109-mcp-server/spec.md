@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #710 (research/enhancement, P4)
 > **Branch**: `710-mcp-server-mode`
-> **Delivery**: one PR (#2578); deltas [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]], [[109-mcp-server/changes/archive/2026-12-17-library-docs|library docs]]
+> **Delivery**: one PR (#2578); deltas [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]], [[109-mcp-server/changes/archive/2026-12-17-library-docs|library docs]], [[109-mcp-server/changes/archive/2026-12-23-routing-batch|routing batch]]
 > **Plan**: [[plan]] · **Tasks**: [[tasks]]
 
 ## 1. Overview
@@ -120,7 +120,7 @@ WHEN a tool receives a path THE SYSTEM SHALL read it only if it resolves to a re
 
 ### FR-005
 
-WHEN `check_manifest` runs THE SYSTEM SHALL return, per dependency, name, requirement, in-use version, latest, latest publish date, latest-satisfying, licenses, trust signal and attributed finding categories, plus all findings, a per-category summary and a coverage block; verdicts SHALL come only from engine findings. Licenses come from registry list data (or the configured license policy lookup), else from deps.dev for the in-use version; an empty list means unknown, never unlicensed.
+WHEN `check_manifest` runs THE SYSTEM SHALL return, per dependency, name, requirement, in-use version, latest, latest publish date, latest-satisfying, licenses, trust signal and attributed finding categories, plus all findings, a per-category summary, a coverage block and `coverage_notices` (FR-019); verdicts SHALL come only from engine findings. Licenses come from registry list data (or the configured license policy lookup), else from deps.dev for the in-use version; an empty list means unknown, never unlicensed.
 
 **Priority**: must
 
@@ -158,7 +158,9 @@ WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept
 
 ### FR-010
 
-WHEN `resolve_latest` is called THE SYSTEM SHALL resolve the package against the ecosystem's default public route, and only when the routing check of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]] finds the name public; otherwise it SHALL fail with `private_source` and name it to no public host (also behind a corporate mirror). Go keeps its own rules: operator `GOPROXY` still applies, and a module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists (#2599). It SHALL return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+WHEN `resolve_latest` is called (inputs `ecosystem`, `package`, optional `requirement` and `path`) THE SYSTEM SHALL resolve the package against the ecosystem's default public route, and only when the routing check of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]] finds the name public; otherwise it SHALL fail with `private_source` and name it to no public host (also behind a corporate mirror). Go keeps its own rules: operator `GOPROXY` still applies, and a module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists (#2599). It SHALL return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+
+With `path`, a manifest inside the workspace root read as under FR-004, routing is judged by that manifest: a private declaration of the package in it, or in the workspace root it inherits from, gives `private_source`; the package need not be declared; a manifest of another ecosystem fails with `ecosystem_mismatch` (#2617).
 
 It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when `latest_satisfying` is present, `latest_satisfying_advisories`, each one of:
 
@@ -226,6 +228,21 @@ WHEN this feature ships THE SYSTEM SHALL leave the observable behaviour of `deps
 
 **Priority**: must
 
+### FR-019
+
+WHEN a whole group of checks of a call is partial THE SYSTEM SHALL report it in `coverage_notices` (omitted when empty), a closed set:
+
+- `{kind: "go_module_index_unavailable"}` from `check_manifest`, `resolve_latest` and `suggest_update`: the OSV endpoint is the operator's, the Go module index is unavailable and a `+incompatible` version was sent to OSV (#2620).
+- `{kind: "operator_routing", setting}` from `check_manifest`: an operator setting may send the manifest's packages to another source, so they were not checked against public registries (FR-020). `setting` names a variable or kind of file, never a value, host or path.
+
+**Priority**: must
+
+### FR-020
+
+WHEN an operator's environment variable or user- or machine-level file sends the PyPI, Bundler, Dart, Composer, Maven or Gradle packages of a project to another source, or cannot be read or understood, THE SYSTEM SHALL report the affected dependencies as unresolved-repository in `deps-lsp`, `deps-cli` and `check_manifest`, ask no public registry for them, and name each responsible setting once (stderr at exit, one editor message per session, `coverage_notices`) (#2614; approved by the user). The evidence is that of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]]. For PyPI, an index chain that ends at or names `pypi.org` is dropped too. Unsaved text reads no project file. Without such a setting, results are unchanged.
+
+**Priority**: must
+
 ## 4. Non-Functional Requirements
 
 ### NFR-SEC-001
@@ -253,6 +270,7 @@ Incomplete checks are never presented as clean: the coverage block reports `regi
 | Virtual path | Agent-given relative name of unsaved text | printable ASCII, relative, at most 4096 bytes |
 | Dependency report | One row of `check_manifest` | name, requirement, in-use, latest, latest-satisfying, licenses, trust, findings |
 | Tool failure | Structured error | kind, message |
+| Coverage notice | A partial group of checks | kind, setting |
 
 `check_manifest` returns at most 5000 dependencies per manifest and reports `truncated_at` beyond that. There is no pagination, so a very large result may exceed a client's tool-output limit.
 
@@ -328,10 +346,10 @@ None.
 | #2585 | `resolve_latest` gives no advisory verdict for Swift |
 | #2586 | The dependency-tree guards (NFR-SEC-002) resolve the host target only |
 | #2587 | A failed OSV query can be masked when several versions of a dependency are locked |
-| #2614 | `check_manifest` does not apply operator-level registry routing |
-| #2615 | Some project-file registry routing is lost by the parsers |
-| #2617 | Name-only calls do not see routing configuration below the workspace root |
-| #2620 | Clients are not told that Go published spellings were not looked up |
+| #2629 | The list of published Go module spellings is static |
+| #2631 | The index an operator configured is not queried |
+
+#2614, #2615, #2617 and #2620 are resolved by [[109-mcp-server/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
 
 ## 11. See Also
 

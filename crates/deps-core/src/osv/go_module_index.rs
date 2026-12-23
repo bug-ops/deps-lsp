@@ -6,18 +6,25 @@
 //! it names no module.
 //!
 //! An operator endpoint may not serve the index at all. When it cannot be loaded from there,
-//! results are left as they are and [`GoIndexNotice`] says what was not looked up.
+//! results are left as they are and [`GoIndexNotice`] says what was not looked up, once per
+//! client through [`PendingNotice`] and per call through [`observe_go_index_gap`].
 //!
-//! Residual gap: a module that only another OSV source knows about (a GHSA record the database
-//! did not import) is absent from the index, so only the spelling written, and the lowercase
-//! GitHub alias, are queried for it.
+//! A module only another OSV source knows about is absent from the index; a static list of those
+//! spellings is merged into it (`go_unindexed_spellings`). Residual gap: names published after
+//! that list was made, and every name in it while the index cannot be loaded.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::endpoint::OSV_BASE_URL_ENV;
+use super::go_unindexed_spellings;
 use super::types::{OsvPackageName, ScanTarget};
+
+tokio::task_local! {
+    static GAP: Cell<bool>;
+}
 
 /// The public Go vulnerability database's list of modules.
 pub(super) const PUBLIC_URL: &str = "https://vuln.go.dev/index/modules.json";
@@ -49,9 +56,12 @@ impl GoModuleIndex {
     pub(super) fn parse(body: &[u8]) -> Result<Self, serde_json::Error> {
         let entries: Vec<IndexEntry> = serde_json::from_slice(body)?;
         let mut spellings: HashMap<String, Vec<OsvPackageName>> = HashMap::new();
-        for entry in entries {
-            let lowered = entry.path.to_ascii_lowercase();
-            let Ok(name) = OsvPackageName::new(entry.path) else {
+        let unindexed = go_unindexed_spellings::SPELLINGS
+            .iter()
+            .map(|&path| path.to_string());
+        for path in entries.into_iter().map(|entry| entry.path).chain(unindexed) {
+            let lowered = path.to_ascii_lowercase();
+            let Ok(name) = OsvPackageName::new(path) else {
                 continue;
             };
             let listed = spellings.entry(lowered).or_default();
@@ -135,6 +145,38 @@ impl std::fmt::Display for GoIndexNotice {
              published spellings, so an advisory filed under another letter case may be missed"
         )
     }
+}
+
+/// Runs `call` and reports whether an OSV.dev scan it made left a `+incompatible` Go module
+/// without its published spellings.
+///
+/// [`OsvClient::take_go_index_notice`](super::OsvClient::take_go_index_notice) speaks once per
+/// client; a server that answers many calls needs the same fact about each of them. Only scans
+/// run by `call` itself count, not those of tasks it spawns, and the one-shot notice is left
+/// untouched.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::osv::observe_go_index_gap;
+///
+/// # #[tokio::main(flavor = "current_thread")] async fn main() {
+/// let (answer, gap) = observe_go_index_gap(async { 7 }).await;
+/// assert_eq!((answer, gap), (7, None));
+/// # }
+/// ```
+pub async fn observe_go_index_gap<F: Future>(call: F) -> (F::Output, Option<GoIndexNotice>) {
+    GAP.scope(Cell::new(false), async {
+        let output = call.await;
+        (output, GAP.with(Cell::get).then_some(GoIndexNotice))
+    })
+    .await
+}
+
+/// Tells the enclosing [`observe_go_index_gap`], if any, that a scan has the gap.
+pub(super) fn record_gap() {
+    // No scope means nobody asked.
+    let _ = GAP.try_with(|gap| gap.set(true));
 }
 
 #[derive(Debug, Default)]
@@ -261,6 +303,16 @@ mod tests {
             ]
         );
         assert!(casing.spellings_of(&name("example.com/absent")).is_empty());
+    }
+
+    #[test]
+    fn spellings_the_index_lacks_are_merged_into_it() {
+        let casing = NameCasing::Indexed(Arc::new(GoModuleIndex::parse(b"[]").unwrap()));
+
+        assert_eq!(
+            casing.spellings_of(&name("github.com/kubeoperator/kubeoperator")),
+            [name("github.com/KubeOperator/KubeOperator")]
+        );
     }
 
     #[tokio::test]

@@ -2231,8 +2231,8 @@ pub enum SkipReason {
     /// user is told so (#1917). Unlike [`Self::NonRegistrySource`] this is surfaced, not silent.
     UnverifiedRegistrySource,
     /// `dep.source()` is [`crate::parser::DependencySource::UnresolvedRepository`]: it is bound
-    /// to a repository that cannot be queried (unknown location, or the local Maven cache), so
-    /// it was not queried. Surfaced, not silent.
+    /// to a repository that cannot be queried (unknown location, the local Maven cache, or one an
+    /// operator setting redirects to), so it was not queried. Surfaced, not silent.
     UnresolvedRepositorySource,
     /// `dep.source()` is a registry the ecosystem marks as private (a custom or non-mirroring
     /// alternate registry), so it was never queried. Surfaced, not silent (#2423).
@@ -2549,8 +2549,8 @@ impl SkipReason {
                 Some("the registry is not verified as a public mirror, so it was not queried")
             }
             Self::UnresolvedRepositorySource => Some(
-                "it is bound to a repository that cannot be queried (unknown location or local \
-                 cache), so it was not queried",
+                "it is bound to a repository that cannot be queried (unknown location, local \
+                 cache, or redirected by an operator setting), so it was not queried",
             ),
             Self::PrivateRegistrySource => {
                 Some("it is bound to a private registry, so it was not queried")

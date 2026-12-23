@@ -13,11 +13,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use deps_core::lsp_helpers::{LookupMiss, PackageVersions};
+use deps_core::operator_routing::OperatorSetting;
+use deps_core::osv::GoIndexNotice;
 use deps_core::parser::DependencySource;
 use deps_core::{Ecosystem, EcosystemId, PackageKey, PublishTimeDemand, SelectionContext};
 use deps_engine::classify::fetch::fetch_latest_versions_parallel;
 use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
@@ -39,6 +41,34 @@ pub(crate) fn identity_name(ecosystem: EcosystemId, name: &str) -> &str {
     match ecosystem {
         EcosystemId::Deno => name.strip_prefix(JSR_SCHEME).unwrap_or(name),
         _ => name,
+    }
+}
+
+/// Something a call did not cover, so that a clean answer is not read as a complete one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum CoverageNotice {
+    /// The operator's OSV.dev endpoint gave no Go modules index, so `+incompatible` Go modules
+    /// were not looked up under their published spellings.
+    GoModuleIndexUnavailable,
+    /// An operator setting may send the manifest's packages to another source, so they were not
+    /// checked against public registries.
+    OperatorRouting {
+        /// The variable or kind of file responsible, never its value.
+        #[serde(serialize_with = "as_text")]
+        #[schemars(with = "String")]
+        setting: OperatorSetting,
+    },
+}
+
+fn as_text<S: Serializer>(setting: &OperatorSetting, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(setting)
+}
+
+impl From<GoIndexNotice> for CoverageNotice {
+    fn from(_: GoIndexNotice) -> Self {
+        Self::GoModuleIndexUnavailable
     }
 }
 

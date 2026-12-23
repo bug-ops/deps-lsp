@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use deps_core::net_policy::RegistryEnvironment;
+use deps_core::operator_routing::OperatorRoutes;
 use deps_core::policy_config::{
     AtomicToggle, GradleRemoteScriptsSetting, NativeCooldownMode, PolicyConfig, UserProfileSources,
 };
@@ -64,6 +65,10 @@ pub struct EcosystemRuntime {
     /// `registries.gradle_remote_scripts` (#2550) — live toggle controlling whether Gradle
     /// fails closed on unfetched remote `apply from:` scripts. Defaults to `FailClosed`.
     pub gradle_remote_scripts: Arc<AtomicToggle<GradleRemoteScriptsSetting>>,
+    /// The operator's routing settings, which keep rerouted packages of the `PyPI`, Bundler,
+    /// Dart, Composer, Maven and Gradle parsers away from the public registry (#2614). Judges
+    /// nothing by default; set with [`Self::with_operator_routing`].
+    pub operator_routes: OperatorRoutes,
     /// Test-only: the base URL [`register_ecosystems`] gives the npm registry as its public tier
     /// instead of `registry.npmjs.org`; set with [`Self::with_npm_public_base_for_test`].
     #[cfg(all(feature = "test-util", feature = "npm"))]
@@ -116,6 +121,7 @@ impl EcosystemRuntime {
             #[cfg(feature = "swift")]
             scm_to_registry: Arc::default(),
             gradle_remote_scripts: Arc::default(),
+            operator_routes: OperatorRoutes::default(),
             #[cfg(all(feature = "test-util", feature = "npm"))]
             npm_public_base: None,
             #[cfg(all(feature = "test-util", feature = "pypi"))]
@@ -262,6 +268,33 @@ impl EcosystemRuntime {
         self
     }
 
+    /// Overrides [`Self::operator_routes`]'s default, which judges nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_core::config_trust::OperatorPath;
+    /// use deps_core::net_policy::{ProcessEnv, RegistryEnvironment};
+    /// use deps_core::operator_routing::OperatorRoutes;
+    /// use deps_core::policy_config::PolicyConfig;
+    /// use deps_engine::routing::OperatorConfig;
+    /// use deps_engine::setup::EcosystemRuntime;
+    ///
+    /// let routes = OperatorRoutes::new(Arc::new(OperatorConfig::new(
+    ///     OperatorPath::home(),
+    ///     Arc::new(ProcessEnv),
+    /// )));
+    /// let environment = RegistryEnvironment::read(&ProcessEnv);
+    /// let runtime = EcosystemRuntime::from_policy(&PolicyConfig::default(), &environment)
+    ///     .with_operator_routing(routes);
+    /// ```
+    #[must_use]
+    pub fn with_operator_routing(mut self, operator_routes: OperatorRoutes) -> Self {
+        self.operator_routes = operator_routes;
+        self
+    }
+
     /// Overrides [`Self::lockfile_cache`]'s default (a fresh, private cache) with an existing
     /// instance — see that field's own doc for why an adapter with its own long-lived cache
     /// wants to do this.
@@ -393,11 +426,11 @@ macro_rules! ecosystem {
     };
 }
 
-/// Registers ecosystem if feature is enabled.
+/// Registers ecosystem if feature is enabled, applying the optional builder call.
 macro_rules! register {
-    ($feature:literal, $ecosystem:ident, $registry:expr, $cache:expr) => {
+    ($feature:literal, $ecosystem:ident, $registry:expr, $cache:expr $(, $setting:ident($value:expr))?) => {
         #[cfg(feature = $feature)]
-        $registry.register(Arc::new($ecosystem::new(Arc::clone($cache))));
+        $registry.register(Arc::new($ecosystem::new(Arc::clone($cache))$(.$setting($value))?));
     };
 }
 
@@ -664,6 +697,43 @@ fn pypi_registry(runtime: &EcosystemRuntime, cache: &Arc<HttpCache>) -> PypiRegi
     PypiRegistry::new(Arc::clone(cache))
 }
 
+/// Registers the ecosystems whose parsers need only the cache and the operator's routing.
+fn register_operator_routed(
+    registry: &EcosystemRegistry,
+    cache: &Arc<HttpCache>,
+    runtime: &EcosystemRuntime,
+) {
+    // Keeps the parameters used when none of these features is compiled in.
+    let _ = (registry, cache, runtime);
+    register!(
+        "bundler",
+        BundlerEcosystem,
+        registry,
+        cache,
+        with_operator_routing(runtime.operator_routes.clone())
+    );
+    register!(
+        "dart",
+        DartEcosystem,
+        registry,
+        cache,
+        with_operator_routing(runtime.operator_routes.clone())
+    );
+    register!(
+        "maven",
+        MavenEcosystem,
+        registry,
+        cache,
+        with_operator_routing(runtime.operator_routes.clone())
+    );
+    #[cfg(feature = "gradle")]
+    registry.register(Arc::new(
+        GradleEcosystem::new(Arc::clone(cache))
+            .with_remote_scripts(Arc::clone(&runtime.gradle_remote_scripts))
+            .with_operator_routing(runtime.operator_routes.clone()),
+    ));
+}
+
 /// Registers all enabled ecosystems.
 ///
 /// `cargo` is special-cased (spec #443/#441, plan-1b §1.6): unlike `register!`'s generic
@@ -818,7 +888,8 @@ pub fn register_ecosystems(
                 Arc::new(pypi_registry(runtime, &cache)),
                 Arc::clone(&policy),
             )
-            .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown)),
+            .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown))
+            .with_operator_routing(runtime.operator_routes.clone()),
         ));
         workspace_registry_ecosystems.push(deps_core::EcosystemId::Pypi);
     }
@@ -840,14 +911,7 @@ pub fn register_ecosystems(
         )));
         workspace_registry_ecosystems.push(deps_core::EcosystemId::Go);
     }
-    register!("bundler", BundlerEcosystem, registry, &cache);
-    register!("dart", DartEcosystem, registry, &cache);
-    register!("maven", MavenEcosystem, registry, &cache);
-    #[cfg(feature = "gradle")]
-    registry.register(Arc::new(
-        GradleEcosystem::new(Arc::clone(&cache))
-            .with_remote_scripts(Arc::clone(&runtime.gradle_remote_scripts)),
-    ));
+    register_operator_routed(registry, &cache, runtime);
 
     // swift is explicit, not via `register!`: the macro's default `SwiftParseContext` would never
     // see a live `registries.workspace_registries` update, nor read the user-level
@@ -868,10 +932,10 @@ pub fn register_ecosystems(
     // `runtime.lockfile_cache` with whatever else in this process reads `composer.lock` by the
     // same mtime-keyed cache instance, instead of parsing it independently on every reparse.
     #[cfg(feature = "composer")]
-    registry.register(Arc::new(ComposerEcosystem::with_context(
-        Arc::clone(&cache),
-        Arc::clone(&runtime.lockfile_cache),
-    )));
+    registry.register(Arc::new(
+        ComposerEcosystem::with_context(Arc::clone(&cache), Arc::clone(&runtime.lockfile_cache))
+            .with_operator_routing(runtime.operator_routes.clone()),
+    ));
 
     // nuget is explicit, not via `register!` (#523, mirrors npm's/pypi's precedent): the
     // macro's default `RegistryAccessPolicy` would never see a live config update.

@@ -49,7 +49,7 @@ home directory are rejected.
 | Tool | Arguments | Returns |
 | ---- | --------- | ------- |
 | `check_manifest` | `source`: `{path}`, or `{text, virtual_path, ecosystem}` | Versions, licenses, trust signals, findings and what could not be checked |
-| `resolve_latest` | `ecosystem`, `package`, `requirement?` | Latest and latest-satisfying version from the default public registry, their OSV.dev verdicts, yanked, deprecated, cooldown |
+| `resolve_latest` | `ecosystem`, `package`, `requirement?`, `path?` | Latest and latest-satisfying version from the default public registry, their OSV.dev verdicts, yanked, deprecated, cooldown |
 | `suggest_update` | `path`, `package`, `mode?` (`latest`, `security`) | The planned text edit per occurrence; nothing is written |
 | `explain_advisory` | `id` | OSV.dev summary, aliases, CVSS and fixed versions |
 | `library_docs` | `package`, `ecosystem?` or `path?`, `version?`, `section?` | README sections of the exact release in use, or metadata and links |
@@ -60,7 +60,8 @@ where the host is `gitlab.com` or your configured `registries.gitlab_instance_ho
 
 Read `coverage` in a `check_manifest` result before you treat it as clean. For example,
 `osv_unchecked` counts the dependencies with no vulnerability lookup. An empty `licenses` list means
-unknown.
+unknown. `coverage_notices` says when a whole group of checks is partial, for example because your
+own registry settings redirect packages.
 
 - In `check_manifest`, `latest_satisfying` is `{status: listed, version}`, `{status: none}` or
   `{status: unmodellable}`. In `resolve_latest` it is a string. Prereleases are offered only on a
@@ -117,8 +118,8 @@ unknown.
 - **Private names.** `resolve_latest` and `library_docs` send a name to a public registry only when
   the project files and your own package-manager settings do not route it elsewhere, or cannot be
   read. A corporate mirror counts: public packages behind one are answered `private_source` too.
-  Without `path`, only the workspace root is looked at. The check is not a guarantee: command-line
-  flags, custom MSBuild SDKs, NuGet `fallbackPackageFolders`, Gradle `buildSrc`, SwiftPM
+  Without `path`, the workspace root decides. The check is not a guarantee: command-line
+  flags, custom MSBuild SDKs, machine-wide NuGet configuration, Gradle `buildSrc`, SwiftPM
   `mirrors.json` and some other sources are not read. `check_manifest` and `suggest_update` look
   packages up as `deps-cli` does. The
   [MCP Server chapter](https://bug-ops.github.io/deps-lsp/mcp.html#private-names) has the full list.

@@ -246,8 +246,13 @@ impl PypiParser {
                 collect_poetry_sources(poetry, &mut config, policy);
             }
             if let Some(uv) = get_table(tool_table, "uv") {
+                collect_uv_index_url(uv, &mut config, policy);
                 collect_uv_index(uv, &mut config, policy);
+                collect_uv_extra_index_url(uv, &mut config, policy);
                 collect_uv_sources(uv, &mut uv_named_by_dep);
+            }
+            if let Some(pdm) = get_table(tool_table, "pdm") {
+                collect_pdm_sources(pdm, &mut config, policy);
             }
         }
         let ctx = IndexContext {
@@ -971,8 +976,55 @@ fn collect_poetry_sources(
     }
 }
 
+/// `[tool.uv] index-url` replaces the public index, as a `default = true` index does; it is set
+/// first, so a `default = true` entry of `[tool.uv.index]` wins.
+fn collect_uv_index_url(
+    uv: &Table<'_>,
+    config: &mut PypiIndexConfig,
+    policy: &RegistryAccessPolicy,
+) {
+    if let Some(url) = uv.get("index-url").and_then(Value::as_str) {
+        config.set_tail_hop_resolved(crate::config::resolve_entry(url, policy));
+    }
+}
+
+/// `[tool.uv] extra-index-url` entries join the chain after the `[tool.uv.index]` ones.
+fn collect_uv_extra_index_url(
+    uv: &Table<'_>,
+    config: &mut PypiIndexConfig,
+    policy: &RegistryAccessPolicy,
+) {
+    let entries = uv.get("extra-index-url").and_then(Value::as_array);
+    for url in entries.into_iter().flatten().filter_map(Value::as_str) {
+        config.add_extra(url, policy);
+    }
+}
+
+/// Parses `[[tool.pdm.source]]`: the source named `pypi` replaces the public index, every
+/// other one adds to it. A `find_links` source is a page of files rather than an index.
+fn collect_pdm_sources(
+    pdm: &Table<'_>,
+    config: &mut PypiIndexConfig,
+    policy: &RegistryAccessPolicy,
+) {
+    let sources = pdm.get("source").and_then(Value::as_array);
+    for table in sources.into_iter().flatten().filter_map(Value::as_table) {
+        if table.get("type").and_then(Value::as_str) == Some("find_links") {
+            continue;
+        }
+        let Some(url) = table.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if table.get("name").and_then(Value::as_str) == Some("pypi") {
+            config.set_primary_resolved(crate::config::resolve_entry(url, policy));
+        } else {
+            config.add_extra(url, policy);
+        }
+    }
+}
+
 /// Parses `[tool.uv.index]` entries (`name`, `url`, `default`, `explicit`) into `config`
-/// (spec FR-013). Every entry is always registered as a named source (reachable via
+/// (spec FR-013). Every named entry is registered as a named source (reachable via
 /// `[tool.uv.sources] <dep> = { index = "<name>" }`, via [`collect_uv_sources`] — works for
 /// both `default`/`explicit` and plain entries per FR-013). Routing beyond that depends on
 /// the entry's own flags, verified live against `docs.astral.sh/uv/concepts/indexes/`:
@@ -980,7 +1032,7 @@ fn collect_poetry_sources(
 /// at most one) -> the chain's last-resort tail hop, **never** `config.primary` — a pure-uv
 /// config never populates that slot, always routing through the FR-005(b) shape instead;
 /// neither flag set -> an automatic chain hop (the `--extra-index-url` analogue). An entry
-/// missing `name` or `url` is skipped outright.
+/// without a `name` still joins the chain; one without a `url` is skipped.
 fn collect_uv_index(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &RegistryAccessPolicy) {
     let Some(entries) = uv.get("index").and_then(Value::as_array) else {
         return;
@@ -988,9 +1040,6 @@ fn collect_uv_index(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &Regis
 
     for entry in entries {
         let Some(table) = entry.as_table() else {
-            continue;
-        };
-        let Some(name) = table.get("name").and_then(Value::as_str) else {
             continue;
         };
         let Some(url) = table.get("url").and_then(Value::as_str) else {
@@ -1005,7 +1054,9 @@ fn collect_uv_index(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &Regis
         // same normalized form in `collect_uv_sources` below, so a casing/separator
         // difference between the two declarations (`Flask-SQLAlchemy` vs `flask-sqlalchemy`)
         // no longer silently fails the binding.
-        config.add_named_source_resolved(crate::name::normalize(name), resolved.clone());
+        if let Some(name) = table.get("name").and_then(Value::as_str) {
+            config.add_named_source_resolved(crate::name::normalize(name), resolved.clone());
+        }
 
         if is_explicit {
             // Named-source only — never auto-included in the chain.
@@ -3271,6 +3322,52 @@ dependencies = ["git-pkg>=1.0.0", "path-pkg>=1.0.0", "workspace-pkg>=1.0.0"]
                 dep.name.as_str()
             );
         }
+    }
+
+    fn source_of_requests(tables: &str) -> PypiDependencySource {
+        let content =
+            format!("[project]\nname = \"p\"\ndependencies = [\"requests>=2\"]\n\n{tables}");
+        parse_with_all_policy(&content)
+            .dependencies
+            .into_iter()
+            .find(|d| d.name == "requests")
+            .unwrap()
+            .source
+    }
+
+    /// #2615: an index without a name, `[tool.uv] index-url` and PDM sources reroute.
+    #[test]
+    fn test_private_indexes_declared_in_project_files_are_not_lost() {
+        for tables in [
+            "[[tool.uv.index]]\nurl = \"https://pypi.corp.example/simple\"\ndefault = true",
+            "[[tool.uv.index]]\nurl = \"https://pypi.corp.example/simple\"",
+            "[tool.uv]\nindex-url = \"https://pypi.corp.example/simple\"",
+            "[tool.uv]\nextra-index-url = [\"https://pypi.corp.example/simple\"]",
+            "[[tool.pdm.source]]\nname = \"pypi\"\nurl = \"https://pypi.corp.example/simple\"",
+            "[[tool.pdm.source]]\nname = \"corp\"\nurl = \"https://pypi.corp.example/simple\"",
+        ] {
+            assert_matches!(
+                source_of_requests(tables),
+                PypiDependencySource::AlternateRegistry { .. },
+                "{tables}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_default_uv_index_wins_over_index_url() {
+        let tables = "[tool.uv]\nindex-url = \"https://pypi.corp.example/simple\"\n\
+                      [[tool.uv.index]]\nurl = \"https://pypi.org/simple\"\ndefault = true";
+
+        assert_eq!(source_of_requests(tables), PypiDependencySource::Registry);
+    }
+
+    #[test]
+    fn test_a_pdm_find_links_source_is_not_an_index() {
+        let tables = "[[tool.pdm.source]]\nname = \"w\"\ntype = \"find_links\"\n\
+                      url = \"https://wheels.corp.example/\"";
+
+        assert_eq!(source_of_requests(tables), PypiDependencySource::Registry);
     }
 
     /// US-004: a `pyproject.toml` with no index declaration anywhere is unaffected —

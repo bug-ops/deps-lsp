@@ -24,7 +24,7 @@ related:
 > **Issue**: #2592
 > **Extends**: [[109-mcp-server/spec|spec 109]]
 > **Plan**: [[110-mcp-library-docs/plan|plan]] · **Tasks**: [[110-mcp-library-docs/tasks|tasks]]
-> **Delta**: [[110-mcp-library-docs/changes/archive/2026-12-17-phase-1|phase 1 decisions]], [[110-mcp-library-docs/changes/archive/2026-12-22-routing-and-sanitizer|routing and sanitizer]]
+> **Delta**: [[110-mcp-library-docs/changes/archive/2026-12-17-phase-1|phase 1 decisions]], [[110-mcp-library-docs/changes/archive/2026-12-22-routing-and-sanitizer|routing and sanitizer]], [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|routing batch]]
 > **Related**: #710 (closed), #2575 (private registries), #2585
 
 ## 1. Overview
@@ -112,10 +112,10 @@ THEN the response carries the section list, the first part and the way to get th
 
 WHEN an MCP client requests documentation for a package THE SYSTEM SHALL answer through the read-only `deps-mcp` tool `library_docs` (inputs `package`, `ecosystem` or `path`, optional `version` and `section`) with description, documentation, repository, homepage and changelog links (each when the source provides it) and, where supported (FR-007), README content.
 
-The answer carries `ecosystem`, `package`, `requested`, `served`, `method`, `locked`, `exactness`, `format` (markup of the README), `availability`, `source_url`, `retrieved_at`, `yanked`, `unlisted`, `note` (`request_budget`, `empty_after_sanitizing`), `removed_content`, `truncated_fields`, `omitted_fields`, `sections_total`, `next`, and `untrusted` (`description`, `deprecation`, `links`, `sections`, `content`). Fields without a value are absent.
+The answer carries `ecosystem`, `package`, `requested`, `served`, `method`, `locked`, `exactness`, `format` (markup of the README), `availability`, `source_url`, `retrieved_at`, `yanked`, `unlisted`, `note` (`empty_after_sanitizing`), `removed_content`, `truncated_fields`, `omitted_fields`, `sections_total`, `next`, and `untrusted` (`description`, `deprecation`, `links`, `sections`, `content`). Fields without a value are absent.
 
 - `unlisted` is set when the registry says whether the publisher withdrew the release from its version lists while it stays installable (NuGet); absent when the ecosystem has no such state or it was not read.
-- `omitted_fields` names what was not read (a parent document, or a request over the limit or that failed), so an absent value says nothing about it. It can hold `deprecation` and `unlisted`; `deprecation` is not listed when the answer supplies it.
+- `omitted_fields` names what was not read (a parent document, or a request that failed), so an absent value says nothing about it. It can hold `deprecation` and `unlisted`; `deprecation` is not listed when the answer supplies it.
 
 **Priority**: must
 
@@ -142,7 +142,7 @@ WHEN a documentation response succeeds THE SYSTEM SHALL state the requested vers
 |-----------|---------|
 | `release` | The text was published with exactly that release |
 | `package_level` | The registry keeps one text for the package, not tied to the version |
-| `links_only` | No README text is returned (`links_only`, `not_published`, emptied by sanitizing, or omitted for the request limit) |
+| `links_only` | No README text is returned (`links_only`, `not_published`, or emptied by sanitizing) |
 
 `served` is absent for `package_level` and `unsupported`. `unsupported` has no exactness, and a `private_source` answer has none of these fields. `source_ref` (a file read at the git ref of the version) is reserved for a later phase. `retrieved_at` is the oldest retrieval time of the documents used.
 
@@ -169,7 +169,7 @@ WHEN Phase 1 serves a request THE SYSTEM SHALL support each ecosystem as follows
 | Cargo | README, `release` | crates.io version record and static readme (HTML); absent for some old releases | API (rustdoc JSON) |
 | PyPI | README, `release` | per-version JSON API description | - |
 | Go | README, `release` | proxy (existence) and pkg.go.dev module record; a version the proxy lists but pkg.go.dev does not is `docs_unavailable` | API docs |
-| NuGet | README, `release` | flat-container nuspec and readme; `not_published` without a request when the nuspec declares none; omitted on the cold path (below) | - |
+| NuGet | README, `release` | flat-container nuspec and readme; `not_published` without a request when the nuspec declares none; without a version or requirement the newest **listed** release (below) | - |
 | npm, Deno `npm:` | links and README, `package_level` | packument README, which is not tied to the version | exact README from the tarball |
 | Deno `jsr:` | README, `release` | version metadata and README file, when published | - |
 | Dart | links only | README is only inside the archive | archive README, symbol index |
@@ -181,9 +181,12 @@ WHEN Phase 1 serves a request THE SYSTEM SHALL support each ecosystem as follows
 
 A missing README SHALL be reported as `not_published`, distinct from `unsupported` and from a fetch failure.
 
-On a NuGet call that has to resolve the service index and the version list first, the README would be a fourth request: it is not fetched, `note` is `request_budget` and `omitted_fields` contains `readme`.
+WHEN a NuGet call has neither a version nor a requirement THE SYSTEM SHALL order the flat-container versions (stable newest first, then prereleases), read the registration index and serve the first candidate proven listed. A candidate absent from the index is not proven listed. A further external page is read only while two requests stay free for the nuspec and readme (one page on a cold call, two on a warm one). A registration index or page that cannot be read fails as `docs_unavailable`; the call never steps over to an older release because of it. A requirement or an explicit version is selected as before, without skipping unlisted releases.
 
-NuGet `unlisted` and deprecation are read from the registration index (and one page of it when not inline) with what the request limit leaves after the nuspec and readme; unread or failed, they are listed in `omitted_fields` and the call still succeeds. A cold and a warm call can therefore differ. Any spelling of a NuGet version resolves to its release.
+NuGet `unlisted` and deprecation are read from the registration index (and one page of it when not inline); unread or failed, they are listed in `omitted_fields` and the call still succeeds. Any spelling of a NuGet version resolves to its release.
+
+> [!note] Accepted limits
+> Without `version`, a NuGet call fails as `version_unselectable` when every release is unlisted ("every release of this package is unlisted; pass `version`") or when no listed release is found within the request limit ("no listed release found within the request limit; pass `version`"). Passing `version` works in both cases.
 
 **Priority**: must
 
@@ -214,6 +217,7 @@ WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-ls
 - name-only lookups (`resolve_latest`, `library_docs`) do not send a private module to `proxy.golang.org`; `resolve_latest` fails as `registry_unavailable` when the `GOPROXY` chain may not be used;
 - an existing but unreadable `$GOENV` forbids public lookup, also for `go.mod` analysis in `deps-lsp`, `deps-cli` and `check_manifest`;
 - outside Go, `resolve_latest` fails as `private_source` for a name that project or operator configuration routes elsewhere, or whose routing cannot be determined (NFR-SEC-007, #2600). This includes users behind a corporate mirror, for whom public packages are refused too.
+- `deps-lsp`, `deps-cli` and `check_manifest` report packages that an operator setting redirects as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting ([[109-mcp-server/spec#FR-020|109 FR-020]], #2614; approved by the user).
 
 **Priority**: must
 
@@ -236,14 +240,21 @@ Returned publisher text SHALL have removed: C0/C1 control characters and ANSI se
 
 As a last step that does not depend on code detection, every `<` followed by a letter, `/`, `!` or `?` and every `![` and `]:` SHALL be defused with one space, code included, so no tag, image or link reference definition survives (`Vec<T>` reads `Vec< T>`). Removals are counted in `removed_content`.
 
-Hidden HTML means: an element with `hidden`, `popover`, `aria-hidden="true"`, or a style of `display:none`, `visibility:hidden` or a zero or negative `font-size` or `opacity` (also in the `font` shorthand); `<datalist>`; `<dialog>` without `open`. Its content goes with it.
+Hidden HTML means: an element with `hidden`, `popover`, `aria-hidden="true"`, or a style of `display:none`, `visibility:hidden` or a zero or negative `font-size` or `opacity` (also in the `font` shorthand); `<datalist>`; `<dialog>` without `open`. Its content goes with it. Tags and attributes are read by the HTML tokenizer's rules (separators are space, tab, LF, FF, CR and `/`). In doubt the sanitizer removes more text, never less.
 
 - A self-closing tag closes itself only for `svg` and `math`. `aria-hidden` does not count on a self-closing tag, so the text after `<i aria-hidden="true"/>` stays.
 - A hidden element without an end tag hides the rest of the text, unless HTML's implied end is certain: it is the only hiding element of the document and nothing in it is unreadable or doubtful (#2605, narrowed; approved by the user).
 - Known HTML tags that carry nothing are dropped where no text is lost; `code`, `del`, `pre`, `sub` and `sup` stay (defused), and a `<pre>` block in Markdown is not split into sections.
 
-> [!warning] Not every browser-hidden shape is removed
-> Several HTML shapes still return hidden text (#2616). Only the self-closing form was fixed with this change (approved by the user).
+Inside a removal:
+
+- `script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes` and `noscript` run to their own end tag; `plaintext` never ends.
+- The elements opened inside are tracked. An end tag closes its element, the hidden one included, only when nothing open above it blocks it: any HTML "special" element, `svg` or `math` blocks an inline or unknown element; `table`, cells, `caption`, `object`, `marquee`, `applet`, `template`, `select`, `svg` and `math` block a block-level one; `li` is also blocked by `ol` and `ul`, `p` by `button`; a `table` or a part of one by a nested `table` or `template`; a table part outside any table by any hidden element inside it. A parent's end tag never implies the end of a hidden element when the parent is `svg` or `math`.
+- A `</form>` is not blocked by what the form holds. A hidden form stays removed only while something it does not close is open.
+- A removal that starts in code also counts the tags in that code, and ends with the code only where a renderer certainly reads it as code.
+
+> [!warning] Accepted limits
+> The sanitizer is neither a CommonMark block parser nor a tree builder and reads no stylesheet. Not every browser-hidden shape is removed, and some valid markup loses visible text, such as nested hidden elements with omitted end tags (#2637).
 
 ### NFR-SEC-003
 
@@ -265,22 +276,33 @@ Returned links, in metadata and in README text, SHALL be limited to `https` with
 
 WHEN a package's effective source is not the ecosystem's public registry (private or alternate registry, scoped or extra index, private feed, path or git source) or matches private-module settings (for Go, `GOPRIVATE` and related, and a disabled or private `GOPROXY`, because pkg.go.dev is a public third party) THE SYSTEM SHALL send its name to no public host and answer `private_source`. WHEN the routing cannot be determined THE SYSTEM SHALL treat the package as private.
 
-The verdict comes from what a package manager would read: the manifest, project configuration, and the operator's environment variables and user- and machine-level configuration (Cargo, npm, Python, Bundler, Dart, Composer, NuGet, Maven and Gradle settings, mirrors, init scripts and the like). Without `path` it is judged from the workspace root and the directories above it, and a name that a manifest in the workspace root declares privately, or an unreadable root manifest, makes it private. Go keeps its own `GOPRIVATE`/`GOPROXY` rules (FR-011). One private declaration of a name makes it private.
+The verdict comes from what a package manager would read: the manifest, project configuration, and the operator's environment variables and user- and machine-level configuration (Cargo, npm, Python, Bundler, Dart, Composer, NuGet, Maven and Gradle settings, mirrors, init scripts and the like). Without `path` it is judged from the workspace root and the directories above it, and a name that a manifest in the workspace root declares privately, or an unreadable root manifest, makes it private. Go keeps its own `GOPRIVATE`/`GOPROXY` rules (FR-011). The same operator evidence applies to the parsers of PyPI, Bundler, Dart, Composer, Maven and Gradle ([[109-mcp-server/spec#FR-020|109 FR-020]]). One private declaration of a name makes it private.
 
 - Any extra repository, index or feed makes every name of that ecosystem private (for example a Maven or Gradle repository, a pip `extra-index-url`, a Composer `vcs` entry, an enabled NuGet source other than nuget.org, Cargo `replace-with` or `include`).
 - A file of a shape that is not understood keeps the name private.
-- A file that pulls in another one keeps the name private, unless the path is written out and leads to a file inside the workspace, which is then judged the same way (local MSBuild imports, Gradle applied scripts; approved by the user). `$rootDir`, `$projectDir`, `$(MSBuildThisFileDirectory)` and their equivalents count as written out (approved by the user). Computed or remote targets are unread and so private.
+- A file that pulls in another one keeps the name private, unless the path leads to a file inside the workspace, which is then judged the same way (local MSBuild imports, Gradle applied scripts; approved by the user). `$rootDir`, `$projectDir`, `$(MSBuildThisFileDirectory)` and their equivalents count as written out (approved by the user). Remote targets, and computed ones outside the MSBuild rules below, are unread and so private.
+- Computed MSBuild imports are judged (#2624):
+  - `MSBuildThisFileDirectory`, `MSBuildProjectDirectory`, `GetDirectoryNameOfFileAbove`, `GetPathOfFileAbove` and `[System.IO.Path]::Combine` of one of the two directory properties with literal parts are evaluated.
+  - A missing file is no import only when the import's own `Condition` is exactly `Exists()` of the same path and the file is surely absent.
+  - A shared manifest or name-only call that reaches a project-dependent import is judged once per project directory below the workspace root; assignments are never merged, the first non-public verdict wins, and no project found is private.
+  - A non-reserved property in a file name needs something written before it; every file below that directory with the written suffix is judged. Assigned values must be plain names. A property ending in `Path` or `Dir`, an environment variable of that name, a `Directory.Build.rsp` setting or a late assignment makes it private.
+  - A cap reached (4096 directories, 512 projects, 64 listed directories), a listing gap or a symlinked directory is private.
+- MSBuild import hooks (`DirectoryPackagesPropsPath`, `DirectoryBuild*Path`, `CustomBefore*`, `CustomAfter*` and the SDK's `*TargetsPath` hooks) are imports of their value, from a project file, `Directory.Build.rsp` or the environment (#2626). NuGet `fallbackPackageFolders` make names private (#2627).
+- Gradle subprojects named by a literal `include`, and their parents, are judged; a computed `include` or a `buildFileName` assignment is private (#2623).
+- A pip or uv constraint or requirement file named by an operator setting is judged by content. A URL, or a file that is not found, is private.
+- `MAVEN_OPTS` counts only for `maven.repo.central`, `MAVEN_ARGS` and `maven.config` only for their settings-file options, and `BUNDLE_GEMFILE` is ignored when the manifest is known.
+- A name-only call given `path` is judged by that manifest and the workspace root it inherits from (#2617).
 - A documentation source request takes only a name the routing check returned as public, so a skipped check does not compile there.
 
 > [!warning] Not covered
-> Command-line flags, a parent POM that exists only in a repository, Gradle `buildSrc` and convention plugins, Maven extensions, custom MSBuild SDKs, SwiftPM `mirrors.json` and machine-wide NuGet configuration are not read. Further residuals:
-> - #2617: a name-only call does not see configuration below the workspace root.
-> - #2623: a repository declared only in a Gradle subproject build script can be missed.
-> - #2626: MSBuild property-hooked imports and tool paths set in the environment are not read.
-> - #2627: NuGet `fallbackPackageFolders` are ignored.
-> - #2624: computed MSBuild imports refuse public packages (safe side).
-> - #2615: some routing in project files is lost by the ecosystem parsers.
-> - #2614: `check_manifest`, `deps-lsp` and `deps-cli` do not apply operator routing; this requirement covers `resolve_latest` and `library_docs` only.
+> Command-line flags, a parent POM that exists only in a repository, Gradle `buildSrc` and convention plugins, Maven extensions, custom MSBuild SDKs, SwiftPM `mirrors.json` and machine-wide NuGet configuration are not read.
+
+> [!warning] Accepted limits
+> - A `PIP_CONSTRAINT`, `PIP_REQUIREMENT` or `UV_CONSTRAINT` that is a URL, or a relative file found neither in the project directory nor above it, leaves all PyPI packages of the project unchecked, uv and Poetry projects included. An absolute path to a readable file fixes it.
+> - A guarded MSBuild import of a file that a build script creates later is not seen until the file exists.
+> - A toolset value that is a `;` list or a relative path with `..` is not modelled, unless the property ends in `Path` or `Dir`.
+> - When a shared MSBuild import depends on the project, one private project makes name-only and shared-manifest calls private for the whole workspace.
+> - Assignments made by files that the projects below a shared manifest import themselves are not collected.
 
 ### NFR-SEC-008
 
@@ -294,7 +316,7 @@ No new cryptography dependency without post-quantum support; `ring` stays absent
 
 ### NFR-PERF-001
 
-A documentation request SHALL make at most 3 HTTP requests (redirect hops excluded) when online. Mutable inputs (those carrying yanked, deprecated, retracted or listed state) MAY be revalidated on every call. A request makes 0 requests only when every input is an immutable cached body. Every successful answer that read a document states `retrieved_at`. The feature reuses the existing cache, concurrency limit and call timeout of spec 109, and respects registry rate limits.
+A documentation request SHALL make at most 3 HTTP requests (redirect hops excluded) when online, except NuGet, which SHALL make at most 6 (5 for an explicit version; approved by the user, #2622). Mutable inputs (those carrying yanked, deprecated, retracted or listed state) MAY be revalidated on every call. A request makes 0 requests only when every input is an immutable cached body. Every successful answer that read a document states `retrieved_at`. The feature reuses the existing cache, concurrency limit and call timeout of spec 109, and respects registry rate limits.
 
 ### NFR-REL-001
 
@@ -372,15 +394,11 @@ None. Resolved by the user:
 | Issue | Limitation |
 |-------|------------|
 | #2606 | A 304 retrieval time is not persisted; npm extract on 429/5xx |
-| #2614 | Operator routing is not applied by the parsers used by `check_manifest`, `deps-lsp` and `deps-cli` |
-| #2615 | Some project-file routing is lost by the parsers and config readers |
-| #2616 | The sanitizer returns browser-hidden text for several HTML shapes |
-| #2617 | Name-only calls do not see routing configuration below the workspace root |
-| #2622 | Without `version`, an unlisted NuGet release can be picked as the latest |
-| #2623 | A private repository in a Gradle subproject build script can be missed |
-| #2624 | Computed MSBuild imports refuse public NuGet packages |
-| #2626 | MSBuild property-hooked imports and environment tool paths are not read |
-| #2627 | NuGet `fallbackPackageFolders` are ignored |
+| #2631 | `deps-lsp` and `deps-cli` do not query the index the operator configured |
+| #2635 | Follow-up to the MSBuild per-call directory listing memo |
+| #2636, #2637 | Sanitizer limits of NFR-SEC-002 |
+
+#2614-#2617, #2622-#2624, #2626 and #2627 are resolved by [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
 
 ## 10. See Also
 

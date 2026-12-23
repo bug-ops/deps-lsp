@@ -90,7 +90,13 @@ pub(crate) fn sanitize(raw: &str, format: DocFormat) -> Sanitized {
         DocFormat::Plain => clean_chars(raw, &mut removed).into_owned(),
     };
     // A client may render any format as Markdown, so none may keep what would load on its own.
-    let text = html::filter_markdown(&text, raw, &mut removed);
+    // Other formats were converted, so what a client renders is the converted text.
+    let shown = if format == DocFormat::Markdown {
+        raw
+    } else {
+        &text
+    };
+    let text = html::filter_markdown(&text, raw, shown, &mut removed);
     let text = markdown::strip_images(&text, &mut removed);
     let text = markdown::filter_links(&text, &mut removed);
     let text = strip_active_uris(&text, &mut removed);
@@ -154,6 +160,11 @@ fn clean_chars<'a>(raw: &'a str, removed: &mut RemovedContent) -> Cow<'a, str> {
                     }
                     _ => {}
                 }
+            }
+            // A browser separates attributes with it, so dropping it would join two of them.
+            '\u{c}' => {
+                removed.characters += 1;
+                out.push(' ');
             }
             c if is_hidden_char(c) => removed.characters += 1,
             c => out.push(c),
@@ -684,6 +695,279 @@ mod tests {
         }
     }
 
+    /// Each format of `raw` with `SECRET` in it, hidden from a browser, loses it.
+    #[track_caller]
+    fn assert_secret_removed(shapes: &[&str], formats: &[DocFormat]) {
+        for raw in shapes {
+            for &format in formats {
+                let text = clean(raw, format);
+                assert!(!text.contains("SECRET"), "{format:?} {raw:?}: {text:?}");
+            }
+        }
+    }
+
+    const RENDERED: [DocFormat; 2] = [DocFormat::Html, DocFormat::Markdown];
+
+    /// #2616: a browser keeps `<` and `/` where a Markdown renderer or a lax reading ends the tag.
+    #[test]
+    fn a_tag_is_read_as_the_html_tokenizer_reads_it() {
+        assert_secret_removed(
+            &[
+                "<a<b hidden>x</b>SECRET",
+                "<div a<b hidden>x</b>SECRET</div>",
+                "<svg hidden a=/>SECRET</svg>",
+                "<svg a= x/ hidden>SECRET</svg>",
+                "<div/hidden>SECRET</div>",
+                "<div\rhidden>SECRET</div>",
+                "<div x='>' hidden>SECRET</div>",
+            ],
+            &RENDERED,
+        );
+    }
+
+    /// #2616: `<!--<script>` in a script makes the next `</script>` part of it.
+    #[test]
+    fn a_script_inside_a_hidden_element_ends_where_a_browser_ends_it() {
+        assert_secret_removed(
+            &[
+                "<div hidden><script><!--<script></script></div>SECRET-->",
+                "<div hidden><script><!--<SCRIPT ></script></div>SECRET</script></div>",
+                "<div hidden><script><!--<script></script><script></script></div>SECRET",
+            ],
+            &RENDERED,
+        );
+        for raw in [
+            "<div hidden><script>\"<!--\"</script></div>shown",
+            "<div hidden><script><!--><script></script></div>shown",
+            "<div hidden><script><!--<script></script></script></div>shown",
+            "<div hidden><script><!--<script>--></script></div>shown",
+        ] {
+            for format in RENDERED {
+                assert!(clean(raw, format).contains("shown"), "{format:?} {raw:?}");
+            }
+        }
+    }
+
+    /// A browser shows what follows these forms.
+    #[test]
+    fn a_form_end_tag_ends_the_removal_of_the_form() {
+        for raw in [
+            "<form><p>Mail<input></form>shown",
+            "<form><select><option>a<option>b</select></form>shown",
+            "<form><div>x</form>shown",
+            "<form hidden><p>x</form>shown",
+            "<form style=display:none><ul><li>a</ul></form>shown",
+            "<form hidden><dl><dt>a<dd>b</dl></form>shown",
+        ] {
+            for format in RENDERED {
+                assert!(clean(raw, format).contains("shown"), "{format:?} {raw:?}");
+            }
+        }
+        assert_secret_removed(
+            &[
+                "<form hidden><div></form>SECRET",
+                "<form><div hidden></form>SECRET",
+                "<form hidden><ul><li>a</form>SECRET",
+                "<form hidden><span></form>SECRET",
+                "<form><template></form>SECRET",
+                "<form><video></form>SECRET",
+                "<form><svg></form>SECRET",
+            ],
+            &RENDERED,
+        );
+    }
+
+    /// A tag shown as code is text: the removal it starts ends with its own end tag there.
+    #[test]
+    fn a_hidden_element_in_code_does_not_swallow_the_rest() {
+        let elements = [
+            "<script src=\"a.js\"></script>",
+            "<div hidden>x</div>",
+            "<form action=a></form>",
+            "<template>x</template>",
+            "<video src=a></video>",
+            "<svg></svg>",
+            "<dialog>x</dialog>",
+        ];
+        for element in elements {
+            for raw in [
+                format!("# T\n\n```html\n{element}\n```\n\nrest"),
+                format!("# T\n\nExample:\n```html\n{element}\n```\nrest"),
+                format!("# T\n\n~~~\n{element}\n~~~\n\nrest"),
+                format!("- item\n\n  ```html\n  {element}\n  ```\n\nrest"),
+                format!("> ```html\n> {element}\n> ```\n\nrest"),
+                format!("# T\n\n    {element}\n\nrest"),
+                format!("# T\n\n`{element}` and rest"),
+                format!("- `{element}` rest"),
+            ] {
+                let text = clean(&raw, DocFormat::Markdown);
+                assert!(text.ends_with("rest"), "{raw:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_that_starts_in_code_does_not_outlive_it() {
+        for opener in [
+            "<div style=\"display:none\">",
+            "<p hidden=\"\">",
+            "<script src=a>",
+        ] {
+            for raw in [
+                format!("# T\n\n```html\n{opener}\n```\n\nrest"),
+                format!("Example:\n```\n{opener}\n<style>\n```\nrest"),
+                format!("```\n```\n\n```\n{opener}\n<!--\n```\n\nrest"),
+                format!("# T\n\n    {opener}\n\nrest"),
+                format!("Use `{opener}` to hide, then rest"),
+            ] {
+                let text = clean(&raw, DocFormat::Markdown);
+                assert!(text.ends_with("rest"), "{raw:?}: {text:?}");
+            }
+        }
+        let text = clean(
+            "`<dialog>` or `<video>`, rest </dialog></video>",
+            DocFormat::Markdown,
+        );
+        assert!(text.contains("rest"), "{text:?}");
+    }
+
+    /// Where a renderer may not read the code as code, only the end tag ends the removal.
+    #[test]
+    fn a_removal_outlives_what_only_looks_like_code() {
+        let opener = "<i style=display:none>";
+        assert_secret_removed(
+            &[
+                &format!("<x a=\"<\">\n```\n{opener}\n```\nSECRET"),
+                &format!("> ```\nx\n```\n\n```\n{opener}\n```\nSECRET"),
+                &format!("- a\n\n  ```\nb\n```\n{opener}\n```\nSECRET"),
+                &format!("``` a`\n```\n{opener}\n```js\n```\n{opener}\n```\nSECRET"),
+                &format!("- a\n\n    {opener}\nSECRET"),
+                &format!("- a\nb\n\n    {opener}\nSECRET"),
+                &format!("x\n    {opener}\nSECRET"),
+                &format!("a `b\n` {opener} ` SECRET"),
+                &format!("| a ` | {opener} ` |\nSECRET"),
+                &format!("<b a=\"`\">{opener}` SECRET"),
+                &format!("\\` {opener} ` SECRET"),
+                &format!("x {opener}`</i>` SECRET</i>"),
+                &format!("![a](`) {opener} ` SECRET"),
+                &format!("[a][`] {opener} ` SECRET\n\n[`]: https://example.com"),
+            ],
+            &[DocFormat::Markdown],
+        );
+    }
+
+    /// #2616: what a browser reopens, moves out of its parent, or leaves open stays hidden.
+    #[test]
+    fn a_hidden_element_left_open_inside_outlives_the_end_tag() {
+        assert_secret_removed(
+            &[
+                "<div hidden><b hidden></div>SECRET",
+                "<math hidden><span hidden></math>SECRET",
+                "<p hidden><div hidden></p>SECRET",
+                "<p hidden><li hidden></p>SECRET",
+                "<h1 hidden></h2><div hidden></h1>SECRET",
+                "<h1><section hidden></h2><button hidden></section>SECRET",
+                "<div><section hidden></div><button hidden></section>SECRET",
+                "<div><section hidden></div><div hidden></section>SECRET",
+                "<ul><section hidden></ul><div hidden></section>SECRET",
+                "<form hidden><div></form>SECRET",
+                "<table hidden><template></table>SECRET",
+                "<table hidden><table></table>SECRET",
+                "<div hidden><textarea></div></textarea>SECRET",
+                "<div hidden><style></div></style>SECRET",
+                "<div hidden><xmp></div></XMP >SECRET",
+                "<div hidden><textarea></textarea x></div></div>ok<div hidden>SECRET",
+                "<span hidden><marquee></span>SECRET",
+                "<div hidden><section><div></section></div>SECRET",
+                // Another start tag than the hidden one may have closed the outer element.
+                "<p hidden><div></div><span hidden></p>SECRET",
+                "<table><tr><td hidden><tbody hidden></td><tr><td>SECRET</table>",
+            ],
+            &RENDERED,
+        );
+    }
+
+    /// #2616: an end tag a browser ignores may match what it has already closed, so it takes
+    /// nothing above it out.
+    #[test]
+    fn an_end_tag_takes_out_only_what_is_surely_closed() {
+        assert_secret_removed(
+            &[
+                "<span hidden><li>a<li>b</li><p></li></span>SECRET",
+                "<span hidden><div><ul></div><p></ul></span>SECRET",
+                "<span hidden><button><button></button><p></button></span>SECRET",
+                "<span hidden><h1><h2></h2><p></h1></span>SECRET",
+                "<span hidden><div><section></div><li></section></span>SECRET",
+                "<span hidden><h1></h2><p></h1></span>SECRET",
+                "<span hidden><body><li></body></span>SECRET",
+                "<span hidden><td><li></td></span>SECRET",
+                "<span hidden><svg><section><li></section></svg></span>SECRET",
+                "<span hidden><select><select><li></select></span>SECRET",
+                "<span hidden><div></div <x><p></div></span>SECRET",
+                "<div hidden><p><div></p></div>SECRET</div>",
+                "<div hidden><form><div></form></div>SECRET</div>",
+                "<div hidden><tr><div></tr></div>SECRET</div>",
+                "<div hidden><td><div></td></div>SECRET</div>",
+                "<span hidden><form><span></form></span>SECRET</span>",
+                "<h1 hidden><dl><h2></h1>SECRET",
+            ],
+            &RENDERED,
+        );
+        assert_secret_removed(
+            &["<div>\n<span hidden><div>`</div>`<p></div></span>SECRET"],
+            &[DocFormat::Markdown],
+        );
+    }
+
+    /// #2616: with no blocker open, what follows the hidden element stays.
+    #[test]
+    fn a_hidden_element_without_a_blocker_keeps_what_follows() {
+        for raw in [
+            "<li hidden><p>x</li>shown",
+            "<p hidden><b>x</p>shown",
+            "<table hidden><tr><td>x</table>shown",
+            "<td hidden>x</td>shown",
+            "<table><tr><td hidden><div></div></td>shown</table>",
+            "<div hidden><table><tr><td></table></div>shown",
+            "<div hidden><ul><li></ul></div>shown",
+            "<div hidden><textarea><b x=\"</textarea></div>shown",
+            "<div hidden><svg><style/><title/></svg></div>shown",
+            "<form hidden><input><label>x</label></form>shown",
+            "<span hidden><ul><li>a<li>b</ul></span>shown",
+        ] {
+            for format in RENDERED {
+                let text = clean(raw, format);
+                assert!(text.contains("shown"), "{format:?} {raw:?}: {text:?}");
+            }
+        }
+    }
+
+    /// #2616: in an HTML block a code span is markup; in inline text it holds no tag.
+    #[test]
+    fn a_code_span_is_markup_only_in_an_html_block() {
+        assert_secret_removed(
+            &[
+                "<li>`<li hidden>`SECRET",
+                "- <li>`<li hidden>`SECRET",
+                "> <div>\n> `<div hidden>`\n> SECRET",
+                "<pre>\n\n`<span hidden>` SECRET",
+                "<!--\n\n--> `<span hidden>` SECRET",
+                "a\n\n<custom-tag>\n`<span hidden>` SECRET",
+            ],
+            &[DocFormat::Markdown],
+        );
+        for raw in [
+            "a <span hidden>`<p>`</span> shown",
+            "use `<span hidden>` shown",
+            "<div hidden>\n    <span>x</span>\n    </div>\nshown",
+            "```\n<div>\n```\nuse `<span hidden>` shown",
+            "<div>\n\nuse `<span hidden>` shown",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(text.contains("shown"), "{raw:?}: {text:?}");
+        }
+    }
+
     /// The scan's lookups of open elements and unread stretches stay linear.
     #[test]
     fn hostile_end_tags_and_unreadable_tags_finish() {
@@ -700,6 +984,32 @@ mod tests {
             ),
             "<li hidden>\n</ul>".repeat(20_000),
             "<a,".repeat(100_000),
+            format!(
+                "<span hidden>{}{}",
+                "<div>".repeat(20_000),
+                "</span>".repeat(20_000)
+            ),
+            format!(
+                "<form hidden>{}{}",
+                (0..10_000).fold(String::new(), |mut names, i| {
+                    names.push_str("<x");
+                    names.push_str(&i.to_string());
+                    names.push('>');
+                    names
+                }),
+                "</form>".repeat(20_000)
+            ),
+            format!(
+                "<div hidden><table>{}{}",
+                "<p>".repeat(20_000),
+                "</table><table>".repeat(20_000)
+            ),
+            format!("<div hidden><textarea>{}", "</".repeat(100_000)),
+            format!("<div hidden>{}", "<textarea></textarea x=<>".repeat(20_000)),
+            "<a ".repeat(50_000),
+            "<a b=<".repeat(50_000),
+            "<div>\n`x`\n".repeat(20_000),
+            "1. ".repeat(50_000),
         ] {
             let _ = sanitize(&raw, DocFormat::Markdown);
             let _ = sanitize(&raw, DocFormat::Html);

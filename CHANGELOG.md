@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core, deps-cli**: `RequirementResolution::requirement_floats_over_prereleases`, `Ecosystem::name_only_scan_target`, and `ManifestAnalysis::{incomplete_advisory_scans, advisory_coverage_gaps}` (#2569, #2574, #2564, #2591)
 - **deps-core**: `packagist` module expanding Packagist minified metadata, shared by the Composer client and `library_docs` (#2608, #2628)
 - **deps-mcp**: `library_docs` marks NuGet releases as unlisted or deprecated (#2603, #2628)
+- **deps-mcp**: `resolve_latest` accepts an optional `path`, and tools report `coverage_notices` for partial checks (#2617, #2620)
 
 ### Changed
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: advisory results set `total_is_lower_bound` when part of the scan did not complete (#2588, #2601)
 - **deps-mcp**: `resolve_latest` answers `private_source` for names that project or operator configuration routes elsewhere, including behind corporate mirrors (#2600, #2628)
 - **deps-core, deps-cli**: Go vulnerability scans fetch the module index from `vuln.go.dev`, or from the `DEPS_OSV_BASE_URL` endpoint, to find published module path casing (#2594, #2628)
+- **deps-lsp, deps-cli, deps-mcp**: packages redirected by operator registry settings are reported as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting (#2614)
 
 ### Fixed
 - **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599, #2609)
@@ -52,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-nuget**: the `1.2.0-rc.*` float no longer matches `1.2.0-rc1` (#2596, #2628)
 - **deps-core**: README sanitizer keeps text after a single unclosed hidden element where its end is certain, removes more browser-hidden content and splits URL credentials (#2605, #2628)
 - **deps-mcp**: publisher text is no longer logged at `RUST_LOG=trace` (#2607, #2628)
+- **deps-core**: `library_docs` removes more browser-hidden README text (#2616)
+- **deps-lsp**: Go latest-version updates that declare another module path are no longer offered (#2618)
+- **deps-mcp**: `library_docs` without a version picks the newest listed NuGet release (#2622)
+- **deps-pypi, deps-npm, deps-nuget**: routing declared in unnamed uv indexes, pdm sources and malformed configuration is no longer ignored (#2615)
+- **deps-engine**: private repositories of Gradle subprojects, NuGet fallback folders and MSBuild property hooks keep names private (#2623, #2627, #2626)
+- **deps-engine**: computed MSBuild imports and harmless operator settings no longer make public packages private (#2624)
+- **deps-core**: Go advisories published under another letter case are found for known modules missing from the vulndb index (#2619)
 
 ## [8.0.0] - 2026-12-11
 

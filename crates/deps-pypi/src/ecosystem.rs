@@ -5,6 +5,7 @@
 //! `requirements.txt`/`constraints.txt` files (pip's requirements file
 //! format).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 #[cfg(feature = "lsp-responses")]
 use tower_lsp_server::ls_types::{CompletionItem, DocumentLink, Range, Uri};
@@ -25,7 +26,7 @@ use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
 use crate::formatter::PypiFormatter;
 use crate::native::UvConfigCache;
 use crate::parser::PypiParser;
-use crate::registry::PypiRegistry;
+use crate::registry::{PypiRegistry, is_public_registry_url};
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::fs_probe::{LeadingParent, lexically_fold};
@@ -90,6 +91,7 @@ pub struct PypiEcosystem {
     /// configuration so a toggle applies to the next parse.
     native_cooldown: Arc<AtomicToggle<NativeCooldownMode>>,
     uv_config: UvConfigCache,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl PypiEcosystem {
@@ -130,7 +132,19 @@ impl PypiEcosystem {
             policy,
             native_cooldown: Arc::new(AtomicToggle::new(NativeCooldownMode::default())),
             uv_config: UvConfigCache::default(),
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 
     /// Attaches uv's `exclude-newer`/`exclude-newer-package` window to every registry
@@ -372,6 +386,27 @@ impl TypedEcosystem for PypiEcosystem {
             if matches!(kind, PypiManifestKind::PyProject) {
                 self.apply_uv_native_cooldown(&mut result, content, uri);
             }
+            // An index of the operator's replaces pypi.org wherever a chain would ask it.
+            let public_chains: HashSet<&str> = result
+                .resolved_chains
+                .iter()
+                .filter(|chain| {
+                    chain.implicit_public_fallback || chain.hops.iter().any(is_public_registry_url)
+                })
+                .map(|chain| chain.key.as_str())
+                .collect();
+            self.operator_routes.apply_reaching_public(
+                deps_core::EcosystemId::Pypi,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+                |source| match source {
+                    DependencySource::Registry => true,
+                    DependencySource::AlternateRegistry { index, .. } => {
+                        public_chains.contains(index.as_str())
+                    }
+                    _ => false,
+                },
+            );
             Ok(result)
         })
     }
@@ -1275,6 +1310,50 @@ dependencies = []
             .collect()
     }
 
+    #[derive(Debug)]
+    struct MovedDefault;
+
+    impl deps_core::operator_routing::OperatorRouting for MovedDefault {
+        fn judge(
+            &self,
+            _: deps_core::EcosystemId,
+            _: Option<&std::path::Path>,
+        ) -> deps_core::operator_routing::OperatorRoute {
+            deps_core::operator_routing::OperatorRoute::NotPublic(
+                deps_core::operator_routing::OperatorSetting::PipConfig,
+            )
+        }
+    }
+
+    /// An operator's index replaces pypi.org at the end of a declared chain too, so such a
+    /// chain is not asked at all, while one that never reaches pypi.org stays as it is.
+    #[tokio::test]
+    async fn a_moved_default_index_drops_chains_that_end_at_the_public_one() {
+        let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(MovedDefault));
+        let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+            .with_operator_routing(routes.clone());
+        let uri = deps_core::test_util::test_uri("/project/pyproject.toml");
+        let manifest = |default: bool| {
+            format!(
+                "[project]\ndependencies = [\"requests>=2\"]\n\n[[tool.uv.index]]\n\
+                 url = \"https://pypi.corp.example/simple\"\ndefault = {default}\n"
+            )
+        };
+
+        let chained = ecosystem.parse(&manifest(false), &uri).await.unwrap();
+        assert_eq!(
+            parsed_dependencies(&chained)[0].1,
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(routes.take_notices().len(), 1);
+
+        let own = ecosystem.parse(&manifest(true), &uri).await.unwrap();
+        assert_matches!(
+            parsed_dependencies(&own)[0].1,
+            DependencySource::AlternateRegistry { .. }
+        );
+    }
+
     /// A file with no index declaration anywhere never constructs more than an empty
     /// `PypiIndexConfig` and never calls `register_alternate` (US-004).
     #[tokio::test]
@@ -2119,6 +2198,7 @@ dependencies = []
                 policy: Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
                 native_cooldown: Arc::new(AtomicToggle::new(NativeCooldownMode::default())),
                 uv_config: UvConfigCache::default(),
+                operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
             }
         }
 

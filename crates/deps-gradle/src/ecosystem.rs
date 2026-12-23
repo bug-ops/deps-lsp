@@ -55,6 +55,7 @@ pub struct GradleEcosystem {
             deps_core::policy_config::GradleRemoteScriptsSetting,
         >,
     >,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl GradleEcosystem {
@@ -67,7 +68,19 @@ impl GradleEcosystem {
             properties_cache: crate::parser::properties::GradlePropertiesCache::new(),
             settings_catalogs: crate::settings_catalogs::SettingsCatalogCache::new(),
             remote_scripts: Arc::default(),
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 
     /// Overrides the live remote `apply from:` policy toggle (#2550).
@@ -371,13 +384,19 @@ impl TypedEcosystem for GradleEcosystem {
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<GradleParseResult>> {
         Box::pin(async move {
-            crate::parser::parse_gradle_with_options(
+            let mut result = crate::parser::parse_gradle_with_options(
                 content,
                 uri,
                 &self.properties_cache,
                 &self.settings_catalogs,
                 self.remote_scripts.get(),
-            )
+            )?;
+            self.operator_routes.apply(
+                deps_core::EcosystemId::Gradle,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+            );
+            Ok(result)
         })
     }
 

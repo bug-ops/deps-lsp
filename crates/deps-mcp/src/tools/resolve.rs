@@ -6,7 +6,7 @@ use deps_core::lsp_helpers::{
     CooldownBlocker, CooldownDisposition, LatestSatisfying, NewestEligible, PackageVersions,
     cooldown_disposition, is_judgeable_requirement, latest_satisfying,
 };
-use deps_core::osv::{AdvisoryCount, ScanOutcome};
+use deps_core::osv::{AdvisoryCount, ScanOutcome, observe_go_index_gap};
 use deps_core::parser::DependencySource;
 use deps_core::{
     ConcreteVersion, DepsError, Ecosystem, EcosystemId, PackageKey, PackageName, PublishTime,
@@ -16,14 +16,15 @@ use deps_engine::routing::Routing;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::private::route;
+use super::private::{route, route_in_manifest};
 use super::suggest::{Unchecked, scanned};
 use super::{
-    EcosystemParam, Listing, bounded, invalid_package_name, list_versions, manifest_name,
-    registry_unavailable, unknown_ecosystem,
+    CoverageNotice, EcosystemParam, Listing, bounded, invalid_package_name, list_versions,
+    manifest_name, registry_unavailable, unknown_ecosystem,
 };
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
+use crate::workspace::load_manifest;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -35,6 +36,10 @@ pub(crate) struct Input {
     package: String,
     #[serde(default)]
     requirement: Option<String>,
+    /// A manifest file in the workspace whose routing configuration applies, for a package of
+    /// a subproject. The package need not be declared in it.
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -55,6 +60,8 @@ pub(crate) struct Output {
     /// What OSV.dev knows about `latest_satisfying`.
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_satisfying_advisories: Option<AdvisoryCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    coverage_notices: Vec<CoverageNotice>,
 }
 
 /// The OSV.dev verdict on one picked version. Only `clean` states that no advisory is known.
@@ -117,6 +124,15 @@ fn clean(text: &str) -> String {
 }
 
 pub(crate) async fn resolve(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
+    let (output, gap) = observe_go_index_gap(Box::pin(look_up(state, input))).await;
+    let mut output = output?;
+    output
+        .coverage_notices
+        .extend(gap.map(CoverageNotice::from));
+    Ok(output)
+}
+
+async fn look_up(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     let id = input.ecosystem.id()?;
     let ecosystem = state
         .handles
@@ -125,6 +141,7 @@ pub(crate) async fn resolve(state: &Arc<State>, input: Input) -> Result<Output, 
         .ok_or_else(unknown_ecosystem)?;
     bounded(&input.package)?;
     bounded(input.requirement.as_deref().unwrap_or_default())?;
+    bounded(input.path.as_deref().unwrap_or_default())?;
     let formatter = ecosystem.formatter();
     let name = PackageName::new(manifest_name(id, input.package));
     let declared_name = name.clone();
@@ -144,9 +161,29 @@ pub(crate) async fn resolve(state: &Arc<State>, input: Input) -> Result<Output, 
         .registry_lookup(&name)
         .ok_or_else(invalid_package_name)?;
     let name = lookup.name().clone();
-    if *lookup.source() == DependencySource::Registry
-        && route(state, &ecosystem, &name, None).await? == Routing::Private
-    {
+    let routing = match input.path {
+        Some(path) => {
+            let shared = Arc::clone(state);
+            let manifest = tokio::task::spawn_blocking(move || {
+                load_manifest(&shared.root, shared.handles.ecosystem_registry(), &path)
+            })
+            .await
+            .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))??;
+            if manifest.ecosystem.ecosystem_id() != id {
+                return Err(Failure::new(
+                    FailureKind::EcosystemMismatch,
+                    "the manifest belongs to another ecosystem",
+                ));
+            }
+            let names = (&declared_name, &name);
+            Some(route_in_manifest(state, &ecosystem, &manifest, names).await?)
+        }
+        None if *lookup.source() == DependencySource::Registry => {
+            Some(route(state, &ecosystem, &name, None).await?)
+        }
+        None => None,
+    };
+    if routing == Some(Routing::Private) {
         return Err(Failure::new(
             FailureKind::PrivateSource,
             "the package may come from a private source, so no public registry is asked",
@@ -237,6 +274,7 @@ pub(crate) async fn resolve(state: &Arc<State>, input: Input) -> Result<Output, 
         cooldown,
         latest_advisories,
         latest_satisfying_advisories,
+        coverage_notices: Vec::new(),
     })
 }
 

@@ -32,6 +32,12 @@ related:
 - [x] T008: NuGet `unlisted` and deprecation, 403 handling, shared Packagist expansion (FR-001, FR-007, FR-010; #2603, #2604, #2608)
 - [x] T009: sanitizer hardening and no `rmcp` payload log (NFR-SEC-001, NFR-SEC-002, NFR-SEC-006; #2605 narrowed, #2607)
 
+### Delta 2026-12-23 ([[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta]])
+
+- [x] T010: sanitizer follows HTML tokenizer and nesting rules (NFR-SEC-002; #2616)
+- [x] T011: newest listed NuGet release within 6 requests (FR-007, NFR-PERF-001; #2622)
+- [x] T012: routing gaps in project files, Gradle subprojects and MSBuild (NFR-SEC-007; #2615, #2623, #2624, #2626, #2627)
+
 Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
 
 ## See Also

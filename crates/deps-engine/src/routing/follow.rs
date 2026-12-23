@@ -15,7 +15,7 @@ use super::{ConfigFile, Evidence, RoutingOracle, read_config};
 const MAX_DEPTH: usize = 16;
 
 /// Most files followed from one build file.
-const MAX_FILES: usize = 256;
+pub(super) const MAX_FILES: usize = 256;
 
 /// What one build file says.
 pub(super) struct Findings {

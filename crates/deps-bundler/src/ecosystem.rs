@@ -30,6 +30,7 @@ const VERSION_OPERATOR_CHARS: &[char] = &['~', '>', '<', '=', '!'];
 pub struct BundlerEcosystem {
     registry: Arc<RubyGemsRegistry>,
     formatter: BundlerFormatter,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl BundlerEcosystem {
@@ -38,7 +39,19 @@ impl BundlerEcosystem {
         Self {
             registry: Arc::new(RubyGemsRegistry::new(cache)),
             formatter: BundlerFormatter,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 
     /// Test-only: wraps an already-constructed [`RubyGemsRegistry`] (e.g. one built via
@@ -51,6 +64,7 @@ impl BundlerEcosystem {
         Self {
             registry: Arc::new(registry),
             formatter: BundlerFormatter,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
     }
 }
@@ -102,7 +116,15 @@ impl TypedEcosystem for BundlerEcosystem {
         content: &'a str,
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<BundlerParseResult>> {
-        Box::pin(async move { crate::parser::parse_gemfile(content, uri) })
+        Box::pin(async move {
+            let mut result = crate::parser::parse_gemfile(content, uri)?;
+            self.operator_routes.apply(
+                deps_core::EcosystemId::Bundler,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+            );
+            Ok(result)
+        })
     }
 
     #[cfg(feature = "lsp-responses")]

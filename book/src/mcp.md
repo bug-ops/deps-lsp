@@ -106,6 +106,20 @@ for each finding.
   scanning does not run (for example offline), it counts all of them.
 - `latest_satisfying_unresolved` counts dependencies whose `latest_satisfying` is `unmodellable`.
 
+#### Coverage notices
+
+A top-level `coverage_notices` array appears when something made a whole group of checks partial.
+`check_manifest` and `resolve_latest` report it, and so does `suggest_update` for the Go module list.
+
+```json
+"coverage_notices": [{ "kind": "operator_routing", "setting": "PIP_INDEX_URL" }]
+```
+
+| `kind` | Meaning |
+| ------ | ------- |
+| `operator_routing` | One of your own settings can send packages of this manifest to another source, so they were not checked against public registries. `setting` names the variable or kind of file, never its value. See [operator settings](cli.md#operator-registry-settings) |
+| `go_module_index_unavailable` | The Go module list behind [letter-case matching](ecosystems/go.md#vulnerability-matching) could not be read from your `DEPS_OSV_BASE_URL` endpoint |
+
 `licenses` comes from the registry. Where the registry declares none, the server uses what deps.dev
 reports for the version in use. An empty list means "unknown", not "unlicensed".
 
@@ -156,6 +170,16 @@ Answers "which version should I declare?" for one package.
 ```json
 { "ecosystem": "cargo", "package": "serde", "requirement": "^1.0" }
 ```
+
+Add `path`, a manifest in the workspace of the same ecosystem, to judge the name by that
+subproject's configuration:
+
+```json
+{ "ecosystem": "npm", "package": "lodash", "path": "packages/web/package.json" }
+```
+
+The package does not have to be declared there. A private declaration in that manifest, or in the
+workspace root it inherits from, wins.
 
 ```json
 {
@@ -368,7 +392,12 @@ The result (content shortened):
 The tool does not guess between versions. It fails as `version_ambiguous` when the project uses
 several, and as `version_unselectable` when no version can be matched to the requirement, or an
 inherited Cargo dependency cannot be resolved from the workspace root manifest. Pass `version` in
-either case. A `version` that cannot be one, for example with spaces or `..`, fails as
+either case.
+
+Without a `version`, a NuGet package can also fail as `version_unselectable`: every release is
+unlisted, or no listed one is found within the request limit. Passing `version` works in both cases.
+
+A `version` that cannot be one, for example with spaces or `..`, fails as
 `invalid_input`.
 
 #### What each ecosystem publishes
@@ -412,7 +441,7 @@ The server reads both project files and your own settings:
 | Bundler | `source` in the Gemfile, mirrors in `.bundle/config` and `BUNDLE_MIRROR__*` |
 | Dart | `PUB_HOSTED_URL` |
 | Composer | `repositories` in `composer.json` and in the `config.json` of your Composer home |
-| NuGet | `NuGet.Config` sources and source mapping, restore properties in MSBuild files and environment variables |
+| NuGet | `NuGet.Config` sources, source mapping and `fallbackPackageFolders`; restore properties and import hooks such as `DirectoryPackagesPropsPath` in MSBuild files and environment variables |
 | Maven | Repositories in the project and its parent POMs; mirrors and repositories in `settings.xml` |
 | Gradle | Repositories in the build and settings scripts, `mavenLocal()` included; your init scripts |
 
@@ -423,19 +452,29 @@ time or a construct the server does not understand also gives `private_source`.
 root, plus your settings. It does not look at manifests in subdirectories. Pass `path` for a package
 declared in one of them.
 
+Some cases are stricter than you might expect:
+
+- A `PIP_CONSTRAINT`, `PIP_REQUIREMENT` or `UV_CONSTRAINT` that is a URL, or a relative file found
+  neither in the project directory nor above it, makes every PyPI package of the project private,
+  uv and Poetry projects included. Set an absolute path to a readable file instead.
+- An MSBuild import whose file name uses a property ending in `Path` or `Dir` is private.
+- When a shared MSBuild file imports something that depends on the project, the server judges every
+  project below the workspace root. One private project then makes NuGet names private for the whole
+  workspace, when you pass no `path` or name a shared file.
+
 **`private_source` is not a guarantee.** Nothing the server reads shows these:
 
 - command-line flags you pass to your package manager;
 - a parent POM that exists only in a repository, Maven extensions;
 - Gradle `buildSrc` and convention plugins;
-- custom MSBuild SDKs, and imports hooked in through a property such as
-  `DirectoryPackagesPropsPath` or `CustomBeforeMicrosoftCommonProps`;
-- NuGet `fallbackPackageFolders` and machine-wide NuGet configuration;
+- custom MSBuild SDKs, and an imported MSBuild file that a build script
+  creates later;
+- machine-wide NuGet configuration;
 - SwiftPM `mirrors.json`.
 
 If one of these is the only thing that makes a package private, do not pass its name to these two
-tools. `check_manifest` and `suggest_update` do not apply this check: they look packages up as
-`deps-cli` does.
+tools. `check_manifest` and `suggest_update` do not apply this full check: they look packages up as
+`deps-cli` does, which includes your [operator settings](cli.md#operator-registry-settings).
 
 `exactness` says how closely the content is tied to the version:
 
@@ -466,9 +505,6 @@ under any spelling of the version, such as `13.0.3` and `13.0.3.0`.
 
 The other fields tell you what is incomplete:
 
-- `note: "request_budget"`: the README was not fetched, to limit the number of requests. This can
-  happen on the first NuGet call that picks the version for you. `omitted_fields` then lists
-  `readme`. Call again.
 - `note: "empty_after_sanitizing"`: nothing was left after cleaning.
 - `removed_content` counts what was taken out or defused, such as comments, images and active
   elements.

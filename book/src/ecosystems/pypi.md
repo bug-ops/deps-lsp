@@ -166,10 +166,17 @@ A dependency section of the wrong type is
 ## Custom/Private Indexes
 
 A PyPI/pip dependency whose applicable index is overridden via `requirements.txt`
-`--index-url`/`--extra-index-url`, Poetry's `[[tool.poetry.source]]`, or uv's
-`[tool.uv.index]`/`[tool.uv.sources]` gets the same hover/diagnostic/completion
+`--index-url`/`--extra-index-url`, Poetry's `[[tool.poetry.source]]`, PDM's
+`[[tool.pdm.source]]`, or uv's `[tool.uv]` `index-url`, `extra-index-url`,
+`[[tool.uv.index]]` (named or not) and `[tool.uv.sources]` gets the same hover/diagnostic/completion
 value a plain `pypi.org` dependency gets — instead of showing no version data, or
 (before this feature) silently checking the wrong (public) index.
+
+**`uv.toml` is different.** An index declared in `pyproject.toml` is queried. An index declared in a
+`uv.toml`, in the project or in your user configuration, is not: unless it is `explicit` or points at
+public PyPI, the PyPI packages are left unchecked and you see a warning naming
+[the setting](../cli.md#operator-registry-settings). The same holds for pip and PDM configuration
+files and index variables that leave public PyPI.
 
 **Resolution order — the security-relevant rule**: whether an explicit
 `--index-url` (or Poetry `primary`/`default`-priority source, or a uv index with

@@ -15,9 +15,7 @@
 //!
 //! Not covered, because no file or variable read here holds it: command-line flags, a parent POM
 //! that exists only in a repository, Gradle `buildSrc` and convention plugins, Maven extensions,
-//! custom `MSBuild` SDKs, imports hooked in through a property such as `DirectoryPackagesPropsPath`
-//! or `CustomBeforeMicrosoftCommonProps`, `NuGet` `fallbackPackageFolders`, `SwiftPM`
-//! `mirrors.json` and machine-wide `NuGet` configuration.
+//! custom `MSBuild` SDKs, `SwiftPM` `mirrors.json` and machine-wide `NuGet` configuration.
 
 mod cargo;
 mod follow;
@@ -34,9 +32,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deps_core::config_trust::{OperatorPath, may_exist};
+use deps_core::config_trust::{OperatorEnvName, OperatorPath, may_exist};
 use deps_core::fs_probe::{self, EntryKind};
 use deps_core::net_policy::EnvSource;
+use deps_core::operator_routing::{OperatorRoute, OperatorRouting, OperatorSetting};
 use deps_core::{EcosystemId, PackageName};
 
 /// Largest configuration or manifest file that is read.
@@ -143,6 +142,29 @@ impl Evidence {
     }
 }
 
+const fn unknown_if(unknown: bool) -> Evidence {
+    if unknown {
+        Evidence::Unknown
+    } else {
+        Evidence::Default
+    }
+}
+
+/// The first operator setting speaking against the public registry, with what it says.
+type Finding = Option<(OperatorSetting, Evidence)>;
+
+fn finding(setting: OperatorSetting, evidence: Evidence) -> Finding {
+    (evidence != Evidence::Default).then_some((setting, evidence))
+}
+
+const fn variable(name: &'static str) -> OperatorSetting {
+    OperatorSetting::Variable(OperatorEnvName::fixed(name))
+}
+
+fn verdict(finding: Finding) -> Evidence {
+    finding.map_or(Evidence::Default, |(_, evidence)| evidence)
+}
+
 /// What a configuration path holds.
 #[derive(Debug)]
 enum ConfigFile {
@@ -227,6 +249,8 @@ impl Manifest {
 /// The directory a package manager would start in, and the manifests it would read there.
 struct Project<'a> {
     dir: PathBuf,
+    /// Whether the caller named the manifest, so no setting can point the tool at another one.
+    manifest_named: bool,
     manifests: Vec<Manifest>,
     name: &'a str,
 }
@@ -389,6 +413,7 @@ impl RoutingOracle {
         };
         Ok(Project {
             dir,
+            manifest_named: matches!(scope, RoutingScope::Manifest { .. }),
             manifests,
             name,
         })
@@ -482,6 +507,81 @@ impl RoutingOracle {
     /// The machine-wide file at `relative` from the system root.
     fn system(&self, relative: &str) -> PathBuf {
         self.system_root.join(relative)
+    }
+}
+
+/// [`OperatorRouting`] read from the operator's environment and configuration files, for the
+/// parsers of `deps-lsp` and `deps-cli`.
+///
+/// It runs the checks of [`RoutingOracle`] that read no manifest, so a dependency a parser
+/// reports as coming from the public registry agrees with what the oracle would refuse.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use deps_core::EcosystemId;
+/// use deps_core::net_policy::MapEnv;
+/// use deps_core::operator_routing::{OperatorRoute, OperatorRoutes, OperatorRouting};
+/// use deps_engine::routing::OperatorConfig;
+///
+/// let env = MapEnv::new().with_var("PUB_HOSTED_URL", "https://pub.example");
+/// let config = OperatorConfig::new(None, Arc::new(env));
+/// assert_ne!(config.judge(EcosystemId::Dart, None), OperatorRoute::Default);
+///
+/// let routes = OperatorRoutes::new(Arc::new(config));
+/// ```
+#[derive(Debug)]
+pub struct OperatorConfig {
+    /// Rootless: only the checks that read no manifest are reachable.
+    oracle: RoutingOracle,
+}
+
+impl OperatorConfig {
+    /// Reads operator settings from `env` and `home`.
+    #[must_use]
+    pub fn new(home: Option<OperatorPath>, env: Arc<dyn EnvSource + Send + Sync>) -> Self {
+        Self {
+            oracle: RoutingOracle::new(PathBuf::new(), home, env),
+        }
+    }
+
+    /// [`RoutingOracle::with_system_root`] for these checks.
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+    #[must_use]
+    pub fn with_system_root(mut self, system_root: PathBuf) -> Self {
+        self.oracle = self.oracle.with_system_root(system_root);
+        self
+    }
+}
+
+impl OperatorRouting for OperatorConfig {
+    fn judge(&self, ecosystem: EcosystemId, project: Option<&Path>) -> OperatorRoute {
+        let oracle = &self.oracle;
+        let found = match ecosystem {
+            EcosystemId::Pypi => python::operator(oracle, project),
+            EcosystemId::Bundler => packages::bundler_operator(oracle, project),
+            EcosystemId::Dart => packages::dart_operator(oracle),
+            EcosystemId::Composer => packages::composer_operator(oracle),
+            EcosystemId::Maven => jvm::maven_operator(oracle, project),
+            EcosystemId::Gradle => jvm::gradle_operator(oracle),
+            // The Cargo, npm, Deno and NuGet parsers read the operator's configuration
+            // themselves, Go applies `GOPRIVATE` and `GOPROXY` at lookup, and the others have
+            // no setting that moves their registry.
+            EcosystemId::Cargo
+            | EcosystemId::Npm
+            | EcosystemId::Deno
+            | EcosystemId::NuGet
+            | EcosystemId::Go
+            | EcosystemId::Swift
+            | EcosystemId::GithubActions
+            | EcosystemId::GitlabCi
+            | EcosystemId::PreCommit => None,
+        };
+        found.map_or(OperatorRoute::Default, |(setting, _)| {
+            OperatorRoute::NotPublic(setting)
+        })
     }
 }
 

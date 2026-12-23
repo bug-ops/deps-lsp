@@ -266,3 +266,25 @@ fn text_source_with_neither_hint_nor_virtual_path_is_rejected() {
         reply => assert_eq!(reply.kind(), "invalid_input"),
     }
 }
+
+/// #2614: the notice follows what the check left unchecked, for unsaved text too.
+#[cfg(feature = "pypi")]
+#[test]
+fn operator_routing_is_noticed_only_when_it_kept_a_dependency_unchecked() {
+    let root = Tree::new();
+    let mut server = Setup::new(&root.path)
+        .config(OFFLINE)
+        .env("PIP_INDEX_URL", "https://pypi.corp.invalid/simple")
+        .start();
+    let mut notices = |text: &str| {
+        let source = json!({"text": text, "virtual_path": "requirements.txt"});
+        check_text(&mut server, source).ok()["coverage_notices"].clone()
+    };
+
+    assert_eq!(
+        notices("requests==2.0\n"),
+        json!([{"kind": "operator_routing", "setting": "PIP_INDEX_URL"}])
+    );
+    let direct = "local @ https://files.example.invalid/local-1.0.tar.gz\n";
+    assert!(notices(direct).is_null());
+}

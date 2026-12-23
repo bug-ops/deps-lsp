@@ -1,14 +1,23 @@
 //! MSBuild: the properties that change where `NuGet` restores from, in project files and in the
 //! files MSBuild imports for them.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use deps_core::config_trust::may_exist;
-use deps_core::fs_probe::config_ancestors;
+use deps_core::fs_probe::{
+    BoundedWalk, EntryKind, SymlinkPolicy, WalkLimits, config_ancestors, lexically_normalize,
+    read_dir_bounded,
+};
 
 use super::follow::{self, Findings, Pull};
 use super::xml::{self, Element};
-use super::{Evidence, Project, RoutingOracle, check_files, files_in};
+use super::{
+    Evidence, MAX_LISTED_ENTRIES, Manifest, Project, RoutingOracle, check_files, files_in,
+    unknown_if,
+};
 
 const RESTORE_PROPERTIES: [&str; 4] = [
     "RestoreSources",
@@ -25,6 +34,49 @@ const IMPORTED_BY_NAME: [&str; 4] = [
     "Directory.Solution.props",
 ];
 
+/// The properties whose value MSBuild, NuGet or a language's targets import, beside the
+/// `CustomBefore*` and `CustomAfter*` families.
+const IMPORT_HOOKS: [&str; 28] = [
+    "DirectoryPackagesPropsPath",
+    "DirectoryBuildPropsPath",
+    "DirectoryBuildTargetsPath",
+    "LanguageTargets",
+    "CommonTargetsPath",
+    "CSharpTargetsPath",
+    "CSharpCoreTargetsPath",
+    "CSharpDesignTimeTargetsPath",
+    "VisualBasicTargetsPath",
+    "FSharpTargetsPath",
+    "CodeAnalysisTargets",
+    "ReportingServicesTargets",
+    "MsTestToolsTargets",
+    "MsAppxPackageTargets",
+    "NuGetPropsFile",
+    "NuGetRestoreTargets",
+    "NuGetBuildTasksPackTargets",
+    "AlternateCommonProps",
+    "AfterMicrosoftNETSdkProps",
+    "BeforeMicrosoftNETSdkTargets",
+    "AfterMicrosoftNETSdkTargets",
+    "BeforeTargetFrameworkInferenceTargets",
+    "AfterTargetFrameworkInferenceTargets",
+    "ILCompilerTargetsPath",
+    "ILLinkTargetsPath",
+    "CrossGenTargetsPath",
+    "VisualBasicCoreTargetsPath",
+    "VisualBasicDesignTimeTargetsPath",
+];
+
+const HOOK_FAMILIES: [&str; 2] = ["CustomBefore", "CustomAfter"];
+
+/// Lowercased reserved properties whose value is never a path: nothing can give them another.
+const RESERVED_NAMES: [&str; 4] = [
+    "msbuildprojectname",
+    "msbuildprojectextension",
+    "msbuildtoolsversion",
+    "msbuildruntimetype",
+];
+
 /// The properties naming where the imports shipped with MSBuild are.
 const TOOL_PATHS: [&str; 6] = [
     "MSBuildToolsPath",
@@ -35,43 +87,347 @@ const TOOL_PATHS: [&str; 6] = [
     "VSToolsPath",
 ];
 
+/// The properties that, set elsewhere, move imports of the toolset that are not read.
+const OTHER_TOOL_PROPERTIES: [&str; 2] = ["VisualStudioVersion", "MSBuildUserExtensionsPath"];
+
 /// The versions a toolset path may hold further down.
 const TOOL_VERSIONS: [&str; 2] = ["$(MSBuildToolsVersion)", "$(VisualStudioVersion)"];
 
 /// What a path means to be written from the directory of the file holding it.
 const THIS_DIRECTORY: &str = "$(MSBuildThisFileDirectory)";
 
+const PROJECT_DIRECTORY: &str = "$(MSBuildProjectDirectory)";
+
+const FUNCTION: &str = "$([MSBuild]::";
+
+const COMBINE: &str = "$([System.IO.Path]::Combine(";
+
+/// Most directories listed, and most project directories judged, below a manifest that no
+/// single project owns.
+const MAX_DIRECTORIES: usize = 4096;
+const MAX_PROJECTS: usize = 512;
+/// Most directory trees listed in one evaluation.
+const MAX_LISTINGS: usize = 64;
+/// Endings of the names of properties the SDK derives from paths a project sets.
+const PATH_SUFFIXES: [&str; 2] = ["path", "dir"];
+
+/// What MSBuild would evaluate in a path: properties, items, escapes and wildcards.
+const EVALUATED: [char; 6] = ['$', '@', '%', '*', '?', ';'];
+
+/// Whether an import whose file name takes a property is judged yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Reads every file reachable without such an import, and every property assigned in them.
+    Collect,
+    /// Judges every file such an import can mean.
+    Judge,
+}
+
+/// What the files read say about the properties an import's file name takes.
+#[derive(Debug, Default)]
+struct Properties {
+    /// The values assigned in the files of the first pass, by lowercased name.
+    assigned: HashMap<String, HashSet<String>>,
+    collected: HashSet<PathBuf>,
+    /// The names assigned in files first read in the second pass.
+    late: HashSet<String>,
+    /// The names file names take, lowercased.
+    used: BTreeSet<String>,
+    /// Whether the first pass left an import for the second.
+    deferred: bool,
+}
+
+struct Reader<'a> {
+    /// The directory of the project the imports are evaluated for: the `Directory.*` files
+    /// there and above are judged by name.
+    project: &'a Path,
+    /// Set once an import depends on `project`.
+    asks_project: &'a Cell<bool>,
+    pass: Pass,
+    properties: &'a RefCell<Properties>,
+    listings: &'a Listings,
+}
+
 pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
-    // Every environment variable is an MSBuild property, whatever its case.
-    let environment = oracle
-        .var_names("")
-        .iter()
-        .any(|name| is_restore_property(name));
-    if environment {
-        return Evidence::Rerouted;
+    let environment = environment(oracle);
+    if environment != Evidence::Default {
+        return environment;
     }
-    // MSBuild imports `app.csproj.user` with `app.csproj`, and a manifest such as
-    // `Directory.Packages.props` is restored by the projects beside it.
-    let beside = match files_in(&project.dir, |name| {
-        is_project_file(name.strip_suffix(".user").unwrap_or(name))
-    }) {
-        Ok(files) => files,
-        Err(unknown) => return unknown,
-    };
-    let above = |name: &'static str| config_ancestors(&project.dir).map(move |dir| dir.join(name));
-    let imported = IMPORTED_BY_NAME.into_iter().flat_map(above);
-    let read = |path: &Path, content: &str| project_file(&project.dir, path, content);
-    let judged = |path: PathBuf| follow::file(oracle, &path, read);
-    Evidence::first(
-        project
+    // A project file is built from its own directory; any other manifest is shared by
+    // projects that can be anywhere in the workspace.
+    let owned = project.manifest_named
+        && project
             .manifests
             .iter()
-            .map(|manifest| follow::text(oracle, &manifest.path, &manifest.content, read))
-            .chain(beside.into_iter().chain(imported).map(judged))
-            .chain(std::iter::once_with(|| {
-                check_files(above("Directory.Build.rsp"), response_file)
-            })),
-    )
+            .all(|manifest| is_project_file(manifest.file_name()));
+    let listings = Listings::default();
+    let found = Build {
+        oracle,
+        dir: &project.dir,
+        manifests: &project.manifests,
+        beside: is_project_file,
+        listings: &listings,
+    }
+    .evidence(owned);
+    match found {
+        Judged::Evidence(evidence) => evidence,
+        Judged::PerProject => {
+            let directories = match project_directories(&listings, &oracle.root) {
+                Ok(directories) if !directories.is_empty() => directories,
+                Ok(_) => return Evidence::Unknown,
+                Err(unknown) => return unknown,
+            };
+            Evidence::first(directories.iter().map(|dir| {
+                let build = Build {
+                    oracle,
+                    dir,
+                    manifests: &project.manifests,
+                    beside: is_built_file,
+                    listings: &listings,
+                };
+                match build.evidence(true) {
+                    Judged::Evidence(evidence) => evidence,
+                    Judged::PerProject => Evidence::Unknown,
+                }
+            }))
+        }
+    }
+}
+
+/// What the files of one build say.
+enum Judged {
+    Evidence(Evidence),
+    /// An import depends on the project, and none is given.
+    PerProject,
+}
+
+/// The files read to build the projects of one directory.
+struct Build<'a> {
+    oracle: &'a RoutingOracle,
+    dir: &'a Path,
+    manifests: &'a [Manifest],
+    /// Which files beside `dir`'s manifests are projects.
+    beside: fn(&str) -> bool,
+    listings: &'a Listings,
+}
+
+impl Build<'_> {
+    /// `owned` says that `dir` is the directory of the project.
+    fn evidence(&self, owned: bool) -> Judged {
+        // MSBuild imports `app.csproj.user` with `app.csproj`, and a manifest such as
+        // `Directory.Packages.props` is restored by the projects beside it.
+        let beside = match files_in(self.dir, |name| {
+            (self.beside)(name.strip_suffix(".user").unwrap_or(name))
+        }) {
+            Ok(files) => files,
+            Err(unknown) => return Judged::Evidence(unknown),
+        };
+        let above = |name: &'static str| config_ancestors(self.dir).map(move |dir| dir.join(name));
+        let response = check_files(above("Directory.Build.rsp"), response_file);
+        if response != Evidence::Default {
+            return Judged::Evidence(response);
+        }
+        let properties = RefCell::new(Properties::default());
+        let asks_project = Cell::new(false);
+        let walk = |pass: Pass| {
+            let reader = Reader {
+                project: self.dir,
+                asks_project: &asks_project,
+                pass,
+                properties: &properties,
+                listings: self.listings,
+            };
+            let read = |path: &Path, content: &str| reader.project_file(path, content);
+            let imported = IMPORTED_BY_NAME.into_iter().flat_map(above);
+            Evidence::first(
+                self.manifests
+                    .iter()
+                    .map(|manifest| {
+                        follow::text(self.oracle, &manifest.path, &manifest.content, read)
+                    })
+                    .chain(
+                        beside
+                            .iter()
+                            .cloned()
+                            .chain(imported)
+                            .map(|path| follow::file(self.oracle, &path, read)),
+                    ),
+            )
+        };
+        let collected = walk(Pass::Collect);
+        let deferred = properties.borrow().deferred;
+        if !owned && collected != Evidence::Rerouted && (asks_project.get() || deferred) {
+            return Judged::PerProject;
+        }
+        if collected != Evidence::Default || !deferred {
+            return Judged::Evidence(collected);
+        }
+        let judged = walk(Pass::Judge);
+        if judged != Evidence::Default {
+            return Judged::Evidence(judged);
+        }
+        let properties = properties.borrow();
+        // A response file can assign any property on the command line.
+        let response = check_files(above("Directory.Build.rsp"), |content| {
+            let content = response_arguments(content);
+            unknown_if(properties.used.iter().any(|name| content.contains(name)))
+        });
+        Judged::Evidence(Evidence::first([properties.verdict(self.oracle), response]))
+    }
+}
+
+/// Whether `name` is a file `MSBuild` builds as a project, or the user file imported with one.
+fn is_built_file(name: &str) -> bool {
+    let name = name.strip_suffix(".user").unwrap_or(name);
+    Path::new(name).extension().is_some_and(|extension| {
+        let extension = extension.to_string_lossy().to_ascii_lowercase();
+        // Xcode's project file is not one.
+        extension.ends_with("proj") && extension != "pbxproj"
+    })
+}
+
+/// The files at or below each directory one evaluation has listed.
+#[derive(Default)]
+struct Listings(RefCell<HashMap<PathBuf, Listing>>);
+
+/// Every file of a directory tree, or why it cannot be told.
+type Listing = Result<Rc<[PathBuf]>, Evidence>;
+
+impl Listings {
+    /// The tree at `dir`, walked the first time it is asked for.
+    fn below(&self, dir: &Path) -> Listing {
+        let mut held = self.0.borrow_mut();
+        if let Some(listing) = held.get(dir) {
+            return listing.clone();
+        }
+        if held.len() >= MAX_LISTINGS {
+            return Err(Evidence::Unknown);
+        }
+        let listing = files_below(dir).map(Rc::from);
+        held.insert(dir.to_path_buf(), listing.clone());
+        listing
+    }
+}
+
+/// Every file at or below `dir`.
+fn files_below(dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
+    let limits = WalkLimits {
+        max_directories: MAX_DIRECTORIES,
+        max_entries_per_directory: MAX_LISTED_ENTRIES,
+    };
+    let mut walk = BoundedWalk::new(dir.to_path_buf(), (), limits, SymlinkPolicy::PassThrough);
+    let mut found = Vec::new();
+    while let Some(visit) = walk.next_directory() {
+        for entry in visit.entries {
+            match entry.kind {
+                EntryKind::Directory if entry.name == ".git" => {}
+                EntryKind::Directory => walk.descend(entry.path, ()),
+                EntryKind::Symlink if entry.path.is_dir() => walk.record_symlink(&entry.path),
+                _ => found.push(entry.path),
+            }
+        }
+    }
+    if walk.finish().is_empty() {
+        Ok(found)
+    } else {
+        Err(Evidence::Unknown)
+    }
+}
+
+fn name_of(file: &Path) -> Option<&str> {
+    file.file_name().and_then(|name| name.to_str())
+}
+
+/// The directories at or below `root` holding a project.
+fn project_directories(listings: &Listings, root: &Path) -> Result<BTreeSet<PathBuf>, Evidence> {
+    let found: BTreeSet<PathBuf> = listings
+        .below(root)?
+        .iter()
+        .filter(|file| name_of(file).is_some_and(is_built_file))
+        .filter_map(|file| file.parent().map(Path::to_path_buf))
+        .collect();
+    if found.len() <= MAX_PROJECTS {
+        Ok(found)
+    } else {
+        Err(Evidence::Unknown)
+    }
+}
+
+/// The restore properties, import hooks and tool paths set in the environment: every variable
+/// is an MSBuild property, whatever its case.
+fn environment(oracle: &RoutingOracle) -> Evidence {
+    let names = oracle.var_names("");
+    Evidence::first(names.iter().map(|name| {
+        if is_restore_property(name) {
+            Evidence::Rerouted
+        } else if is_hook(name) {
+            Evidence::Unknown
+        } else if is_tool_property(name) {
+            oracle.var(name).map_or_else(
+                |unknown| unknown,
+                |value| unknown_if(value.is_some_and(|value| moves_tools(name, &value))),
+            )
+        } else {
+            Evidence::Default
+        }
+    }))
+}
+
+impl Properties {
+    /// Records what the file at `path` assigns, as `late` when the second pass is the first to
+    /// read it.
+    fn record(&mut self, path: &Path, document: &Element, late: bool) {
+        if !late {
+            self.collected.insert(path.to_path_buf());
+        }
+        let assigned = assigned_elements(document)
+            .map(|element| (element.name.as_str(), element.text()))
+            // A task's output is not a written value.
+            .chain(
+                document
+                    .descendants()
+                    .filter_map(output_property)
+                    .map(|name| (name, "$")),
+            );
+        for (name, value) in assigned {
+            let name = name.to_ascii_lowercase();
+            if late {
+                self.late.insert(name);
+            } else {
+                self.assigned
+                    .entry(name)
+                    .or_default()
+                    .insert(value.to_string());
+            }
+        }
+    }
+
+    /// Whether every property an import's file name takes can only hold a plain file name.
+    fn verdict(&self, oracle: &RoutingOracle) -> Evidence {
+        let environment: HashSet<String> = oracle
+            .var_names("")
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let plain = |value: &String| {
+            !value.contains(EVALUATED) && !value.contains(['/', '\\']) && value != ".."
+        };
+        unknown_if(
+            self.used
+                .iter()
+                .filter(|name| !RESERVED_NAMES.contains(&name.as_str()))
+                .any(|name| {
+                    // Such a value can climb out of the judged files.
+                    PATH_SUFFIXES.iter().any(|end| name.ends_with(end))
+                        || environment.contains(name)
+                        || self.late.contains(name)
+                        || self
+                            .assigned
+                            .get(name)
+                            .is_some_and(|values| !values.iter().all(plain))
+                }),
+        )
+    }
 }
 
 /// Whether `name` is a C#, F# or Visual Basic project file.
@@ -83,61 +439,286 @@ fn is_project_file(name: &str) -> bool {
     })
 }
 
+fn is_hook(name: &str) -> bool {
+    IMPORT_HOOKS
+        .iter()
+        .any(|hook| name.eq_ignore_ascii_case(hook))
+        || HOOK_FAMILIES
+            .iter()
+            .any(|family| after_prefix(name, family).is_some())
+}
+
+/// What follows `prefix`, compared ignoring ASCII case.
+fn after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = text.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+fn is_tool_property(name: &str) -> bool {
+    TOOL_PATHS
+        .iter()
+        .chain(&OTHER_TOOL_PROPERTIES)
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 fn is_restore_property(name: &str) -> bool {
     RESTORE_PROPERTIES
         .iter()
         .any(|property| name.eq_ignore_ascii_case(property))
 }
 
-/// Command-line arguments every build below the file gets.
-fn response_file(content: &str) -> Evidence {
-    let content = content.to_ascii_lowercase();
-    if RESTORE_PROPERTIES
-        .iter()
-        .any(|property| content.contains(&property.to_ascii_lowercase()))
-    {
-        Evidence::Rerouted
-    } else {
-        Evidence::Default
-    }
+/// The lines of a response file holding arguments, lowercased: `MSBuild` skips a comment line.
+fn response_arguments(content: &str) -> String {
+    content
+        .split(['\n', '\r'])
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase()
 }
 
-fn project_file(project: &Path, path: &Path, content: &str) -> Findings {
-    // TODO(#2626): a property such as `DirectoryPackagesPropsPath` or
-    // `CustomBeforeMicrosoftCommonProps` imports a file that is not read.
-    let Some(document) = xml::parse(content) else {
-        return Findings {
-            own: Evidence::Unknown,
-            pulls: Vec::new(),
-        };
+/// Command-line arguments every build below the file gets: a restore property, an import hook,
+/// a tool path, or another response file.
+fn response_file(content: &str) -> Evidence {
+    let content = response_arguments(content);
+    let names = |known: &[&str]| {
+        known
+            .iter()
+            .any(|name| content.contains(&name.to_ascii_lowercase()))
     };
-    let own = document.descendants().map(|element| {
-        if is_restore_property(&element.name) {
-            Evidence::Rerouted
-        } else if moves_tools(element) {
-            Evidence::Unknown
-        } else {
-            Evidence::Default
-        }
-    });
-    Findings {
-        own: Evidence::first(own),
-        pulls: document
+    if names(&RESTORE_PROPERTIES) {
+        return Evidence::Rerouted;
+    }
+    let includes_another = content
+        .split_whitespace()
+        .any(|argument| argument.trim_start_matches(['"', '\'']).starts_with('@'));
+    unknown_if(
+        includes_another
+            || [
+                &IMPORT_HOOKS[..],
+                &HOOK_FAMILIES,
+                &TOOL_PATHS,
+                &OTHER_TOOL_PROPERTIES,
+            ]
+            .into_iter()
+            .any(names),
+    )
+}
+
+impl Reader<'_> {
+    fn project_file(&self, path: &Path, content: &str) -> Findings {
+        let Some(document) = xml::parse(content) else {
+            return Findings {
+                own: Evidence::Unknown,
+                pulls: Vec::new(),
+            };
+        };
+        self.assignments(path, &document);
+        let own = document.descendants().map(|element| {
+            if is_restore_property(&element.name) {
+                Evidence::Rerouted
+            } else {
+                unknown_if(
+                    moves_tools(&element.name, element.text())
+                        || output_property(element).is_some_and(is_hook),
+                )
+            }
+        });
+        let imports = document
             .descendants()
             .filter(|element| element.name == "Import")
-            .filter_map(|element| import(project, path, element))
-            .collect(),
+            .filter_map(|element| {
+                let written = element.attribute("Project")?;
+                // With `Sdk`, the path is read from the SDK's own directory.
+                if element.attribute("Sdk").is_some() {
+                    return (!stays_below(written)).then_some(Pull::Unread);
+                }
+                self.import(path, written, exists_guard(element, written))
+            });
+        // A hook's value is a file MSBuild imports.
+        let hooked = assigned_elements(&document)
+            .filter(|element| is_hook(&element.name) && !element.text().is_empty())
+            .filter_map(|element| self.import(path, element.text(), false));
+        Findings {
+            own: Evidence::first(own),
+            pulls: imports.chain(hooked).collect(),
+        }
+    }
+
+    /// Records the properties the file at `path` assigns.
+    fn assignments(&self, path: &Path, document: &Element) {
+        let mut properties = self.properties.borrow_mut();
+        let late = self.pass == Pass::Judge && !properties.collected.contains(path);
+        if self.pass == Pass::Collect || late {
+            properties.record(path, document, late);
+        }
+    }
+
+    /// The file an import of `written` in the file `from` pulls in, `None` for one that needs no
+    /// reading: a stock one of the toolset, a chained `Directory.*` file, judged by name, or a
+    /// missing file of an import `guarded` by that very file being there.
+    fn import(&self, from: &Path, written: &str, guarded: bool) -> Option<Pull> {
+        // MSBuild trims what it imports.
+        let written = written.trim();
+        if let Some(rest) = below_tool_path(written) {
+            return (!stays_below(rest)).then_some(Pull::Unread);
+        }
+        let from = from.parent()?;
+        if mentions(written, PROJECT_DIRECTORY) {
+            self.asks_project.set(true);
+        }
+        let (base, rest) = match expand(written, from, self.project) {
+            Expanded::Under(base, rest) => (base, rest),
+            Expanded::Found(file) => {
+                let by_name = file
+                    .file_name()
+                    .is_some_and(|name| IMPORTED_BY_NAME.iter().any(|known| name == *known));
+                let judged = file
+                    .parent()
+                    .is_some_and(|dir| self.project.starts_with(dir));
+                return (!(by_name && judged)).then(|| Pull::Local(vec![file]));
+            }
+            Expanded::Nothing => return None,
+            Expanded::Unknown => return Some(Pull::Unread),
+        };
+        let (dir, name) = rest.rsplit_once('/').unwrap_or(("", &rest));
+        if dir.contains(EVALUATED) {
+            return Some(Pull::Unread);
+        }
+        // A rest written as an absolute path replaces `base`.
+        let file = base.join(&rest);
+        if !name.contains(EVALUATED) {
+            if guarded && surely_missing(&file) {
+                return None;
+            }
+            // Where `Path.Combine` leads is no restored package.
+            if after_prefix(written, COMBINE).is_some() {
+                return Some(Pull::Local(vec![file]));
+            }
+            return Some(if into_a_package(&rest) {
+                Pull::Restored(file)
+            } else {
+                Pull::Local(vec![file])
+            });
+        }
+        let (Some(pattern), Some(dir)) = (FileName::parse(name), file.parent()) else {
+            return Some(Pull::Unread);
+        };
+        let mut properties = self.properties.borrow_mut();
+        if self.pass == Pass::Collect {
+            properties.deferred = true;
+            return None;
+        }
+        properties.used.extend(pattern.properties.iter().cloned());
+        let reserved = pattern
+            .properties
+            .iter()
+            .all(|name| RESERVED_NAMES.contains(&name.as_str()));
+        let found = if reserved {
+            files_in(dir, |name| pattern.matches(name))
+        } else if rest.starts_with("$(") && rest == written.replace('\\', "/") {
+            // Nothing is written before the property, which may hold a whole directory.
+            return Some(Pull::Unread);
+        } else {
+            // The toolset may set the property to a path, which then leads below `dir`.
+            self.listings.below(dir).map(|files| {
+                let matches = |file: &&PathBuf| {
+                    name_of(file).is_some_and(|name| {
+                        if file.parent() == Some(dir) {
+                            pattern.matches(name)
+                        } else {
+                            name.to_ascii_lowercase().ends_with(&pattern.suffix)
+                        }
+                    })
+                };
+                files.iter().filter(matches).cloned().collect()
+            })
+        };
+        match found {
+            Ok(files) if files.is_empty() && guarded && (dir.is_dir() || surely_missing(dir)) => {
+                None
+            }
+            // No match is an empty list of places, which cannot be judged.
+            Ok(files) => Some(Pull::Local(files)),
+            Err(_) => Some(Pull::Unread),
+        }
     }
 }
 
-/// Whether `element` points a tool path, whose imports are not read, somewhere else.
-fn moves_tools(element: &Element) -> bool {
-    let named = |name: &str| element.name.eq_ignore_ascii_case(name);
-    let value = element.text().trim();
-    if named("VisualStudioVersion") {
+/// Whether the `Condition` of the import is exactly that the imported file exists.
+fn exists_guard(element: &Element, written: &str) -> bool {
+    let argument = element
+        .attribute("Condition")
+        .and_then(|condition| after_prefix(condition.trim(), "Exists"))
+        .and_then(|call| call.trim().strip_prefix('('))
+        .and_then(|call| call.strip_suffix(')'))
+        .and_then(|call| call.trim().strip_prefix('\''))
+        .and_then(|call| call.strip_suffix('\''));
+    // Both are trimmed by MSBuild before they are used.
+    let written = written.trim();
+    // XML turns a line break written in an attribute into a space, which is not done here.
+    !written.contains(|c: char| c == '\'' || c.is_control())
+        && argument.is_some_and(|path| path.trim().replace('\\', "/") == written.replace('\\', "/"))
+}
+
+/// Whether nothing is at `path`, not even under another letter case on the way.
+fn surely_missing(path: &Path) -> bool {
+    let Some(path) = lexically_normalize(path) else {
+        return false;
+    };
+    if may_exist(&path) {
+        return false;
+    }
+    let mut missing = path.as_path();
+    while let Some(parent) = missing.parent() {
+        if may_exist(parent) {
+            let Some(name) = missing.file_name().and_then(std::ffi::OsStr::to_str) else {
+                return false;
+            };
+            let name = name.to_lowercase();
+            let (entries, gaps) = read_dir_bounded(parent, MAX_LISTED_ENTRIES).split(parent);
+            return gaps.is_empty()
+                && entries.iter().all(|entry| {
+                    entry
+                        .name
+                        .to_str()
+                        .is_some_and(|entry| entry.to_lowercase() != name)
+                });
+        }
+        missing = parent;
+    }
+    false
+}
+
+/// Whether `text` holds `property`, whatever its case.
+fn mentions(text: &str, property: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains(&property.to_ascii_lowercase())
+}
+
+/// The elements that assign a property.
+fn assigned_elements(document: &Element) -> impl Iterator<Item = &Element> {
+    document
+        .descendants()
+        .filter(|element| element.name == "PropertyGroup")
+        .flat_map(|group| &group.children)
+}
+
+/// The property a task's `<Output>` assigns.
+fn output_property(element: &Element) -> Option<&str> {
+    (element.name == "Output")
+        .then(|| element.attribute("PropertyName"))
+        .flatten()
+}
+
+/// Whether the property `name` set to `value` points a tool path, whose imports are not read,
+/// somewhere else.
+fn moves_tools(name: &str, value: &str) -> bool {
+    let value = value.trim();
+    if name.eq_ignore_ascii_case("VisualStudioVersion") {
         !value.chars().all(|c| c.is_ascii_digit() || c == '.')
     } else {
-        TOOL_PATHS.into_iter().any(named) && !below_tool_path(value).is_some_and(stays_below)
+        is_tool_property(name) && !below_tool_path(value).is_some_and(stays_below)
     }
 }
 
@@ -160,57 +741,214 @@ fn stays_below(rest: &str) -> bool {
         && !rest.replace('\\', "/").split('/').any(|part| part == "..")
 }
 
-/// The file an `<Import>` in the file `from` pulls in, `None` for one that needs no reading: a
-/// stock one of the toolset or an SDK, or a chained `Directory.*` file, which is judged by name.
-fn import(project: &Path, from: &Path, element: &Element) -> Option<Pull> {
-    let path = element.attribute("Project")?;
-    // With `Sdk`, the path is read from the SDK's own directory.
-    let below = if element.attribute("Sdk").is_some() {
-        Some(path)
-    } else {
-        below_tool_path(path)
+/// A path with what says where it starts evaluated.
+enum Expanded {
+    /// The rest of the path, with `/` separators, and the directory it is read from.
+    Under(PathBuf, String),
+    /// A function found the file itself.
+    Found(PathBuf),
+    /// A chaining import with no file above to chain to.
+    Nothing,
+    Unknown,
+}
+
+/// Evaluates the leading property or function of `path`, written in a file of the directory
+/// `from` for the project in `project`. Both are reserved, so nothing can give them another
+/// value.
+fn expand(path: &str, from: &Path, project: &Path) -> Expanded {
+    let under = |base: &Path, rest: &str| {
+        let rest = rest.replace('\\', "/");
+        Expanded::Under(base.to_path_buf(), rest.trim_start_matches('/').to_string())
     };
-    if let Some(rest) = below {
-        return (!stays_below(rest)).then_some(Pull::Unread);
+    // `$(MSBuildProjectDirectory)` has no trailing separator, unlike the file's directory.
+    let separated = |rest: &str| rest.is_empty() || rest.starts_with(['/', '\\']);
+    if let Some(rest) = after_prefix(path, THIS_DIRECTORY) {
+        return under(from, rest);
     }
-    if let Some(name) = chained(path) {
-        return chain(project, from, name);
+    if let Some(rest) = after_prefix(path, PROJECT_DIRECTORY) {
+        return if separated(rest) {
+            under(project, rest)
+        } else {
+            Expanded::Unknown
+        };
     }
-    let path = written_from_this_directory(path);
-    // Properties, items, escapes and wildcards are evaluated by MSBuild.
-    if path.contains(['$', '@', '%', '*', '?', ';']) {
-        return Some(Pull::Unread);
+    if after_prefix(path, COMBINE).is_some() {
+        return combine(path, from, project);
     }
-    let path = path.replace('\\', "/");
-    let beside = from.parent()?.join(&path);
-    Some(if into_a_package(&path) {
-        Pull::Restored(beside)
-    } else {
-        Pull::Local(vec![beside])
-    })
-}
-
-/// The `Directory.*` file of the documented chaining import, which takes the one above the
-/// directory of the importing file.
-fn chained(path: &str) -> Option<&'static str> {
-    let written: String = path
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| if c == '\\' { '/' } else { c })
-        .collect();
-    IMPORTED_BY_NAME.into_iter().find(|name| {
-        let chain = format!("$([MSBuild]::GetPathOfFileAbove('{name}','{THIS_DIRECTORY}../'))");
-        written.eq_ignore_ascii_case(&chain)
-    })
-}
-
-/// The file `name` found from above `from`. One above the project is judged by name already.
-fn chain(project: &Path, from: &Path, name: &str) -> Option<Pull> {
-    let found = config_ancestors(from.parent()?.parent()?)
+    let Some(call) = after_prefix(path, FUNCTION) else {
+        return Expanded::Under(from.to_path_buf(), path.replace('\\', "/"));
+    };
+    let Some((function, arguments, rest)) = split_call(call) else {
+        return Expanded::Unknown;
+    };
+    let (name, start) = match (function, arguments.as_slice()) {
+        (function, [start, name])
+            if function.eq_ignore_ascii_case("GetDirectoryNameOfFileAbove") =>
+        {
+            (*name, *start)
+        }
+        (function, [name]) if function.eq_ignore_ascii_case("GetPathOfFileAbove") => {
+            (*name, THIS_DIRECTORY)
+        }
+        (function, [name, start]) if function.eq_ignore_ascii_case("GetPathOfFileAbove") => {
+            (*name, *start)
+        }
+        _ => return Expanded::Unknown,
+    };
+    let start = [THIS_DIRECTORY, PROJECT_DIRECTORY]
+        .iter()
+        .find_map(|property| after_prefix(start, property).map(|rest| (*property, rest)))
+        .and_then(|(property, rest)| {
+            let base = if property == THIS_DIRECTORY {
+                from
+            } else {
+                project
+            };
+            let rest = rest.replace('\\', "/");
+            (!rest.contains(EVALUATED))
+                .then(|| lexically_normalize(&base.join(rest.trim_start_matches('/'))))
+                .flatten()
+        });
+    let Some(start) = start else {
+        return Expanded::Unknown;
+    };
+    if name.contains(EVALUATED) || name.contains(['/', '\\']) {
+        return Expanded::Unknown;
+    }
+    let found = config_ancestors(&start)
         .map(|dir| dir.join(name))
-        .find(|file| may_exist(file))?;
-    let judged = found.parent().is_some_and(|dir| project.starts_with(dir));
-    (!judged).then(|| Pull::Local(vec![found]))
+        .find(|file| may_exist(file));
+    let file_itself = function.eq_ignore_ascii_case("GetPathOfFileAbove");
+    match found {
+        Some(file) if file_itself && rest.is_empty() => Expanded::Found(file),
+        Some(file) if !file_itself && separated(rest) && !rest.is_empty() => file
+            .parent()
+            .map_or(Expanded::Unknown, |dir| under(dir, rest)),
+        None if file_itself
+            && rest.is_empty()
+            && IMPORTED_BY_NAME
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known)) =>
+        {
+            Expanded::Nothing
+        }
+        _ => Expanded::Unknown,
+    }
+}
+
+/// Evaluates a whole path that is `Path.Combine` of a reserved directory and written-out
+/// relative parts.
+fn combine(path: &str, from: &Path, project: &Path) -> Expanded {
+    let parts = after_prefix(path, COMBINE)
+        .and_then(|call| call.strip_suffix("))"))
+        .and_then(|call| {
+            call.split(',')
+                .map(|argument| literal(argument.trim()))
+                .collect::<Option<Vec<_>>>()
+        });
+    let Some((start, parts)) = parts.as_deref().and_then(<[_]>::split_first) else {
+        return Expanded::Unknown;
+    };
+    let base = if start.eq_ignore_ascii_case(THIS_DIRECTORY) {
+        from
+    } else if start.eq_ignore_ascii_case(PROJECT_DIRECTORY) {
+        project
+    } else {
+        return Expanded::Unknown;
+    };
+    // A rooted part replaces those before it.
+    let unclear = |part: &&str| {
+        part.is_empty()
+            || part.starts_with(['/', '\\'])
+            || part.contains(EVALUATED)
+            || part.contains([':', '(', ')'])
+    };
+    if parts.is_empty() || parts.iter().any(unclear) {
+        return Expanded::Unknown;
+    }
+    Expanded::Under(base.to_path_buf(), parts.join("/").replace('\\', "/"))
+}
+
+/// A function argument without the quotes around it, `None` when they are not a plain pair.
+fn literal(argument: &str) -> Option<&str> {
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let inner = QUOTES
+        .iter()
+        .find_map(|quote| argument.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(argument);
+    (!inner.contains(QUOTES)).then_some(inner)
+}
+
+/// The name, unquoted arguments and what follows of `Name(a, b))rest`.
+fn split_call(call: &str) -> Option<(&str, Vec<&str>, &str)> {
+    let (function, tail) = call.split_once('(')?;
+    let mut depth = 0_usize;
+    let mut from = 0;
+    let mut arguments = Vec::new();
+    for (at, c) in tail.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ',' if depth == 0 => {
+                let argument = tail.get(from..at)?.trim();
+                arguments.push(argument.trim_matches(['\'', '"', '`']));
+                from = at + 1;
+                if c == ')' {
+                    let rest = tail.get(from..)?.trim_start().strip_prefix(')')?;
+                    return Some((function.trim(), arguments, rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A file name that takes properties, as far as it is written out.
+struct FileName {
+    /// Lowercased.
+    prefix: String,
+    /// Lowercased.
+    suffix: String,
+    /// Lowercased.
+    properties: Vec<String>,
+}
+
+impl FileName {
+    /// `None` unless `name` is literal text around simple `$(Property)` references, with some
+    /// of it written at an end.
+    fn parse(name: &str) -> Option<Self> {
+        let (prefix, mut rest) = name.split_once("$(")?;
+        let mut properties = Vec::new();
+        let suffix = loop {
+            let (property, tail) = rest.split_once(')')?;
+            if property.is_empty()
+                || !property
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            properties.push(property.to_ascii_lowercase());
+            match tail.split_once("$(") {
+                Some((between, next)) if !between.contains(EVALUATED) => rest = next,
+                Some(_) => return None,
+                None => break tail,
+            }
+        };
+        let written = !(prefix.is_empty() && suffix.is_empty());
+        (written && !prefix.contains(EVALUATED) && !suffix.contains(EVALUATED)).then(|| Self {
+            prefix: prefix.to_ascii_lowercase(),
+            suffix: suffix.to_ascii_lowercase(),
+            properties,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        name.strip_prefix(&self.prefix)
+            .is_some_and(|rest| rest.ends_with(&self.suffix))
+    }
 }
 
 /// Whether the written path leads into a restored package, which may not be there yet.
@@ -219,24 +957,20 @@ fn into_a_package(path: &str) -> bool {
     after.next().is_some() && after.all(|part| part != "..")
 }
 
-/// `path` without a leading `$(MSBuildThisFileDirectory)`, which a relative path says already:
-/// the property is reserved, so nothing can give it another value. A path starting with it is
-/// therefore written out, not computed.
-fn written_from_this_directory(path: &str) -> &str {
-    match path.split_at_checked(THIS_DIRECTORY.len()) {
-        Some((start, rest)) if start.eq_ignore_ascii_case(THIS_DIRECTORY) => {
-            rest.trim_start_matches(['/', '\\'])
-        }
-        _ => path,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn read(file: &str) -> Findings {
-        project_file(Path::new("/w/src"), Path::new("/w/src/app.csproj"), file)
+        let properties = RefCell::default();
+        let reader = Reader {
+            project: Path::new("/w/src"),
+            asks_project: &Cell::new(false),
+            pass: Pass::Judge,
+            properties: &properties,
+            listings: &Listings::default(),
+        };
+        reader.project_file(Path::new("/w/src/app.csproj"), file)
     }
 
     fn pulls(path: &str) -> Vec<Pull> {
@@ -274,6 +1008,12 @@ mod tests {
             pulls(r"..\packages\Lib.1.0\build\Lib.targets"),
             [Pull::Restored(
                 "/w/src/../packages/Lib.1.0/build/Lib.targets".into()
+            )]
+        );
+        assert_eq!(
+            pulls(r"$(MSBuildThisFileDirectory)packages\Lib.1.0\build\Lib.targets"),
+            [Pull::Restored(
+                "/w/src/packages/Lib.1.0/build/Lib.targets".into()
             )]
         );
         let sdk = r#"<Project><Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk"/></Project>"#;

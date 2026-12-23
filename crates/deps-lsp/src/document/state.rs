@@ -10,6 +10,7 @@ use deps_core::lockfile::LockFileCache;
 use deps_core::lsp_helpers::InteractiveFetchGate;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::RegistryAccessPolicy;
+use deps_core::operator_routing::{OperatorNotice, OperatorRoutes};
 use deps_core::osv::{OsvClient, VulnerabilityMap};
 use deps_core::policy_config::{
     AtomicToggle, CachePersistence, GossipChecks, GradleRemoteScriptsSetting, NativeCooldownMode,
@@ -20,6 +21,8 @@ use deps_core::{
     GossipFindings, LicensePolicy, NormalizedName, ParseResult, ParsedManifest,
     ResolvedCandidatesMap, ResolvedVersionsMap, TyposquatSignal,
 };
+#[cfg(not(test))]
+use deps_engine::routing::OperatorConfig;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1451,6 +1454,9 @@ pub struct ServerState {
     /// `Backend::initialize`/`did_change_configuration` updating this value here takes effect
     /// on every parse from then on, with no need to reconstruct either ecosystem.
     pub registry_policy: Arc<RegistryAccessPolicy>,
+    /// The operator's package manager settings the parsers judge the public registry by, and
+    /// the notices of what they kept from it (#2614).
+    operator_routes: OperatorRoutes,
     /// The process-wide private-registry allowlist, guarded-egress opt-in and system proxy read
     /// at construction; immutable, and the only way `registries.workspace_registries = "all"`
     /// reaches a private host.
@@ -1690,13 +1696,45 @@ fn matching_watch_effect<'a>(
     combined
 }
 
+/// The settings of the user running the server, which its parsers judge the public registry by.
+#[cfg(not(test))]
+fn process_operator_routes() -> OperatorRoutes {
+    OperatorRoutes::new(Arc::new(OperatorConfig::new(
+        deps_core::config_trust::OperatorPath::home(),
+        Arc::new(deps_core::net_policy::ProcessEnv),
+    )))
+}
+
+/// Unit tests must not be judged by the settings of the machine they run on.
+#[cfg(test)]
+fn process_operator_routes() -> OperatorRoutes {
+    OperatorRoutes::default()
+}
+
 impl ServerState {
     /// Creates a new server state with default configuration, reading the registry environment
     /// (private-registry allowlist, guarded-egress opt-in, system proxy) from the process once.
     ///
     /// In this crate's unit-test builds the registry cache is memory-only.
     pub fn new() -> Self {
-        Self::from_env_source(&deps_core::net_policy::ProcessEnv).detach_user_cache_in_tests()
+        let source = deps_core::net_policy::ProcessEnv;
+        Self::with_registry_environment(
+            deps_core::net_policy::RegistryEnvironment::read(&source),
+            PersistenceTarget::from_config(CachePersistence::default(), &source),
+            process_operator_routes(),
+        )
+        .detach_user_cache_in_tests()
+    }
+
+    /// A state judged by `routes`, for tests of what the operator's settings report.
+    #[cfg(test)]
+    pub(crate) fn with_operator_routes(routes: OperatorRoutes) -> Self {
+        let source = deps_core::net_policy::MapEnv::new();
+        Self::with_registry_environment(
+            deps_core::net_policy::RegistryEnvironment::read(&source),
+            PersistenceTarget::Memory,
+            routes,
+        )
     }
 
     #[cfg(test)]
@@ -1718,11 +1756,12 @@ impl ServerState {
     /// configuration and without disk I/O here.
     ///
     /// The test seam for a state with a specific allowlist or egress, since tests must not
-    /// mutate the process environment.
+    /// mutate the process environment. The operator's package manager settings are not read.
     pub fn from_env_source(source: &impl deps_core::net_policy::EnvSource) -> Self {
         Self::with_registry_environment(
             deps_core::net_policy::RegistryEnvironment::read(source),
             PersistenceTarget::from_config(CachePersistence::default(), source),
+            OperatorRoutes::default(),
         )
     }
 
@@ -1735,6 +1774,7 @@ impl ServerState {
     fn with_registry_environment(
         registry_environment: deps_core::net_policy::RegistryEnvironment,
         persistence: PersistenceTarget,
+        operator_routes: OperatorRoutes,
     ) -> Self {
         // `EcosystemRuntime::from_policy` (issue #1058 T009) replaces this constructor's own
         // hand-built `EcosystemRuntime::new(...)` call; `PolicyConfig::default()` reproduces
@@ -1770,7 +1810,9 @@ impl ServerState {
         // classification-time `composer.lock` read (#1212 impl-critic follow-up), so it hits
         // the same mtime-keyed cache `load_resolved_versions` already reads instead of parsing
         // the file independently on every reparse.
-        let runtime = runtime.with_lockfile_cache(Arc::clone(&lockfile_cache));
+        let runtime = runtime
+            .with_lockfile_cache(Arc::clone(&lockfile_cache))
+            .with_operator_routing(operator_routes.clone());
         let workspace_registry_ecosystems =
             crate::register_ecosystems(&ecosystem_registry, Arc::clone(&cache), &runtime);
 
@@ -1793,6 +1835,7 @@ impl ServerState {
             lockfile_cache,
             ecosystem_registry,
             registry_policy,
+            operator_routes,
             registry_environment,
             registries_effect: std::sync::Mutex::new(
                 deps_core::policy_config::WorkspaceRegistriesEffect::AsConfigured,
@@ -2276,6 +2319,11 @@ impl ServerState {
     /// The startup notice for a system proxy that workspace-declared registries bypass.
     pub(crate) fn take_egress_notice(&self) -> Option<deps_core::net_policy::EgressNotice> {
         self.registry_policy.take_egress_notice()
+    }
+
+    /// The operator settings not yet reported as keeping packages from a public registry.
+    pub(crate) fn take_operator_notices(&self) -> Vec<OperatorNotice> {
+        self.operator_routes.take_notices()
     }
 
     /// Records the latest resolved effect and returns it only when it differs from the

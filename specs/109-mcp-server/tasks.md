@@ -191,6 +191,16 @@ WP1 and WP2 can run in parallel.
 
 ---
 
+## Delta 2026-12-23
+
+See [[109-mcp-server/changes/archive/2026-12-23-routing-batch|delta]].
+
+- [x] T012: operator routing in parsers, `deps-cli`, `deps-lsp` and `check_manifest` (FR-019, FR-020; #2614)
+- [x] T013: `resolve_latest` `path` (FR-010; #2617)
+- [x] T014: Go `coverage_notices` and known published spellings (FR-019; #2619, #2620)
+
+---
+
 ## Implementation Notes
 
 Not developer tasks: CHANGELOG (team lead), book and README including `crates/deps-mcp/README.md` (tech-writer), live test and testing playbook (live-tester).

@@ -25,3 +25,5 @@ mod library_docs;
 mod nuget_latest;
 #[cfg(feature = "test-util")]
 mod routing_batch;
+#[cfg(feature = "test-util")]
+mod routing_holdout;

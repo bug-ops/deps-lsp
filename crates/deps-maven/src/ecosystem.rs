@@ -41,6 +41,7 @@ use tower_lsp_server::ls_types::{CompletionTextEdit, TextEdit};
 pub struct MavenEcosystem {
     registry: Arc<MavenCentralRegistry>,
     formatter: MavenFormatter,
+    operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
 impl MavenEcosystem {
@@ -49,7 +50,19 @@ impl MavenEcosystem {
         Self {
             registry: Arc::new(MavenCentralRegistry::new(cache)),
             formatter: MavenFormatter,
+            operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
+    }
+
+    /// Keeps packages the operator's settings reroute away from the public registry: parsed
+    /// registry dependencies become unresolved when `routes` says so (#2614).
+    #[must_use]
+    pub fn with_operator_routing(
+        mut self,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    ) -> Self {
+        self.operator_routes = routes;
+        self
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -393,7 +406,15 @@ impl TypedEcosystem for MavenEcosystem {
         content: &'a str,
         uri: &'a Url,
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<MavenParseResult>> {
-        Box::pin(async move { crate::parser::parse_pom_xml(content, uri) })
+        Box::pin(async move {
+            let mut result = crate::parser::parse_pom_xml(content, uri)?;
+            self.operator_routes.apply(
+                deps_core::EcosystemId::Maven,
+                uri,
+                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+            );
+            Ok(result)
+        })
     }
 
     /// This is a full override, not the shared [`TypedEcosystem::completions`] default

@@ -3,6 +3,7 @@
 
 #![expect(clippy::indexing_slicing, reason = "test code indexes JSON values")]
 
+use std::assert_matches;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
@@ -281,8 +282,9 @@ fn resolve_latest_path_applies_the_routing_below_the_workspace_root() {
         "ecosystem_mismatch"
     );
     let outside = resolve(&mut server, at("../package.json")).kind();
-    assert!(
-        matches!(outside.as_str(), "outside_workspace" | "not_found"),
+    assert_matches!(
+        outside.as_str(),
+        "outside_workspace" | "not_found",
         "{outside}"
     );
     assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());

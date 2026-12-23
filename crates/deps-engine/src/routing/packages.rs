@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use deps_core::fs_probe::config_ancestors;
+use deps_core::operator_routing::OperatorSetting;
 use serde_json::Value;
 
 #[cfg(feature = "nuget")]
 use super::msbuild;
 use super::{
-    ConfigFile, Evidence, Project, RoutingOracle, check_files, is_public_url, read_config,
+    ConfigFile, Evidence, Finding, Project, RoutingOracle, check_files, finding, is_public_url,
+    read_config, unknown_if, variable, verdict,
 };
 
 const RUBYGEMS: [&str; 2] = ["https://rubygems.org", "https://www.rubygems.org"];
@@ -19,39 +21,83 @@ const PACKAGIST: [&str; 2] = ["https://repo.packagist.org", "https://packagist.o
 const MIRROR_PREFIX: &str = "BUNDLE_MIRROR__";
 
 pub(super) fn bundler(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
-    let environment =
-        oracle
-            .var_names(MIRROR_PREFIX)
-            .into_iter()
-            .map(|name| match oracle.var(&name) {
-                Ok(mirror) => Evidence::rerouted_if(
-                    mirror.is_some_and(|mirror| !is_public_url(&mirror, &RUBYGEMS)),
-                ),
-                Err(unknown) => unknown,
-            });
+    // Another Gemfile is read only when no manifest was named.
+    let elsewhere = || {
+        if project.manifest_named {
+            Evidence::Default
+        } else {
+            other_gemfile(oracle, &project.dir)
+        }
+    };
     let gemfiles = project.manifests.iter().map(|m| gemfile(&m.content));
     Evidence::first(
-        environment
-            .chain(std::iter::once_with(|| {
-                named_manifest(oracle, "BUNDLE_GEMFILE", gemfile)
-            }))
-            .chain(std::iter::once_with(|| {
-                bundle_configs(oracle, &project.dir)
-                    .map_or_else(|unknown| unknown, |files| check_files(files, bundle_config))
-            }))
+        std::iter::once_with(|| verdict(bundler_operator(oracle, Some(&project.dir))))
+            .chain(std::iter::once_with(elsewhere))
             .chain(gemfiles),
     )
 }
 
-fn bundle_configs(oracle: &RoutingOracle, dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
-    let mut files: Vec<PathBuf> = config_ancestors(dir)
+/// The operator's mirrors, in the environment and in `.bundle/config` files.
+pub(super) fn bundler_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
+    let mirrors = oracle
+        .var_names(MIRROR_PREFIX)
+        .into_iter()
+        .find_map(|name| {
+            let evidence = oracle.var(&name).map_or_else(
+                |unknown| unknown,
+                |mirror| {
+                    Evidence::rerouted_if(
+                        mirror.is_some_and(|mirror| !is_public_url(&mirror, &RUBYGEMS)),
+                    )
+                },
+            );
+            finding(OperatorSetting::BundleMirrorVariable, evidence)
+        });
+    mirrors.or_else(|| {
+        let evidence = bundle_configs(oracle, dir)
+            .map_or_else(|unknown| unknown, |files| check_files(files, bundle_config));
+        finding(OperatorSetting::BundleConfig, evidence)
+    })
+}
+
+/// The Gemfile `BUNDLE_GEMFILE` names, as a variable or in a `.bundle/config`.
+fn other_gemfile(oracle: &RoutingOracle, dir: &Path) -> Evidence {
+    let configured = |content: &str| {
+        unknown_if(
+            content
+                .lines()
+                .any(|line| line.trim().starts_with("BUNDLE_GEMFILE:")),
+        )
+    };
+    Evidence::first(
+        std::iter::once_with(|| named_manifest(oracle, "BUNDLE_GEMFILE", gemfile)).chain(
+            std::iter::once_with(|| {
+                bundle_configs(oracle, Some(dir))
+                    .map_or_else(|unknown| unknown, |files| check_files(files, configured))
+            }),
+        ),
+    )
+}
+
+fn bundle_configs(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
+    let mut files: Vec<PathBuf> = dir
+        .into_iter()
+        .flat_map(config_ancestors)
         .map(|dir| dir.join(".bundle").join("config"))
         .collect();
-    files.extend(
-        oracle
-            .var_path("BUNDLE_APP_CONFIG")?
-            .map(|dir| dir.join("config")),
-    );
+    // Bundler expands a `~`, and reads a relative path from the project.
+    if let Some(app) = oracle.var("BUNDLE_APP_CONFIG")? {
+        let app = match app.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => oracle
+                .home()
+                .map(|home| home.join(rest.trim_start_matches(['/', '\\']))),
+            // Another user's home.
+            Some(_) => None,
+            None if Path::new(&app).is_absolute() => Some(PathBuf::from(app)),
+            None => dir.map(|dir| dir.join(app)),
+        };
+        files.push(app.ok_or(Evidence::Unknown)?.join("config"));
+    }
     files.extend(
         oracle
             .var_path("BUNDLE_USER_HOME")?
@@ -76,13 +122,6 @@ fn named_manifest(oracle: &RoutingOracle, name: &str, check: fn(&str) -> Evidenc
 
 /// A `.bundle/config`: YAML lines such as `BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/: "url"`.
 fn bundle_config(content: &str) -> Evidence {
-    // Another Gemfile, which is not read.
-    if content
-        .lines()
-        .any(|line| line.trim().starts_with("BUNDLE_GEMFILE:"))
-    {
-        return Evidence::Unknown;
-    }
     let mirrored = content.lines().any(|line| {
         let line = line.trim().trim_start_matches(['"', '\'']);
         line.starts_with(MIRROR_PREFIX)
@@ -133,6 +172,10 @@ fn statement(statement: &str) -> Evidence {
     }
 }
 
+pub(super) fn dart_operator(oracle: &RoutingOracle) -> Finding {
+    finding(variable("PUB_HOSTED_URL"), dart(oracle))
+}
+
 pub(super) fn dart(oracle: &RoutingOracle) -> Evidence {
     match oracle.var("PUB_HOSTED_URL") {
         Ok(url) => Evidence::rerouted_if(url.is_some_and(|url| !is_public_url(&url, &PUB_DEV))),
@@ -142,11 +185,17 @@ pub(super) fn dart(oracle: &RoutingOracle) -> Evidence {
 
 pub(super) fn composer(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     let manifests = project.manifests.iter().map(|m| repositories(&m.content));
-    let named = std::iter::once_with(|| named_manifest(oracle, "COMPOSER", repositories));
-    Evidence::first(manifests.chain(named).chain(std::iter::once_with(|| {
-        composer_configs(oracle)
-            .map_or_else(|unknown| unknown, |files| check_files(files, repositories))
-    })))
+    Evidence::first(manifests.chain(std::iter::once_with(|| verdict(composer_operator(oracle)))))
+}
+
+/// The manifest `COMPOSER` names, and the operator's global `config.json`.
+pub(super) fn composer_operator(oracle: &RoutingOracle) -> Finding {
+    let named = named_manifest(oracle, "COMPOSER", repositories);
+    finding(variable("COMPOSER"), named).or_else(|| {
+        let evidence = composer_configs(oracle)
+            .map_or_else(|unknown| unknown, |files| check_files(files, repositories));
+        finding(OperatorSetting::ComposerConfig, evidence)
+    })
 }
 
 /// `config.json` of `COMPOSER_HOME` and of its per-system defaults.

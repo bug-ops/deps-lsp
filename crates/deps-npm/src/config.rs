@@ -227,7 +227,8 @@ impl NpmConfig {
     ///
     /// - FR-004 > FR-003: a matching `@scope:registry=` entry — valid or not — wins outright
     ///   over the top-level `registry=` override for that dependency.
-    /// - FR-005: no matching entry at all -> [`DependencySource::Registry`] (public default).
+    /// - FR-005: no matching entry at all -> [`DependencySource::Registry`] (public default),
+    ///   or [`DependencySource::UnresolvedRepository`] while [`Self::is_undetermined`].
     /// - FR-006/FR-007/FR-008: a matching entry that is present but invalid, unexpandable, or
     ///   policy-blocked -> [`DependencySource::CustomRegistry`] — never a silent fall back to
     ///   [`DependencySource::Registry`] (the #248 regression class this closes for npm).
@@ -243,19 +244,25 @@ impl NpmConfig {
         &self,
         package_name: &PackageName,
     ) -> (DependencySource, Option<NpmRegistryEntry>) {
-        if let Some(scope) = scope_of(package_name.as_str())
+        let route = if let Some(scope) = scope_of(package_name.as_str())
             && let Some(result) = self.scoped_registries.get(scope)
         {
-            return route_from_result(result, NpmRegistryEntry::Scope);
+            route_from_result(result, NpmRegistryEntry::Scope)
+        } else {
+            match &self.registry {
+                Some(result) => route_from_result(result, NpmRegistryEntry::TopLevel),
+                None => (DependencySource::Registry, None),
+            }
+        };
+        // An unread file may name another registry, so the public one is not assumed.
+        if self.undetermined && route.0 == DependencySource::Registry {
+            return (DependencySource::UnresolvedRepository, None);
         }
-        match &self.registry {
-            Some(result) => route_from_result(result, NpmRegistryEntry::TopLevel),
-            None => (DependencySource::Registry, None),
-        }
+        route
     }
 
     /// Whether a file or variable that could declare a route was there but could not be read, so
-    /// [`Self::resolve_source_for`] answering the public registry proves nothing.
+    /// [`Self::resolve_source_for`] never answers the public registry.
     ///
     /// # Examples
     ///

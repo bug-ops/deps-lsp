@@ -63,8 +63,9 @@ With [`DEPS_OSV_BASE_URL`](../cli.md#deps_osv_base_url) set, the list is read fr
 not downgraded: `deps-cli` and `deps-mcp` print a warning when they exit, and an advisory filed under another
 letter case can be missed for a `+incompatible` module.
 
-> **Note:** a module that the Go vulnerability database does not list is queried only as written
-> (plus the lowercase `github.com` spelling). Write module paths as the module declares them.
+> **Note:** a module that the Go vulnerability database does not list is queried as written, plus the
+> lowercase `github.com` spelling and a few known published spellings built into `deps-lsp`. Write
+> module paths as the module declares them.
 
 ## `replace` and `exclude`: Which Version Is Checked
 
@@ -190,6 +191,9 @@ require instead:
 ```text
 the target version declares its module path as <declared>, not <required>: require <declared> instead
 ```
+
+The editor applies the same rule once it has read a version's `go.mod`: it stops offering that
+version as an update, and a diagnostic that recommends it adds `it declares module path <declared>`.
 
 If the target's `go.mod` cannot be read, the check is inconclusive and `deps-cli` warns that a
 target may be written unchecked.

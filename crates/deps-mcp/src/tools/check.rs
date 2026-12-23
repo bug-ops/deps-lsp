@@ -1,6 +1,7 @@
 //! `check_manifest`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use deps_cli::analyze::{ManifestLocation, UnsavedManifest};
@@ -11,11 +12,14 @@ use deps_cli::report::{
 };
 use deps_core::deps_dev::ProvenanceStatus;
 use deps_core::lsp_helpers::LatestSatisfying;
-use deps_core::{Ecosystem, EcosystemId};
+use deps_core::operator_routing::OperatorRoute;
+use deps_core::osv::observe_go_index_gap;
+use deps_core::parser::DependencySource;
+use deps_core::{Ecosystem, EcosystemId, parse_manifest_blocking};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{EcosystemParam, identity_name, unknown_ecosystem};
+use super::{CoverageNotice, EcosystemParam, identity_name, unknown_ecosystem};
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
 use crate::workspace::{VirtualPath, hint_path, load_manifest, too_large};
@@ -54,6 +58,8 @@ pub(crate) struct Output {
     /// Number of findings per category.
     summary: BTreeMap<FindingCategory, usize>,
     coverage: Coverage,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    coverage_notices: Vec<CoverageNotice>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -258,6 +264,15 @@ struct Coverage {
 }
 
 pub(crate) async fn check(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
+    let (output, gap) = observe_go_index_gap(Box::pin(analyze(state, input))).await;
+    let mut output = output?;
+    output
+        .coverage_notices
+        .extend(gap.map(CoverageNotice::from));
+    Ok(output)
+}
+
+async fn analyze(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     match input.source {
         Source::Path { path } => {
             let shared = Arc::clone(state);
@@ -266,14 +281,21 @@ pub(crate) async fn check(state: &Arc<State>, input: Input) -> Result<Output, Fa
             })
             .await
             .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))??;
-            inspect(
+            let mut output = inspect(
                 state,
                 &loaded.ecosystem,
                 ManifestLocation::File(&loaded.uri_path),
                 &loaded.display,
                 &loaded.content,
             )
-            .await
+            .await?;
+            let uri = url::Url::from_file_path(&loaded.uri_path).map_err(|()| unparsed())?;
+            let project = loaded.uri_path.parent().map(PathBuf::from);
+            let manifest = (&loaded.ecosystem, &uri, loaded.content.as_str());
+            output
+                .coverage_notices
+                .extend(operator_notice(state, manifest, project).await?);
+            Ok(output)
         }
         Source::Text {
             text,
@@ -306,16 +328,51 @@ pub(crate) async fn check(state: &Arc<State>, input: Input) -> Result<Output, Fa
             let display = std::path::PathBuf::from(virtual_path.raw());
             let unsaved = UnsavedManifest::new(virtual_path.uri().clone(), display.clone())
                 .ok_or_else(|| Failure::invalid_input("virtual_path does not name unsaved text"))?;
-            inspect(
+            let mut output = inspect(
                 state,
                 &routed,
                 ManifestLocation::Unsaved(&unsaved),
                 &display,
                 &text,
             )
-            .await
+            .await?;
+            let manifest = (&routed, virtual_path.uri(), text.as_str());
+            output
+                .coverage_notices
+                .extend(operator_notice(state, manifest, None).await?);
+            Ok(output)
         }
     }
+}
+
+fn unparsed() -> Failure {
+    Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed")
+}
+
+/// The notice that an operator setting kept dependencies of the manifest off public registries.
+///
+/// `project` is the manifest's directory, or `None` for unsaved text.
+async fn operator_notice(
+    state: &State,
+    (ecosystem, uri, content): (&Arc<dyn Ecosystem>, &url::Url, &str),
+    project: Option<PathBuf>,
+) -> Result<Option<CoverageNotice>, Failure> {
+    let routes = state.handles.operator_routes().clone();
+    let id = ecosystem.ecosystem_id();
+    let route = tokio::task::spawn_blocking(move || routes.judge(id, project.as_deref()))
+        .await
+        .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))?;
+    let OperatorRoute::NotPublic(setting) = route else {
+        return Ok(None);
+    };
+    let parsed = parse_manifest_blocking(ecosystem, content, uri)
+        .await
+        .map_err(|_| unparsed())?;
+    let kept = parsed
+        .dependencies()
+        .iter()
+        .any(|dependency| dependency.source() == DependencySource::UnresolvedRepository);
+    Ok(kept.then_some(CoverageNotice::OperatorRouting { setting }))
 }
 
 async fn inspect(
@@ -336,7 +393,7 @@ async fn inspect(
     .await
     .map_err(|error| {
         tracing::debug!(%error, "manifest analysis failed");
-        Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed")
+        unparsed()
     })?;
     Ok(output(state, ecosystem.ecosystem_id(), display, inspection))
 }
@@ -403,6 +460,7 @@ fn output(
             .map(|(category, count)| (category.into(), count))
             .collect(),
         coverage,
+        coverage_notices: Vec::new(),
     }
 }
 

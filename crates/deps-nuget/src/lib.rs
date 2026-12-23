@@ -38,7 +38,7 @@ pub use parser::{
     NuGetParseResult, parse_directory_packages_props, parse_packages_config, parse_project_file,
 };
 pub use registry::{
-    DEFAULT_REGISTRY_BASES, IndexedRelease, NuGetRegistry, RegistrationFiles, ReleaseStatus,
-    VersionFiles, package_url,
+    DEFAULT_REGISTRY_BASES, IndexedRelease, NuGetRegistry, Registration, RegistrationFiles,
+    ReleaseStatus, VersionFiles, package_url,
 };
 pub use types::{NuGetDependency, NuGetVersion, PackageInfo};
