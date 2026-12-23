@@ -40,7 +40,7 @@ async fn operator_index(server: &mut ServerGuard) -> Mock {
         )
         .with_header("content-type", "text/html")
         .with_body(PAGE)
-        .expect_at_least(0)
+        .expect_at_least(1)
         .create_async()
         .await
 }
