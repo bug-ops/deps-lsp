@@ -5,11 +5,11 @@ use deps_core::lsp_helpers::{
     AheadProof, BoundedVersionReq, BranchEvidence, CandidateTagSource, CommentCheck, CommentSlot,
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNaming, PackageNaming, PackageRendering, PartialTagPolicy,
-    PathHistory, PathQuestion, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
-    RequirementStatus, ShaPinComment, ShaPinLookup, ShaPinTail, SourcePolicy, TagIndex,
-    compare_tags, git_candidate_tag_source, git_commit_rewrite, git_tag_replacement,
-    requirement_contains_template_placeholder, resolve_git_pin, sha_pin_rewrite,
-    tag_pin_is_up_to_date, warn_rejected_value,
+    PathHistory, PathQuestion, PinResolution, ProbeRef, ProbeStores, RecognisedRequirement,
+    RequirementResolution, RequirementStatus, ShaPinComment, ShaPinLookup, ShaPinTail,
+    SourcePolicy, TagIndex, compare_tags, git_candidate_tag_source, git_commit_rewrite,
+    git_tag_replacement, requirement_contains_template_placeholder, resolve_git_pin,
+    sha_pin_rewrite, tag_pin_is_up_to_date, warn_rejected_value,
 };
 use deps_core::parser::DependencySource;
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName};
@@ -503,6 +503,11 @@ impl PackageRendering for GitlabCiFormatter {
 }
 
 impl RequirementResolution for GitlabCiFormatter {
+    /// A commit, tag or branch name.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        deps_core::lsp_helpers::is_git_ref_name(requirement.as_str().trim())
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_version_word(requirement.as_str())
     }
@@ -594,8 +599,9 @@ impl DependencyFormatter for GitlabCiFormatter {
         &self,
         gl_dep: &GitlabCiDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         match &gl_dep.pin {
             Some(PinStyle::Partial | PinStyle::Latest | PinStyle::Branch) => current.to_string(),
             Some(PinStyle::Sha { tail, .. }) => self
@@ -845,6 +851,7 @@ mod tests {
     use deps_core::lsp_helpers::{DependencyGate, RequirementGate};
     use deps_core::lsp_helpers::{ResolvedPin, SiblingScope};
     use deps_core::position::{Position, Range};
+    use deps_core::test_util::recognised;
     use std::assert_matches;
 
     fn formatter() -> GitlabCiFormatter {
@@ -1712,11 +1719,19 @@ mod tests {
 
         let fmt = fmt_with_index_1723(EndpointKind::Tags, &[]);
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v9.9.9"), &current),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v9.9.9"),
+                recognised(&fmt, &current)
+            ),
             literal
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v1.1.0"), &current),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v1.1.0"),
+                recognised(&fmt, &current)
+            ),
             format!("{LATEST_SHA_1723} # v1.1.0")
         );
     }
@@ -2002,7 +2017,11 @@ mod tests {
         let fmt = fmt_with_index_1723(EndpointKind::Tags, &[]);
         let d = sha_dep_1723(OLD_SHA_1723);
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("1.1.0"), OLD_SHA_1723),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("1.1.0"),
+                recognised(&fmt, OLD_SHA_1723)
+            ),
             LATEST_SHA_1723
         );
     }
@@ -2013,11 +2032,19 @@ mod tests {
         let fmt = fmt_with_index_1723(EndpointKind::Tags, &[("1.1.0", HEX_SHA_1723)]);
         let d = sha_dep_1723(OLD_SHA_1723);
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v1.1.0"), OLD_SHA_1723),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v1.1.0"),
+                recognised(&fmt, OLD_SHA_1723)
+            ),
             LATEST_SHA_1723
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("V1.1.0"), OLD_SHA_1723),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("V1.1.0"),
+                recognised(&fmt, OLD_SHA_1723)
+            ),
             OLD_SHA_1723
         );
     }
@@ -2027,7 +2054,11 @@ mod tests {
         let fmt = fmt_with_index_1723(EndpointKind::Tags, &[]);
         let d = sha_dep_1723(OLD_SHA_1723);
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v9.9.9"), OLD_SHA_1723),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v9.9.9"),
+                recognised(&fmt, OLD_SHA_1723)
+            ),
             OLD_SHA_1723
         );
     }
@@ -2041,7 +2072,11 @@ mod tests {
             DependencySource::Registry,
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("1.3.0"), "1.2"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("1.3.0"),
+                recognised(&fmt, "1.2")
+            ),
             "1.2"
         );
     }
@@ -2055,7 +2090,11 @@ mod tests {
             DependencySource::Registry,
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("2.0.0"), "~latest"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&fmt, "~latest")
+            ),
             "~latest"
         );
     }
@@ -2065,7 +2104,11 @@ mod tests {
         let fmt = formatter();
         let d = dep(Some(PinStyle::Tag), "org/proj", DependencySource::Registry);
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("2.0.0"), "v1.0.0"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&fmt, "v1.0.0")
+            ),
             "v2.0.0"
         );
     }
@@ -2367,7 +2410,11 @@ mod tests {
         );
         for version in ["2.0.0", "v2.0.0"] {
             assert_eq!(
-                fmt.format_version_replacing_for(&d, &ConcreteVersion::new(version), "main"),
+                fmt.format_version_replacing_for(
+                    &d,
+                    &ConcreteVersion::new(version),
+                    recognised(&fmt, "main")
+                ),
                 "main"
             );
         }

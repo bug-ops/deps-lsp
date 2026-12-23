@@ -845,6 +845,21 @@ mod tests {
         versions.sort_by(|a, b| compare_versions(b, a));
     }
 
+    // Transitivity is deliberately absent: the range comparison is not a total order.
+    proptest::proptest! {
+        #[test]
+        fn range_comparison_is_reflexive_and_antisymmetric(
+            a in "((0|00|1|2|18446744073709551616|(?i:alpha|rc|ga|sp|m)[0-9]?|é|)[.\\-_+]?){0,5}|.{0,16}",
+            b in "((0|00|1|2|18446744073709551616|(?i:alpha|rc|ga|sp|m)[0-9]?|é|)[.\\-_+]?){0,5}|.{0,16}",
+        ) {
+            proptest::prop_assert_eq!(compare_versions_for_range(&a, &a), Ordering::Equal);
+            proptest::prop_assert_eq!(
+                compare_versions_for_range(&a, &b),
+                compare_versions_for_range(&b, &a).reverse()
+            );
+        }
+    }
+
     #[test]
     fn test_try_compare_versions_is_none_where_total_and_range_orders_disagree() {
         assert_eq!(

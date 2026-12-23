@@ -613,6 +613,13 @@ impl FetchDeadline {
         self.lookup_cutoff()
             .max(self.start + timeout.saturating_sub(RETURN_MARGIN))
     }
+
+    /// Whether the caller's timeout has run out: a fetch dropped from now on was cut off by
+    /// it, while one dropped earlier was cancelled.
+    #[must_use]
+    pub(crate) fn has_passed(self) -> bool {
+        self.start.elapsed() >= self.timeout.as_duration()
+    }
 }
 
 /// Repeated "latest matching" selection over one prepared version list.

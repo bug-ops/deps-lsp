@@ -9,18 +9,24 @@
 //!
 //! All HTTP requests are cached aggressively using ETag/Last-Modified headers.
 
-use crate::config::{PypiIndexUrl, ResolvedChain};
+use crate::config::{PypiIndexKind, PypiIndexUrl, ResolvedChain};
 use crate::requirement::parse_requirement;
 use crate::simple_html::{self, SimpleFormat};
 use crate::types::{Pep792Status, PypiPackage, PypiVersion};
 use dashmap::DashMap;
+use deps_core::cache::RequestAuth;
+use deps_core::net_policy::{RegistryAccessPolicy, RegistryTrust, TrustedPrefix};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex};
 use deps_core::parser::DependencySource;
+use deps_core::redact::with_hidden_url_paths;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
-    ChainNotFound, DepsError, EcosystemId, EgressTier, HttpCache, RegistryEndpoint, RequestHeader,
-    Result, lsp_helpers::warn_rejected_value, not_found_or as core_not_found_or,
-    registry::register_capped,
+    ChainNotFound, DepsError, EcosystemId, EgressTier, FetchDeadline, HttpCache, RegistryEndpoint,
+    RequestHeader, Result,
+    lsp_helpers::warn_rejected_value,
+    not_found_or as core_not_found_or,
+    registry::{CapResult, KeyShape, register_capped},
 };
 use pep440_rs::Version;
 use serde::Deserialize;
@@ -61,8 +67,16 @@ const ALTERNATE_SIMPLE_API_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, 
 /// Display name for PyPI used in not-found and API-response error messages.
 pub const REGISTRY: &str = "PyPI";
 
+/// The index the operator's settings put in the place of pypi.org (#2631).
+#[derive(Debug, Clone)]
+struct OperatorHop {
+    /// The index's origin: no redirect leaves it.
+    origin: TrustedPrefix,
+    reporter: IndexReporter,
+}
+
 /// Which transport a [`PypiRegistry`] instance fetches through (spec FR-008).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum PypiRegistryTier {
     /// `pypi.org` (or a test override) — `HttpCache::get_cached_with_headers`, today's path,
     /// unchanged.
@@ -72,14 +86,21 @@ enum PypiRegistryTier {
     /// against the live [`deps_core::net_policy::RegistryAccessPolicy`] (mirrors
     /// `deps-npm`'s identical `WorkspaceDeclared` routing).
     WorkspaceDeclared,
+    /// The operator's own index: baseline egress, confined to its origin, anonymous.
+    OperatorDeclared(OperatorHop),
 }
 
 impl PypiRegistryTier {
+    const fn is_public(&self) -> bool {
+        matches!(self, Self::Public)
+    }
+
     /// The egress of the transport this tier fetches through (the `get_cached*` family for
-    /// `Public`, the guarded `get_cached_workspace*` family for `WorkspaceDeclared`).
-    const fn egress(self) -> EgressTier {
+    /// `Public` and `OperatorDeclared`, the guarded `get_cached_workspace*` family for
+    /// `WorkspaceDeclared`).
+    const fn egress(&self) -> EgressTier {
         match self {
-            Self::Public => EgressTier::Baseline,
+            Self::Public | Self::OperatorDeclared(_) => EgressTier::Baseline,
             Self::WorkspaceDeclared => EgressTier::Guarded,
         }
     }
@@ -402,6 +423,49 @@ impl PypiRegistry {
         );
     }
 
+    /// Registers the operator's `index` and returns the key a
+    /// [`DependencySource::AlternateRegistry`] names it by. `reporter` hears of every lookup
+    /// that gives no data.
+    ///
+    /// `None` when `policy` refuses the URL or the table of clients is full; such a key, like
+    /// any other unregistered one, resolves to not found without a request.
+    #[must_use]
+    pub fn register_operator_index(
+        root: &Arc<Self>,
+        index: &OperatorIndex,
+        policy: &RegistryAccessPolicy,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        let setting = index.setting().to_string();
+        let declared = index
+            .registries()
+            .classify::<PypiIndexKind>(index.expose_url(), &setting, policy)
+            .ok()
+            .filter(|declared| declared.trust() == RegistryTrust::Trusted)?;
+        // ASSUMPTION: "origin-confined" lets a mirror redirect anywhere on its own origin.
+        let origin = url::Url::parse(declared.as_str()).ok()?.join("/").ok()?;
+        let key = deps_core::hash_routing_key(
+            "pypi-operator",
+            [setting.as_str(), declared.as_str()].into_iter(),
+        );
+        let registered = register_capped(
+            &root.alternates,
+            key.clone(),
+            EcosystemId::Pypi,
+            KeyShape::Opaque,
+            || {
+                let mut client =
+                    Self::with_base(Arc::clone(&root.cache), declared.url(), Vec::new());
+                client.tier = PypiRegistryTier::OperatorDeclared(OperatorHop {
+                    origin: TrustedPrefix::from_url(origin),
+                    reporter,
+                });
+                Arc::new(client)
+            },
+        );
+        matches!(registered, CapResult::Inserted | CapResult::AlreadyPresent).then_some(key)
+    }
+
     /// The registered client for `index` (a [`ResolvedChain::key`] or a named source's own
     /// URL), if any — read-only, performs no registration, no validation.
     ///
@@ -457,7 +521,9 @@ impl PypiRegistry {
     /// the real underlying error for debugging) — this is NFR-003(3)'s required
     /// distinguishable diagnostic.
     async fn get_versions_chained(&self, name: &str) -> Result<Vec<PypiVersion>> {
-        self.get_catalog_chained(name).await.map(|c| c.versions)
+        self.get_catalog_chained(name, None)
+            .await
+            .map(|c| c.versions)
     }
 
     /// Chained Simple API fetch preserving `quarantined` status on an empty-version hop (#2324).
@@ -466,12 +532,16 @@ impl PypiRegistry {
     /// immediately — even when `catalog.versions.is_empty()` — so a later fallback index
     /// cannot mask the earlier index's quarantine signal.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
-    async fn get_catalog_chained(&self, name: &str) -> Result<ParsedSimpleApi> {
+    async fn get_catalog_chained(
+        &self,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<ParsedSimpleApi> {
         let mut not_found = ChainNotFound::new();
         let mut last_miss: Result<ParsedSimpleApi> = Err(not_found.error(name, REGISTRY));
 
         for hop in std::iter::once(self).chain(self.fallback_chain.iter().map(Arc::as_ref)) {
-            match hop.get_catalog(name).await {
+            match hop.get_catalog(name, deadline).await {
                 Ok(catalog) if catalog.quarantine.is_some() || !catalog.versions.is_empty() => {
                     return Ok(catalog);
                 }
@@ -501,22 +571,26 @@ impl PypiRegistry {
 
     /// Maps a fetch error to a package miss where this hop's own answer says "not here".
     ///
-    /// Beyond `404`, a declared index counts as missing the package only when it answers `403`
+    /// Beyond `404`, a declared or operator index counts as missing the package only when it answers `403`
     /// with an object store's `AccessDenied` document (the PyTorch wheel index on S3, which pip
     /// also reads as a miss, #2380). Any other `403` and `401` stay errors: a private index
     /// rejecting the request must halt the chain, never leak the package name to the next hop
     /// (spec 033 FR-005(c)).
     fn not_found_or_miss(&self, err: DepsError, name: &str) -> DepsError {
-        match (self.tier, err) {
+        match (&self.tier, err) {
             (
-                PypiRegistryTier::WorkspaceDeclared,
+                PypiRegistryTier::WorkspaceDeclared | PypiRegistryTier::OperatorDeclared(_),
                 err @ DepsError::ObjectStoreAccessDenied { .. },
             ) => core_not_found_or(err, name, REGISTRY, &[403]),
             (_, err) => not_found_or(err, name),
         }
     }
 
-    async fn get_catalog(&self, name: &str) -> Result<ParsedSimpleApi> {
+    async fn get_catalog(
+        &self,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<ParsedSimpleApi> {
         let normalized = crate::name::normalize(name);
         if normalized.is_empty() {
             warn_rejected_value(
@@ -527,25 +601,51 @@ impl PypiRegistry {
             return Err(DepsError::not_found_locally(name, REGISTRY));
         }
         let url = simple_api_url(&self.simple_base, &normalized);
-        let headers = [RequestHeader::Accept(match self.tier {
-            PypiRegistryTier::Public => SIMPLE_API_ACCEPT,
-            PypiRegistryTier::WorkspaceDeclared => ALTERNATE_SIMPLE_API_ACCEPT,
-        })];
-        let data = match self.tier {
-            PypiRegistryTier::Public => self.cache.get_cached_with_headers(&url, &headers).await,
+        let PypiRegistryTier::OperatorDeclared(hop) = &self.tier else {
+            return self.fetch_catalog(name, &url).await;
+        };
+        let lookup = hop.reporter.lookup(deadline);
+        // The operator's URL path may hold a token, so no log or error names more than its origin.
+        let catalog = with_hidden_url_paths(async { self.fetch_catalog(name, &url).await }).await;
+        match &catalog {
+            Ok(found) if !found.versions.is_empty() || found.quarantine.is_some() => {
+                lookup.answered();
+            }
+            Ok(_) => lookup.empty(),
+            Err(error) => lookup.failed(error),
+        }
+        catalog
+    }
+
+    /// Fetches and parses the project page at `url` through this tier's transport.
+    async fn fetch_catalog(&self, name: &str, url: &str) -> Result<ParsedSimpleApi> {
+        let data = match &self.tier {
+            PypiRegistryTier::Public => {
+                let headers = [RequestHeader::Accept(SIMPLE_API_ACCEPT)];
+                self.cache.get_cached_with_headers(url, &headers).await
+            }
             PypiRegistryTier::WorkspaceDeclared => {
+                let headers = [RequestHeader::Accept(ALTERNATE_SIMPLE_API_ACCEPT)];
                 self.cache
-                    .get_cached_workspace_with_headers(&url, &headers)
+                    .get_cached_workspace_with_headers(url, &headers)
+                    .await
+            }
+            PypiRegistryTier::OperatorDeclared(hop) => {
+                self.cache
+                    .get_cached_trusted_origin(
+                        url,
+                        &hop.origin,
+                        RequestAuth::ANONYMOUS,
+                        Some(ALTERNATE_SIMPLE_API_ACCEPT),
+                    )
                     .await
             }
         }
         .map_err(|e| self.not_found_or_miss(e, name))?;
 
-        match (self.tier, SimpleFormat::sniff(&data)) {
-            (PypiRegistryTier::WorkspaceDeclared, SimpleFormat::Html) => {
-                parse_simple_html_catalog(name, &data)
-                    .map_or_else(|| parse_simple_api_catalog(name, &data), Ok)
-            }
+        match (self.tier.is_public(), SimpleFormat::sniff(&data)) {
+            (false, SimpleFormat::Html) => parse_simple_html_catalog(name, &data)
+                .map_or_else(|| parse_simple_api_catalog(name, &data), Ok),
             _ => parse_simple_api_catalog(name, &data),
         }
     }
@@ -584,7 +684,7 @@ impl PypiRegistry {
     /// ```
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_versions(&self, name: &str) -> Result<Vec<PypiVersion>> {
-        self.get_catalog(name).await.map(|c| c.versions)
+        self.get_catalog(name, None).await.map(|c| c.versions)
     }
 
     /// Finds the latest version matching the given requirement, read as PEP 440 specifiers or
@@ -685,14 +785,14 @@ impl PypiRegistry {
         let cache = Arc::clone(&self.cache);
         let index_url = self.index_url.clone();
         let index = Arc::clone(&self.index);
-        let tier = self.tier;
+        let public = self.tier.is_public();
         async move {
-            // T008 (fixes S4/M3): a `WorkspaceDeclared`-tier client never performs a
+            // T008 (fixes S4/M3): a declared or operator index client never performs a
             // package-*name* search — an unguarded search would trigger a full
             // project-listing download from the private host (the multi-MB Simple index,
             // not a single-package fetch). Enforced here rather than relied on via the call
             // graph, mirroring `deps-npm::NpmRegistry::search`'s identical guard.
-            if tier == PypiRegistryTier::WorkspaceDeclared {
+            if !public {
                 return Ok(Vec::new());
             }
             if normalized.is_empty() {
@@ -722,7 +822,7 @@ impl PypiRegistry {
     pub fn warm_search_index(&self) {
         // T008: mirrors `Self::search`'s tier guard — never triggers `trigger_index_build`'s
         // full-listing download for a private index client.
-        if self.tier == PypiRegistryTier::WorkspaceDeclared {
+        if !self.tier.is_public() {
             return;
         }
         crate::search::trigger_index_build(
@@ -748,7 +848,7 @@ impl PypiRegistry {
     ///   any such call site exists, not relied on via the call graph
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_package_metadata(&self, name: &str) -> Result<PypiPackage> {
-        if self.tier == PypiRegistryTier::WorkspaceDeclared {
+        if !self.tier.is_public() {
             return Err(DepsError::not_found_locally(name, REGISTRY));
         }
         let normalized = crate::name::normalize(name);
@@ -824,8 +924,12 @@ impl deps_core::Registry for PypiRegistry {
         let name = query.name;
         Box::pin(async move {
             let parsed = match self.route(query.source) {
-                PypiRoute::Chain(client) => client.get_catalog_chained(name.as_str()).await?,
-                PypiRoute::Public => self.get_catalog(name.as_str()).await?,
+                PypiRoute::Chain(client) => {
+                    client
+                        .get_catalog_chained(name.as_str(), query.deadline)
+                        .await?
+                }
+                PypiRoute::Public => self.get_catalog(name.as_str(), query.deadline).await?,
                 PypiRoute::Unregistered => {
                     return Err(deps_core::registry::alternate_not_registered(name));
                 }
@@ -853,7 +957,10 @@ impl deps_core::Registry for PypiRegistry {
         Box::pin(async move {
             match self.route(query.source) {
                 PypiRoute::Chain(client) => {
-                    let versions = client.get_versions_chained(name.as_str()).await?;
+                    let versions = client
+                        .get_catalog_chained(name.as_str(), query.deadline)
+                        .await?
+                        .versions;
                     Ok(versions
                         .into_iter()
                         .map(|v| Box::new(v) as Box<dyn deps_core::Version>)
@@ -2760,6 +2867,281 @@ mod tests {
         PypiIndexUrl::new(raw, &all_policy()).unwrap()
     }
 
+    // --- #2631: the operator's own index ---
+
+    const OPERATOR_URL: &str = "https://mirror.corp.invalid/simple";
+    const OPERATOR_PAGE: &str = "/mirror.corp.invalid/simple/pkg/";
+
+    struct OperatorFixture {
+        server: mockito::ServerGuard,
+        cache: Arc<HttpCache>,
+        root: Arc<PypiRegistry>,
+        routes: deps_core::operator_routing::OperatorRoutes,
+    }
+
+    impl OperatorFixture {
+        async fn new() -> Self {
+            let server = mockito::Server::new_async().await;
+            let cache = Arc::new(HttpCache::new());
+            let mirror =
+                deps_core::cache::LoopbackMirror::new(url::Url::parse(&server.url()).unwrap())
+                    .unwrap();
+            cache.mirror_requests_for_test(mirror);
+            Self {
+                root: Arc::new(PypiRegistry::new(Arc::clone(&cache))),
+                server,
+                cache,
+                routes: deps_core::operator_routing::OperatorRoutes::default(),
+            }
+        }
+
+        fn register(&self) -> DependencySource {
+            self.register_url(OPERATOR_URL)
+        }
+
+        fn register_url(&self, url: &str) -> DependencySource {
+            let env = deps_core::net_policy::MapEnv::new().with_var("PIP_INDEX_URL", url);
+            let index = OperatorIndex::from_env(
+                &env,
+                deps_core::operator_routing::IndexVariable::PipIndexUrl,
+            )
+            .unwrap();
+            let reporter = self.routes.index_reporter(EcosystemId::Pypi, &index);
+            let key =
+                PypiRegistry::register_operator_index(&self.root, &index, &all_policy(), reporter)
+                    .unwrap();
+            DependencySource::AlternateRegistry {
+                index: key,
+                mirrors_public_registry: false,
+            }
+        }
+
+        async fn versions(&self, source: &DependencySource) -> Result<usize> {
+            self.versions_held_to(source, None).await
+        }
+
+        async fn versions_held_to(
+            &self,
+            source: &DependencySource,
+            deadline: Option<deps_core::FetchDeadline>,
+        ) -> Result<usize> {
+            deps_core::Registry::fetch_versions(
+                self.root.as_ref(),
+                deps_core::VersionQuery {
+                    name: &deps_core::PackageName::new("pkg"),
+                    source,
+                    freshness: deps_core::FreshnessSettings::default(),
+                    demand: deps_core::PublishTimeDemand::NotRequired,
+                    deadline,
+                },
+            )
+            .await
+            .map(|versions| versions.len())
+        }
+
+        fn causes(&self) -> Vec<deps_core::operator_routing::OperatorNoticeCause> {
+            self.routes
+                .take_notices()
+                .iter()
+                .map(deps_core::operator_routing::OperatorNotice::cause)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_index_answers_from_its_own_host_without_a_notice() {
+        let mut fixture = OperatorFixture::new().await;
+        let page = fixture
+            .server
+            .mock("GET", OPERATOR_PAGE)
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_header("content-type", "text/html")
+            .with_body(r#"<!DOCTYPE html><a href="pkg-1.0.0.tar.gz">pkg-1.0.0.tar.gz</a>"#)
+            .create_async()
+            .await;
+        let source = fixture.register();
+
+        assert_eq!(fixture.versions(&source).await.unwrap(), 1);
+        assert!(fixture.causes().is_empty());
+        page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn operator_index_failures_are_noticed_and_stay_on_the_index() {
+        use deps_core::operator_routing::OperatorNoticeCause::{
+            IndexRefusedAccess, IndexReturnedNoData,
+        };
+        for (status, body, cause) in [
+            (404, "", IndexReturnedNoData),
+            (200, r#"{"versions": [], "files": []}"#, IndexReturnedNoData),
+            (200, "not an index page", IndexReturnedNoData),
+            (500, "", IndexReturnedNoData),
+            (
+                403,
+                "<Error><Code>AccessDenied</Code></Error>",
+                IndexReturnedNoData,
+            ),
+            (401, "", IndexRefusedAccess),
+            (403, "", IndexRefusedAccess),
+        ] {
+            let mut fixture = OperatorFixture::new().await;
+            let _page = fixture
+                .server
+                .mock("GET", OPERATOR_PAGE)
+                .with_status(status)
+                .with_body(body)
+                .create_async()
+                .await;
+            let source = fixture.register();
+
+            let versions = fixture.versions(&source).await;
+
+            assert_matches!(versions, Ok(0) | Err(_), "{status} {body}");
+            assert_eq!(fixture.causes(), [cause], "{status} {body}");
+        }
+    }
+
+    /// A lookup the caller cancels says nothing about the index; one its deadline cuts off does.
+    #[tokio::test]
+    async fn operator_index_lookup_is_noticed_on_timeout_not_on_cancellation() {
+        use deps_core::operator_routing::OperatorNoticeCause::IndexReturnedNoData;
+
+        for (held_to_secs, expected) in [(30, Vec::new()), (1, vec![IndexReturnedNoData])] {
+            let mut fixture = OperatorFixture::new().await;
+            let _slow = fixture
+                .server
+                .mock("GET", OPERATOR_PAGE)
+                .with_chunked_body(|body| {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    body.write_all(b"")
+                })
+                .create_async()
+                .await;
+            let source = fixture.register();
+            let timeout =
+                deps_core::policy_config::FetchTimeout::try_from_secs(held_to_secs).unwrap();
+            let deadline = deps_core::FetchDeadline::starting_now(timeout);
+            // The caller gives up after a second: before the longer deadline, at the shorter.
+            let cut = std::time::Duration::from_secs(1);
+
+            let fetched =
+                tokio::time::timeout(cut, fixture.versions_held_to(&source, Some(deadline))).await;
+
+            assert!(fetched.is_err(), "{held_to_secs}");
+            assert_eq!(fixture.causes(), expected, "{held_to_secs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_index_redirect_off_its_origin_is_not_followed() {
+        let mut fixture = OperatorFixture::new().await;
+        let _moved = fixture
+            .server
+            .mock("GET", OPERATOR_PAGE)
+            .with_status(302)
+            .with_header("location", "https://elsewhere.invalid/simple/pkg/")
+            .create_async()
+            .await;
+        let elsewhere = fixture
+            .server
+            .mock("GET", "/elsewhere.invalid/simple/pkg/")
+            .expect(0)
+            .create_async()
+            .await;
+        let source = fixture.register();
+
+        assert!(fixture.versions(&source).await.is_err());
+        assert_eq!(fixture.causes().len(), 1);
+        elsewhere.assert_async().await;
+    }
+
+    /// A short token in the index path reaches no log line and no error, whatever the answer.
+    #[tokio::test]
+    async fn operator_index_path_token_is_never_logged() {
+        const URL: &str = "https://mirror.corp.invalid/t0k3n/simple";
+        const PAGE: &str = "/mirror.corp.invalid/t0k3n/simple/pkg/";
+        // Outside the scope the token is shown, so its absence below is the scope's work.
+        assert!(deps_core::redact::url_for_tracing(URL).contains("t0k3n"));
+
+        for case in ["200", "401", "404", "500", "redirect", "timeout"] {
+            let mut fixture = OperatorFixture::new().await;
+            let page = fixture.server.mock("GET", PAGE);
+            let page = match case {
+                "redirect" => page
+                    .with_status(302)
+                    .with_header("location", "https://elsewhere.invalid/t0k3n/simple/pkg/"),
+                "timeout" => page.with_chunked_body(|body| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    body.write_all(b"{}")
+                }),
+                status => page
+                    .with_status(status.parse().unwrap())
+                    .with_body(r#"{"versions": ["1.0.0"], "files": []}"#),
+            };
+            let _page = page.create_async().await;
+            let source = fixture.register_url(URL);
+            let mut failure = String::new();
+
+            let log = deps_core::test_util::capture_tracing_output_async_at(
+                tracing::Level::DEBUG,
+                async {
+                    let lookup = fixture.versions(&source);
+                    // Only the slow answer is abandoned.
+                    let limit = std::time::Duration::from_millis(match case {
+                        "timeout" => 100,
+                        _ => 10_000,
+                    });
+                    if let Ok(Err(error)) = tokio::time::timeout(limit, lookup).await {
+                        failure = format!("{error} {error:?}");
+                    }
+                },
+            )
+            .await;
+
+            assert!(log.contains("mirror.corp.invalid"), "{case}: {log}");
+            assert!(!log.contains("t0k3n"), "{case}: {log}");
+            assert!(!failure.contains("t0k3n"), "{case}: {failure}");
+            assert!(!format!("{source:?}").contains("t0k3n"), "{case}");
+            let notices = format!("{:?}", fixture.routes.take_notices());
+            assert!(!notices.contains("t0k3n"), "{case}: {notices}");
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_index_offers_no_search() {
+        let fixture = OperatorFixture::new().await;
+        let DependencySource::AlternateRegistry { index, .. } = fixture.register() else {
+            panic!("not an alternate source");
+        };
+        let client = fixture.root.alternate_client(&index).unwrap();
+
+        assert!(client.search("requests", 5).await.unwrap().is_empty());
+        assert!(client.get_package_metadata("requests").await.is_err());
+    }
+
+    /// Spec 084: the same URL declared by a manifest keeps its own tier and egress.
+    #[tokio::test]
+    async fn a_workspace_chain_of_the_operator_url_stays_workspace_declared() {
+        let fixture = OperatorFixture::new().await;
+        let DependencySource::AlternateRegistry { index, .. } = fixture.register() else {
+            panic!("not an alternate source");
+        };
+        let chain = ResolvedChain {
+            key: OPERATOR_URL.to_string(),
+            key_shape: KeyShape::Url,
+            hops: vec![index_url(OPERATOR_URL)],
+            implicit_public_fallback: false,
+        };
+        PypiRegistry::register_alternate(&fixture.root, &chain);
+
+        let operator = fixture.root.alternate_client(&index).unwrap();
+        let workspace = fixture.root.alternate_client(OPERATOR_URL).unwrap();
+        assert_ne!(index, chain.key);
+        assert_matches!(operator.tier, PypiRegistryTier::OperatorDeclared(_));
+        assert_matches!(workspace.tier, PypiRegistryTier::WorkspaceDeclared);
+        assert!(Arc::ptr_eq(&operator.cache, &fixture.cache));
+    }
+
     /// C4 fix: an alternate client's version fetch must hit the configured private host, not
     /// `pypi.org` — proven by asserting the `simple_base`-derived request lands on the mock
     /// server, not by absence-of-request on a `pypi.org` mock (which this crate's existing
@@ -3534,7 +3916,7 @@ mod tests {
         let head = root.alternate_client("case-b").unwrap();
         assert_eq!(head.simple_base, "https://extra.example/simple");
         assert_eq!(head.fallback_chain.len(), 1);
-        assert_eq!(head.fallback_chain[0].tier, PypiRegistryTier::Public);
+        assert_matches!(head.fallback_chain[0].tier, PypiRegistryTier::Public);
         assert_eq!(head.fallback_chain[0].simple_base, PYPI_SIMPLE_BASE);
     }
 

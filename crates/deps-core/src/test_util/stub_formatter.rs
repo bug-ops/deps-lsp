@@ -4,9 +4,10 @@ use std::marker::PhantomData;
 
 use super::StubDependency;
 use crate::lsp_helpers::{
-    CommentCheck, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    GitTagsPinning, NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, PinResolution,
-    ProbeDependency, RequirementResolution, ShaPinComment, SourcePolicy, UnknownRefTarget,
+    BoundedVersionReq, CommentCheck, CommitSha, DependencyFormatter, DiagnosticMessages,
+    DiagnosticPolicy, GitTagsPinning, NewerVersionFinding, OsvNaming, PackageNaming,
+    PackageRendering, PinResolution, ProbeDependency, RequirementResolution, ShaPinComment,
+    SourcePolicy, UnknownRefTarget, is_strict_comparator_list, is_version_operand,
 };
 use crate::{ConcreteVersion, PackageName};
 
@@ -30,6 +31,8 @@ use crate::{ConcreteVersion, PackageName};
 ///   [`OsvNaming::osv_version_to_native`] adds back a `v` prefix, mirroring `GoFormatter`'s
 ///   override — a non-identity `OsvNaming` double for tests that must fail if OSV's wire
 ///   spelling leaks into a native-namespace rendering unconverted.
+/// - [`with_every_requirement_recognised`](Self::with_every_requirement_recognised): lets any
+///   text reach the renderers, for tests of what runs after recognition.
 ///
 /// `D` is the dependency type the stub reads as a
 /// [`DependencyFormatter`]; it defaults to [`StubDependency`]. Pair the stub with a parse result
@@ -93,6 +96,7 @@ pub struct StubFormatter<D = StubDependency> {
     go_style_osv_version_to_native: bool,
     unpublished_pin_resolution: bool,
     newer_version_omitted: bool,
+    every_requirement_recognised: bool,
     dependency: PhantomData<fn() -> D>,
 }
 
@@ -115,6 +119,14 @@ impl<D> std::fmt::Debug for StubFormatter<D> {
 }
 
 impl<D> StubFormatter<D> {
+    /// [`RequirementResolution::recognises_bounded_requirement`] returns `true`, standing in
+    /// for an ecosystem grammar the test does not care about.
+    #[must_use]
+    pub const fn with_every_requirement_recognised(mut self) -> Self {
+        self.every_requirement_recognised = true;
+        self
+    }
+
     /// The same stub reading dependencies of type `E`.
     ///
     /// Call it last in a builder chain: the builders live on the default-typed stub so that
@@ -130,6 +142,7 @@ impl<D> StubFormatter<D> {
             go_style_osv_version_to_native: self.go_style_osv_version_to_native,
             unpublished_pin_resolution: self.unpublished_pin_resolution,
             newer_version_omitted: self.newer_version_omitted,
+            every_requirement_recognised: self.every_requirement_recognised,
             dependency: PhantomData,
         }
     }
@@ -153,6 +166,7 @@ impl StubFormatter {
             go_style_osv_version_to_native: false,
             unpublished_pin_resolution: false,
             newer_version_omitted: false,
+            every_requirement_recognised: false,
             dependency: PhantomData,
         }
     }
@@ -255,7 +269,14 @@ impl<D: 'static> PackageRendering for StubFormatter<D> {
     }
 }
 
-impl<D: 'static> RequirementResolution for StubFormatter<D> {}
+impl<D: 'static> RequirementResolution for StubFormatter<D> {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        self.every_requirement_recognised
+            || is_strict_comparator_list(requirement.as_str(), |_, operand| {
+                is_version_operand(operand)
+            })
+    }
+}
 
 impl<D: 'static> DiagnosticMessages for StubFormatter<D> {}
 

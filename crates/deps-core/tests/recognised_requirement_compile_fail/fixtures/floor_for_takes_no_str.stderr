@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/recognised_requirement_compile_fail/fixtures/floor_for_takes_no_str.rs:5:72
+  |
+5 |     let _ = formatter.format_version_replacing_floor_for(dep, version, "^1.0");
+  |                       ----------------------------------               ^^^^^^ expected `RecognisedRequirement<'_>`, found `&str`
+  |                       |
+  |                       arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/lsp_helpers/formatter.rs
+  |
+  |     fn format_version_replacing_floor_for(
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

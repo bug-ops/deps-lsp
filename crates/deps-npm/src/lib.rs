@@ -37,7 +37,7 @@ pub use config::{
 pub use ecosystem::NpmEcosystem;
 pub use formatter::{
     NodeSemverGrammar, NodeSemverRange, NpmFormatter, RangeParseError,
-    format_node_semver_replacing_floor, parse_range_safe,
+    format_node_semver_replacing_floor, parse_range_safe, recognises_node_requirement,
 };
 pub use lockfile::NpmLockParser;
 // Wrappers exposed only under non-default `fuzzing` feature (#727) so `fuzz/`'s pnpm targets

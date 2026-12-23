@@ -474,7 +474,9 @@ Some cases are stricter than you might expect:
 
 If one of these is the only thing that makes a package private, do not pass its name to these two
 tools. `check_manifest` and `suggest_update` do not apply this full check: they look packages up as
-`deps-cli` does, which includes your [operator settings](cli.md#operator-registry-settings).
+`deps-cli` does, which includes your [operator settings](cli.md#operator-registry-settings). One
+difference: they never query [your own PyPI index](cli.md#operator-index), and report its packages
+as unchecked.
 
 `exactness` says how closely the content is tied to the version:
 

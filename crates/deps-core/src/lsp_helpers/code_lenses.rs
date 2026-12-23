@@ -1127,9 +1127,9 @@ mod tests {
                 fn format_version_replacing(
                     &self,
                     _version: &ConcreteVersion,
-                    current: &str,
+                    current: RecognisedRequirement<'_>,
                 ) -> String {
-                    current.to_string()
+                    current.as_str().to_string()
                 }
             }
 
@@ -1259,7 +1259,9 @@ mod tests {
                 content,
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
+                &MOCK_FORMATTER
+                    .with_every_requirement_recognised()
+                    .for_dependency(),
                 &|_: &str| None,
                 crate::edit::UpdateScope::All,
             );
@@ -1293,7 +1295,9 @@ mod tests {
                 content,
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
+                &MOCK_FORMATTER
+                    .with_every_requirement_recognised()
+                    .for_dependency(),
                 &|_: &str| None,
                 crate::edit::UpdateScope::All,
             );
@@ -1326,7 +1330,9 @@ mod tests {
                 content,
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
+                &MOCK_FORMATTER
+                    .with_every_requirement_recognised()
+                    .for_dependency(),
                 &|_: &str| None,
                 crate::edit::UpdateScope::All,
             );
@@ -1359,7 +1365,9 @@ mod tests {
                 content,
                 VersionData::new(&cached, &resolved),
                 crate::FreshnessSettings::Disabled,
-                &MOCK_FORMATTER.for_dependency(),
+                &MOCK_FORMATTER
+                    .with_every_requirement_recognised()
+                    .for_dependency(),
                 &|_: &str| None,
                 crate::edit::UpdateScope::All,
             );

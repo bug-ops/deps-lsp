@@ -3,9 +3,10 @@
 use crate::types::GradleDependency;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning, format_version_replacing_by_shape,
-    grammar_candidates, grammar_matcher, requirement_contains_template_placeholder,
+    OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
+    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
+    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    requirement_contains_template_placeholder,
 };
 use deps_core::{
     ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, is_safe_maven_coordinate_segment,
@@ -280,7 +281,12 @@ impl PackageRendering for GradleFormatter {
     /// bounded/bracket-interval range (`[1.0,2.0)`), a dynamic-version marker (`1.0.+`), or a
     /// bracket-wrapped exact pin (`[1.0.0]`) to bare would silently drop its upper bound,
     /// widening what the requirement accepts instead of updating it.
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         let trimmed = current.trim();
         match trimmed.split_once("!!") {
             Some((strict, "")) => format!(
@@ -310,6 +316,33 @@ impl PackageRendering for GradleFormatter {
 }
 
 impl RequirementResolution for GradleFormatter {
+    /// As Maven, with reversed brackets and exactly the status markers `latest.integration`,
+    /// `latest.milestone` and `latest.release`; in the `{strictly}!!{prefer}` shorthand each
+    /// written part is judged on its own.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        let part = |text: &str| {
+            matches!(
+                text,
+                "latest.integration" | "latest.milestone" | "latest.release"
+            ) || deps_core::lsp_helpers::is_named_version(text)
+                || deps_core::lsp_helpers::count_intervals(
+                    text,
+                    deps_core::lsp_helpers::VersionOperand::Named,
+                    deps_core::lsp_helpers::IntervalBrackets::Reversible,
+                )
+                .is_some()
+        };
+        let requirement = requirement.as_str().trim();
+        match requirement.split_once("!!") {
+            Some((strict, prefer)) => {
+                let parts = [strict.trim(), prefer.trim()];
+                parts.iter().any(|text| !text.is_empty())
+                    && parts.iter().all(|text| text.is_empty() || part(text))
+            }
+            None => part(requirement),
+        }
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_interval_set(strip_strict_marker(requirement.as_str()))
     }
@@ -378,6 +411,7 @@ impl DependencyFormatter for GradleFormatter {
 
 #[cfg(test)]
 mod tests {
+    use deps_core::test_util::recognised;
     #[test]
     fn latest_satisfying_refuses_an_unresolved_variable() {
         use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
@@ -501,7 +535,7 @@ mod tests {
     fn test_format_version_replacing_preserves_strict_marker() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), "1.2.3!!"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), recognised(&f, "1.2.3!!")),
             "1.2.4!!"
         );
     }
@@ -514,7 +548,10 @@ mod tests {
     fn test_format_version_replacing_strict_bounded_range_refused() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("3.0.0"), "[1.0,2.0)!!"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("3.0.0"),
+                recognised(&f, "[1.0,2.0)!!")
+            ),
             "[1.0,2.0)!!"
         );
     }
@@ -525,7 +562,7 @@ mod tests {
     fn test_format_version_replacing_strict_dynamic_plus_refused() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.22.3"), "2.9.+!!"),
+            f.format_version_replacing(&ConcreteVersion::new("2.22.3"), recognised(&f, "2.9.+!!")),
             "2.9.+!!"
         );
     }
@@ -536,7 +573,7 @@ mod tests {
     fn test_format_version_replacing_strict_bare_still_collapses() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), "[1.0.0]!!"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), recognised(&f, "[1.0.0]!!")),
             "[1.2.4]!!"
         );
     }
@@ -545,7 +582,7 @@ mod tests {
     fn test_format_version_replacing_no_marker_stays_plain() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), "1.2.3"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), recognised(&f, "1.2.3")),
             "1.2.4"
         );
     }
@@ -557,7 +594,7 @@ mod tests {
     fn test_format_version_replacing_preserves_strict_marker_with_trailing_whitespace() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), "1.2.3!! "),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.4"), recognised(&f, "1.2.3!! ")),
             "1.2.4!!"
         );
     }
@@ -573,7 +610,10 @@ mod tests {
     fn test_format_version_replacing_infix_shorthand_is_unchanged() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("9.9.9"), "[1.7, 1.8[!!1.7.25"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("9.9.9"),
+                recognised(&f, "[1.7, 1.8[!!1.7.25")
+            ),
             "[1.7, 1.8[!!1.7.25"
         );
     }
@@ -583,7 +623,10 @@ mod tests {
     fn test_format_version_replacing_infix_shorthand_with_trailing_whitespace() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("9.9.9"), "[1.7,1.8[!!1.7.25 "),
+            f.format_version_replacing(
+                &ConcreteVersion::new("9.9.9"),
+                recognised(&f, "[1.7,1.8[!!1.7.25 ")
+            ),
             "[1.7,1.8[!!1.7.25"
         );
     }
@@ -594,7 +637,10 @@ mod tests {
     fn test_format_version_replacing_bracket_range_refused() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("33.7.1-jre"), "[20.0,30.0)"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("33.7.1-jre"),
+                recognised(&f, "[20.0,30.0)")
+            ),
             "[20.0,30.0)"
         );
     }
@@ -605,7 +651,7 @@ mod tests {
     fn test_format_version_replacing_dynamic_plus_refused() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.22.3"), "2.9.+"),
+            f.format_version_replacing(&ConcreteVersion::new("2.22.3"), recognised(&f, "2.9.+")),
             "2.9.+"
         );
     }
@@ -619,9 +665,47 @@ mod tests {
         let f = GradleFormatter;
         for requirement in ["latest.release", "latest.integration"] {
             assert_eq!(
-                f.format_version_replacing(&ConcreteVersion::new("2.22.3"), requirement),
+                f.format_version_replacing(
+                    &ConcreteVersion::new("2.22.3"),
+                    recognised(&f, requirement)
+                ),
                 "2.22.3",
                 "expected {requirement:?} to collapse to a bare version"
+            );
+        }
+    }
+
+    /// #2506: the three Gradle status markers are recognised and rewritten, also before `!!`.
+    #[test]
+    fn test_only_status_markers_are_recognised_among_channel_words() {
+        let f = GradleFormatter;
+        for (requirement, expected) in [
+            ("latest.integration", "2.22.3"),
+            ("latest.milestone", "2.22.3"),
+            ("latest.release", "2.22.3"),
+            ("latest.release!!", "2.22.3!!"),
+        ] {
+            assert_eq!(
+                f.format_version_replacing(
+                    &ConcreteVersion::new("2.22.3"),
+                    recognised(&f, requirement)
+                ),
+                expected,
+                "{requirement}"
+            );
+        }
+        for requirement in [
+            "latest",
+            "latest.foo",
+            "release",
+            "LATEST",
+            "LATEST.RELEASE",
+            "RELEASE",
+            "[latest.release,2.0)",
+        ] {
+            assert!(
+                f.recognise_requirement(requirement).is_none(),
+                "{requirement}"
             );
         }
     }
@@ -632,7 +716,7 @@ mod tests {
     fn test_format_version_replacing_bracket_exact_pin_preserved() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), "[1.0.0]"),
+            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), recognised(&f, "[1.0.0]")),
             "[2.0.0]"
         );
     }
@@ -1139,7 +1223,7 @@ mod tests {
     fn test_format_version_replacing_resolved_requirement_still_rewritten() {
         let f = GradleFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), "1.0.0"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), recognised(&f, "1.0.0")),
             "1.2.0"
         );
     }

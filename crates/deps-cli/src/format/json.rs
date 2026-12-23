@@ -478,6 +478,8 @@ pub enum UnsupportedToken {
     ToolTooOld,
     /// Other dependencies have floating or range requirements the run would re-resolve.
     OtherFloatingRequirements,
+    /// An operator index setting the lock tool may not read routes the project's packages.
+    OperatorIndex,
 }
 
 /// The kind of a failed regeneration, as a JSON token.
@@ -883,6 +885,7 @@ impl From<&LockfileOutcome> for LockfileDocument {
                     UnsupportedReason::OtherFloatingRequirements => {
                         (UnsupportedToken::OtherFloatingRequirements, None)
                     }
+                    UnsupportedReason::OperatorIndex => (UnsupportedToken::OperatorIndex, None),
                 };
                 Self::Unsupported {
                     reason: token,

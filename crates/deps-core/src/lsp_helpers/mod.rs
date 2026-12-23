@@ -51,7 +51,9 @@ mod path_evidence;
 mod prerelease;
 mod requirement_shape;
 pub use requirement_shape::{
-    RequirementTag, dist_tag, is_comparator_list, is_interval_set, is_version_word,
+    ComparatorOperator, IntervalBrackets, RequirementTag, VersionOperand, count_intervals,
+    dist_tag, is_comparator_list, is_git_ref_name, is_interval_set, is_named_version,
+    is_numeric_led_version, is_strict_comparator_list, is_version_operand, is_version_word,
 };
 mod probe_pass;
 mod sha_comment;
@@ -117,7 +119,7 @@ pub use formatter::{
     BareMeaning, BuildMetadataPolicy, DependencyFormatter, DependencyGate, DiagnosticMessages,
     DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NewerVersionFinding, NormalizeName,
     OperatorGrammar, OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering,
-    ProbeDependency, PublicContent, RequirementGate, RequirementResolution,
+    ProbeDependency, PublicContent, RecognisedRequirement, RequirementGate, RequirementResolution,
     RequirementRewriteShape, RewriteTarget, SourcePolicy, bare_meaning,
     classify_requirement_rewrite_shape, fit_segments, format_version_replacing_by_shape,
     requirement_is_compound, up_to_date_for_comparators_via_compiled_matcher,
@@ -4491,6 +4493,7 @@ mod tests {
     use super::*;
     use crate::lsp_helpers::test_support::*;
     use crate::osv::{SkipReason, StructuralSkipReason};
+    use crate::test_util::recognised;
     use crate::{DependencySource, PackageName, VersionReq};
     use std::assert_matches;
 
@@ -6485,8 +6488,15 @@ mod tests {
             name_range: Range::default(),
         };
         assert_eq!(
-            formatter.format_version_replacing_for(&dep, &ConcreteVersion::new("1.2.3"), "1.0.0"),
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2.3"), "1.0.0")
+            formatter.format_version_replacing_for(
+                &dep,
+                &ConcreteVersion::new("1.2.3"),
+                recognised(&formatter, "1.0.0")
+            ),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2.3"),
+                recognised(&formatter, "1.0.0")
+            )
         );
     }
 

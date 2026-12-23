@@ -212,8 +212,8 @@ user- or machine-level file can send every package of an ecosystem to another so
 Bundler, Dart, Composer, Maven and Gradle, for example through `PIP_INDEX_URL`, `PUB_HOSTED_URL`, a
 Maven `settings.xml` mirror or a Gradle init script, `deps-cli`,
 `deps-lsp` and `check_manifest` of [`deps-mcp`](mcp.md) do not ask a public registry about those
-packages, so they have no version data and count as unchecked: `--fail-on unchecked` fails on them.
-Each setting is named once, without its value:
+packages. Except in the PyPI case below, they have no version data and count as unchecked:
+`--fail-on unchecked` fails on them. Each setting is named once, without its value:
 
 ```text
 PIP_INDEX_URL may send PyPI packages to another source, so they were not checked against public registries
@@ -225,6 +225,22 @@ or understood counts the same way. To get the checks back, run without the setti
 For PyPI, the same applies to a `PIP_CONSTRAINT`, `PIP_REQUIREMENT` or `UV_CONSTRAINT` that is a URL
 or a relative file found neither in the project directory nor above it. Use an absolute path to a
 readable file.
+
+<a id="operator-index"></a>**Your own PyPI index.** When your settings do nothing but replace PyPI
+with one index, `deps-cli` and `deps-lsp` ask that index for versions instead of leaving the packages
+unchecked. `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX` and `index-url` under `[global]` in
+your user `pip.conf` qualify.
+[Your own package index](ecosystems/pypi.md#your-own-package-index) lists the conditions.
+`deps-mcp` never queries such an index.
+
+These packages still are not sent to OSV, so they appear in the "registry not verified as a public
+mirror" note and `--fail-on unchecked` fails on them. If the index gives no data, the notice says
+which setting named it:
+
+```text
+the PyPI index set by PIP_INDEX_URL returned no data for at least one package, which was not checked
+the PyPI index set by PIP_INDEX_URL refused anonymous access (credentials are not used), so packages were not checked
+```
 
 ### GitHub token in CI
 
@@ -701,6 +717,16 @@ the fresh lockfile against every applied version:
 | Gradle (`gradle.lockfile`, `*.lockfile`) | `gradle --no-daemon --console=plain :<path>:dependencies ... --update-locks <group:artifact,...>` at the build root, one task per project directory that owns a lock file | the lockfile holds the target (a lock-file-only pin may hold a newer version) |
 | SwiftPM (`Package.resolved`) | `swift package resolve` (manifest edits), then `swift package update <identity>` (lock-file-only fixes) | same as Poetry |
 
+**Packages from your own PyPI index.** When at least one package to update comes from
+[the index your settings name](#operator-index), no Python lock tool (uv, Poetry, PDM, Pipenv) is
+started, because the tool may not read that setting and could ask public PyPI for a private name.
+The manifest edit stays, and the report shows `unsupported` with the reason `operator-index`. Run
+your lock tool yourself, with the index configured for it. Updates of packages whose index the
+manifest declares regenerate as usual.
+
+If you run uv against your own index, it writes the full index URL into `uv.lock`. Do not put a token
+in the URL path of an index if you commit that file.
+
 For PyPI, Bundler, Deno, Composer, Dart and Swift the lock file must sit beside the manifest, and for
 PyPI the lock file (`uv.lock`, `poetry.lock` or `pdm.lock`) must sit beside a `pyproject.toml`, and
 `Pipfile.lock` beside a `Pipfile`. Pipenv re-resolves only the named packages and never modifies the
@@ -1070,8 +1096,14 @@ current, and one of these reasons:
 | `the declared version is written with XML character references and cannot be safely rewritten: edit it by hand` |
 | `the declared version is part of an alias specifier and cannot be safely rewritten: edit it by hand` |
 | `the requirement spans several lines and is not rewritten: edit it by hand` |
+| `the declared requirement is in a syntax that is not recognised and is not rewritten: edit it by hand` |
 | `the called file or path does not exist at the target tag` |
 | `the requirement is pinned with --hash and the hashes would have to be regenerated: update it by hand or with the tool that generated the file` |
+
+The unrecognised-syntax reason means the ecosystem's rules do not positively accept the text as a
+version requirement, so rewriting it could destroy what you meant. It also applies to
+`--security-only`. See
+[Unrecognised Requirement Syntax](cross-ecosystem/version-diagnostics.md#unrecognised-requirement-syntax).
 
 The multi-line reason applies in any ecosystem to a requirement that spans lines and is not a plain
 literal: a backslash continuation, a wrapped XML element or a multi-line scalar.

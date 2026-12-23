@@ -1099,6 +1099,12 @@ jobs:
         shell: bash
         run: cargo nextest run --workspace --all-features -E 'test(probe_dependency_compile_fail)' --run-ignored ignored-only --profile ci --retries 0
 
+      - name: Run recognised_requirement_compile_fail (ignored for local speed, explicit in CI)
+        # Same rationale and flags as the `redacting_debug_compile_fail` step above.
+        if: ${{ !cancelled() && matrix.shard == 1 && (github.event_name != 'pull_request' || (matrix.os == 'ubuntu-latest' && matrix.rust == 'stable')) }}
+        shell: bash
+        run: cargo nextest run --workspace --all-features -E 'test(recognised_requirement_compile_fail)' --run-ignored ignored-only --profile ci --retries 0
+
       - name: Run doctests
         # Shard 1 carries the trybuild steps outside PRs, so doctests go to the last shard there;
         # in PRs shard 1 has no trybuild and takes the doctests to even out the Windows legs (#2059).

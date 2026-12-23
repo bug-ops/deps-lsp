@@ -176,7 +176,8 @@ value a plain `pypi.org` dependency gets — instead of showing no version data,
 `uv.toml`, in the project or in your user configuration, is not: unless it is `explicit` or points at
 public PyPI, the PyPI packages are left unchecked and you see a warning naming
 [the setting](../cli.md#operator-registry-settings). The same holds for pip and PDM configuration
-files and index variables that leave public PyPI.
+files and index variables that leave public PyPI, except in the case described in
+[Your own package index](#your-own-package-index).
 
 **Resolution order — the security-relevant rule**: whether an explicit
 `--index-url` (or Poetry `primary`/`default`-priority source, or a uv index with
@@ -328,11 +329,12 @@ whether the file declares an explicit `--index-url` primary:
 - Editing a file's index declarations does not take effect until it is next
   reparsed (edited, or the document reopened) — there is no dedicated file watcher
   for it yet.
-- `pip.conf`/`pip.ini` and `PIP_INDEX_URL`/`PIP_EXTRA_INDEX_URL` environment
-  variables are not read at all — a project relying solely on those (rather than
-  in-file `--index-url` flags) sees no improvement from this feature.
+- Index settings outside the manifest are queried only in the single-index case of
+  [Your own package index](#your-own-package-index).
 - `-r`/`-c` include propagation is not implemented: a file included via `-r
   base.txt` does not inherit the includer's index declarations, and vice versa.
+  With your own index set, index options inside included files are not seen:
+  a dependency is asked at your index even if pip would use the included file's.
 - A `[tool.uv.sources]` binding is only recognized for the `index = "<name>"`
   shape — `git =`, `path =`, and `workspace = true` bindings are a distinct
   concept (dependency provenance, not registry routing) and are not read.
@@ -341,6 +343,65 @@ whether the file declares an explicit `--index-url` primary:
   is actually known — if it ends up resolving via the implicit `pypi.org`
   fallback, its hover heading still omits the `pypi.org` project link (the same
   suppression a genuinely private dependency gets). No data-correctness impact.
+
+## Your Own Package Index
+
+If your company serves packages from a mirror such as devpi or Artifactory, you probably point pip or
+uv at it outside the project. When that is all your settings do, `deps-cli` and `deps-lsp` ask your
+index for versions, and never public PyPI. `deps-mcp` does not: it keeps reporting these packages as
+unchecked.
+
+```bash
+PIP_INDEX_URL=https://pypi.corp.example/simple deps-cli check requirements.txt
+```
+
+The editor integration reads the environment of the `deps-lsp` process.
+
+**Settings that qualify:**
+
+| Setting | Notes |
+|---|---|
+| `PIP_INDEX_URL` | environment variable |
+| `UV_INDEX_URL` | environment variable |
+| `UV_DEFAULT_INDEX` | environment variable, also written `name=url` |
+| `index-url` under `[global]` | your user `pip.conf`/`pip.ini` only |
+
+All of them that are set must name the same URL. A setting that holds the public PyPI URL is ignored.
+
+**The URL** must use `https` and must not contain a user name or password, a query, a fragment or
+`$`. Loopback, link-local and cloud-metadata addresses are refused.
+
+**Everything else keeps the packages unchecked**, with a
+[notice](../cli.md#operator-registry-settings) naming a setting:
+
+- two different URLs, or a URL that breaks the rules above;
+- `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `PIPENV_PYPI_MIRROR`,
+  `PDM_PYPI_URL`, the `*_NO_INDEX` and `*_FIND_LINKS` variables, or constraint and requirement
+  variables that reroute;
+- other source settings in any `pip.conf`, and an index in the machine-wide, virtual environment or
+  `PIP_CONFIG_FILE` ones;
+- index settings in any `uv.toml` or `pdm.toml`.
+
+**Your index replaces only the default.** A dependency moves to it only when the manifest says
+nothing about where it comes from. It stays unchecked when:
+
+- the file declares any index, public PyPI included, or `--no-index`, `--find-links` or a similar
+  option (a `Pipfile` with a `[[source]]` is such a file);
+- `[tool.uv.sources]` has an entry for it, or `[tool.uv.pip]` sets sources.
+
+A dependency whose declared source never reaches public PyPI is looked up there, as before.
+
+**Access is anonymous.** No credentials are read or sent, and `.netrc` and `keyring` are not
+consulted. A redirect away from your index's origin is refused. An index that refuses anonymous
+requests or returns nothing produces a notice, and there is no fallback to public PyPI.
+
+**Vulnerabilities are not checked.** Your index cannot be verified as a mirror of PyPI, so names are
+not sent to OSV or deps.dev, and `deps-cli check --fail-on unchecked` fails on these dependencies.
+
+**Lock files.** `deps-cli update --lockfile regenerate` starts no lock tool when a package it updates
+comes from your index; see
+[Regenerating the lockfile](../cli.md#regenerating-the-lockfile---lockfile-regenerate). uv writes the
+full index URL into `uv.lock`, so keep tokens out of the URL path.
 
 ## uv's Release-Age Window (`exclude-newer`)
 

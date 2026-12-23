@@ -78,7 +78,7 @@ impl Project {
     }
 }
 
-fn ecosystem(id: EcosystemId) -> Arc<dyn Ecosystem> {
+pub(super) fn ecosystem(id: EcosystemId) -> Arc<dyn Ecosystem> {
     let runtime = EcosystemRuntime::from_policy(
         &PolicyConfig::default(),
         &RegistryEnvironment::read(&MapEnv::new()),
@@ -169,7 +169,7 @@ fn run_gate() -> RegenerationGate {
     RegenerationGate::new(LockfileMode::Regenerate, DryRun::No, NetworkMode::Online)
 }
 
-fn inherit_runner() -> ToolRunner {
+pub(super) fn inherit_runner() -> ToolRunner {
     ToolRunner {
         deadline: Duration::from_mins(5),
         search_path: SearchPath::Inherit,

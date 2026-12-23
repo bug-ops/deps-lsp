@@ -410,8 +410,12 @@ mod tests {
     fn a_bare_hint_is_accepted_only_where_it_routes_back_to_its_ecosystem() {
         let mut policy = PolicyConfig::default();
         policy.cache.persistence = CachePersistence::Memory;
-        let (handles, _) =
-            deps_cli::runtime::build_runtime_handles(&policy, &MapEnv::new(), &OsvEndpoint::Public);
+        let (handles, _) = deps_cli::runtime::build_runtime_handles(
+            &policy,
+            &MapEnv::new(),
+            deps_core::operator_routing::OperatorRoutes::default(),
+            &OsvEndpoint::Public,
+        );
         let registry = handles.ecosystem_registry();
 
         for &id in EcosystemId::ALL {

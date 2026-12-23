@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use deps_core::NormalizeName;
 use serde::Deserialize;
 
 use super::command::NonEmpty;
@@ -19,6 +20,9 @@ impl Session<'_> {
             Located::Beside(path) => path,
             Located::Stop(outcome) => return Ok(outcome),
         };
+        if let Some(outcome) = self.operator_index_refusal(&located)? {
+            return Ok(outcome);
+        }
         let locker = located
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
@@ -32,6 +36,28 @@ impl Session<'_> {
                 path: self.display_lock_path(&located).shown,
             }),
         }
+    }
+
+    /// `Some(Unsupported)` when a pinned package was taken from the operator's index: a locker
+    /// that does not read the operator's settings would ask the public index for it.
+    fn operator_index_refusal(
+        &self,
+        located: &Path,
+    ) -> Result<Option<LockfileOutcome>, RegenerationError> {
+        let parsed = self.reparse_manifest()?;
+        let formatter = self.target.ecosystem.formatter();
+        let pinned_from_it = parsed.dependencies().into_iter().any(|dependency| {
+            dependency.is_from_operator_index() && {
+                let name = formatter.normalize_package_name(dependency.name());
+                self.pins.iter().any(|pin| pin.normalized == name)
+            }
+        });
+        Ok(pinned_from_it.then(|| {
+            unsupported(
+                Some(self.display_lock_path(located)),
+                UnsupportedReason::OperatorIndex,
+            )
+        }))
     }
 
     /// `Some(Unsupported)` unless the manifest is the file named `expected`, the one the locker

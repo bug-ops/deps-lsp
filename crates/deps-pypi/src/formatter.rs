@@ -7,8 +7,8 @@ use deps_core::NormalizeName;
 use deps_core::PackageName;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
+    OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
+    RequirementResolution, SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
 };
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use pep440_rs::{Operator, Version};
@@ -118,7 +118,12 @@ impl PackageRendering for PypiFormatter {
     /// precision, which sets the width of the range. A `||` union is returned unchanged: no
     /// single version replaces its branches without dropping some, so the planner reports it
     /// as a no-op rewrite instead of writing.
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         if parse_requirement(current).is_some_and(|requirement| requirement.is_union()) {
             return current.to_owned();
         }
@@ -193,6 +198,10 @@ impl PackageRendering for PypiFormatter {
 }
 
 impl RequirementResolution for PypiFormatter {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        parse_requirement(requirement.as_str()).is_some()
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -295,10 +304,10 @@ impl DependencyFormatter for PypiFormatter {
         &self,
         dep: &PypiDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
         let rendered = self.format_version_replacing(version, current);
-        if rendered == current {
+        if rendered == current.as_str() {
             return rendered;
         }
         dep.spacing.apply(&rendered)
@@ -310,9 +319,9 @@ impl DependencyFormatter for PypiFormatter {
         &self,
         dep: &PypiDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
-        match rewrite_shape(current) {
+        match rewrite_shape(current.as_str()) {
             Some(RewriteShape::Caret(_)) => format!("^{version}"),
             Some(RewriteShape::Tilde(_)) => format!("~{version}"),
             Some(RewriteShape::Exact | RewriteShape::EqualsSign) | None => {
@@ -428,6 +437,7 @@ mod tests {
     use super::*;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::{RequirementGate, RequirementStatus};
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         ">=1.0",
@@ -679,8 +689,10 @@ mod tests {
             ("~2.19", "2.31.0rc1", "~2.31.0rc1"),
             ("^1", "1!2.0", "^1!2.0"),
         ] {
-            let rewritten =
-                PypiFormatter.format_version_replacing(&ConcreteVersion::new(target), current);
+            let rewritten = PypiFormatter.format_version_replacing(
+                &ConcreteVersion::new(target),
+                recognised(&PypiFormatter, current),
+            );
             assert_eq!(rewritten, expected, "{current} -> {target}");
         }
     }
@@ -689,8 +701,10 @@ mod tests {
     #[test]
     fn other_poetry_shapes_use_the_pep440_rewrite() {
         for current in ["*", "2.19.*", "^2.19,<2.20", "^2.19,", ">=2.0 <2.20"] {
-            let rewritten =
-                PypiFormatter.format_version_replacing(&ConcreteVersion::new("2.33.0"), current);
+            let rewritten = PypiFormatter.format_version_replacing(
+                &ConcreteVersion::new("2.33.0"),
+                recognised(&PypiFormatter, current),
+            );
             assert_eq!(rewritten, ">=2.33.0,<3", "{current}");
         }
     }
@@ -699,8 +713,10 @@ mod tests {
     #[test]
     fn union_requirements_are_not_rewritten() {
         for current in ["^1 || ^2", "^1 | ^2", ">=1,<2 || >=3"] {
-            let rewritten =
-                PypiFormatter.format_version_replacing(&ConcreteVersion::new("2.33.0"), current);
+            let rewritten = PypiFormatter.format_version_replacing(
+                &ConcreteVersion::new("2.33.0"),
+                recognised(&PypiFormatter, current),
+            );
             assert_eq!(rewritten, current);
         }
     }
@@ -708,7 +724,10 @@ mod tests {
     #[test]
     fn pep440_rewrite_is_unaffected_by_poetry_shapes() {
         let rewrite = |current: &str| {
-            PypiFormatter.format_version_replacing(&ConcreteVersion::new("4.0.0"), current)
+            PypiFormatter.format_version_replacing(
+                &ConcreteVersion::new("4.0.0"),
+                recognised(&PypiFormatter, current),
+            )
         };
         for (current, expected) in [
             ("", ">=4.0.0,<5"),
@@ -716,10 +735,10 @@ mod tests {
             (">= 1.0, < 2.0", ">=4.0.0,<5"),
             ("!=1.5", ">=4.0.0,<5"),
             ("==1.0", "==4.0.0"),
-            ("~=3", ">=4.0.0,<5"),
         ] {
             assert_eq!(rewrite(current), expected, "{current}");
         }
+        assert!(PypiFormatter.recognise_requirement("~=3").is_none());
     }
 
     #[test]
@@ -797,7 +816,8 @@ mod tests {
         assert_eq!(native, osv_version.as_str());
 
         for current in ["==2.20.0", "==2.20.*", "~=2.20", "~=2.20.0", ">=2.20,<2.21"] {
-            let edit_text = formatter.format_version_replacing(&native, current);
+            let edit_text =
+                formatter.format_version_replacing(&native, recognised(&formatter, current));
             assert!(
                 formatter.version_satisfies_requirement(&native, &VersionReq::new(&edit_text)),
                 "current={current:?} produced edit_text={edit_text:?}, which does not admit {native:?}"
@@ -828,67 +848,96 @@ mod tests {
         let formatter = PypiFormatter;
 
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "===1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2"),
+                recognised(&formatter, "===1.0")
+            ),
             "===1.2"
         );
 
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "==1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2"),
+                recognised(&formatter, "==1.0")
+            ),
             "==1.2"
         );
 
         // #2230: a union is never rewritten.
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("4.0"), "^1.0 || ^3.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("4.0"),
+                recognised(&formatter, "^1.0 || ^3.0")
+            ),
             "^1.0 || ^3.0"
         );
 
         // #2230: Poetry's single `=` keeps its spelling, so the version in use is a no-op edit.
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "=1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2"),
+                recognised(&formatter, "=1.0")
+            ),
             "=1.2"
         );
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.34.2"), "=2.34.2"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.34.2"),
+                recognised(&formatter, "=2.34.2")
+            ),
             "=2.34.2"
         );
 
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.6.2"), "==1.4.*"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.6.2"),
+                recognised(&formatter, "==1.4.*")
+            ),
             "==1.6.*"
         );
 
         // `~=` truncates to the pin's own precision, never over-specifies
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.26.4"), "~=1.24"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.26.4"),
+                recognised(&formatter, "~=1.24")
+            ),
             "~=1.26"
         );
 
-        // `~=3` has a single release segment, invalid PEP 440 on its own; falls back to default
-        assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("4.0.0"), "~=3"),
-            ">=4.0.0,<5"
-        );
+        // `~=3` has a single release segment, invalid PEP 440 on its own, so never rewritten
+        assert!(formatter.recognise_requirement("~=3").is_none());
 
         // N1 fix: an `==` term wins regardless of position, since pep440_rs sorts
         // specifiers by version rather than preserving source order
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "==1.0, !=1.0.1"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2"),
+                recognised(&formatter, "==1.0, !=1.0.1")
+            ),
             "==1.2"
         );
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2"), "!=0.9, ==1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2"),
+                recognised(&formatter, "!=0.9, ==1.0")
+            ),
             "==1.2"
         );
 
         assert_eq!(
-            formatter
-                .format_version_replacing(&ConcreteVersion::new("2.0.0"), ">=1.0, !=1.5, <2.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, ">=1.0, !=1.5, <2.0")
+            ),
             ">=2.0.0,<3"
         );
 
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), ">=1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, ">=1.0")
+            ),
             ">=2.0.0,<3"
         );
     }
@@ -905,11 +954,17 @@ mod tests {
         let formatter = PypiFormatter;
 
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.0.2"), "~=1.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.0.2"),
+                recognised(&formatter, "~=1.0")
+            ),
             "~=1.0.2"
         );
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.0.2"), "==1.0.*"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.0.2"),
+                recognised(&formatter, "==1.0.*")
+            ),
             "==1.0.2"
         );
 
@@ -917,7 +972,10 @@ mod tests {
         // untruncated fallback text is identical to the truncated one, so
         // this is a genuine no-op either way (unaffected by the fallback).
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.0.2"), "~=1.0.2"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.0.2"),
+                recognised(&formatter, "~=1.0.2")
+            ),
             "~=1.0.2"
         );
         // `==V.*` has no floor semantics (it is a release-prefix match, not
@@ -925,7 +983,10 @@ mod tests {
         // no-op" fallback for it — the wildcard is narrowed to an exact pin
         // instead, which is always at least as safe as leaving it alone.
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.0.2"), "==1.0.2.*"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.0.2"),
+                recognised(&formatter, "==1.0.2.*")
+            ),
             "==1.0.2"
         );
     }
@@ -949,6 +1010,7 @@ mod tests {
                 section: crate::types::PypiDependencySection::Dependencies,
                 source: crate::types::PypiDependencySource::Registry,
                 index_route: None,
+                index_declaration: crate::config::IndexDeclaration::Silent,
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
@@ -1078,6 +1140,7 @@ mod tests {
             section: PypiDependencySection::Dependencies,
             source: PypiDependencySource::Registry,
             index_route: None,
+            index_declaration: crate::config::IndexDeclaration::Silent,
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
@@ -1146,6 +1209,7 @@ mod tests {
             section: PypiDependencySection::Dependencies,
             source: PypiDependencySource::Registry,
             index_route,
+            index_declaration: crate::config::IndexDeclaration::Silent,
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,

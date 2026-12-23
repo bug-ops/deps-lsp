@@ -35,7 +35,9 @@ use std::sync::Arc;
 use deps_core::config_trust::{OperatorEnvName, OperatorPath, may_exist};
 use deps_core::fs_probe::{self, EntryKind};
 use deps_core::net_policy::EnvSource;
-use deps_core::operator_routing::{OperatorRoute, OperatorRouting, OperatorSetting};
+use deps_core::operator_routing::{
+    OperatorRoute, OperatorRoutes, OperatorRouting, OperatorSetting,
+};
 use deps_core::{EcosystemId, PackageName};
 
 /// Largest configuration or manifest file that is read.
@@ -556,11 +558,31 @@ impl OperatorConfig {
     }
 }
 
+/// The [`OperatorRoutes`] of this process: the settings of `env`, the invoking user's home
+/// directory and the machine's configuration files.
+///
+/// Every driving adapter builds its routes here. Index queries are off: one that sends
+/// requests to an operator's index says so with [`OperatorRoutes::with_index_queries`].
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use deps_core::net_policy::ProcessEnv;
+/// use deps_engine::routing::process_operator_routes;
+///
+/// let routes = process_operator_routes(Arc::new(ProcessEnv)).with_index_queries();
+/// ```
+#[must_use]
+pub fn process_operator_routes(env: Arc<dyn EnvSource + Send + Sync>) -> OperatorRoutes {
+    OperatorRoutes::new(Arc::new(OperatorConfig::new(OperatorPath::home(), env)))
+}
+
 impl OperatorRouting for OperatorConfig {
     fn judge(&self, ecosystem: EcosystemId, project: Option<&Path>) -> OperatorRoute {
         let oracle = &self.oracle;
         let found = match ecosystem {
-            EcosystemId::Pypi => python::operator(oracle, project),
+            EcosystemId::Pypi => return python::route(oracle, project),
             EcosystemId::Bundler => packages::bundler_operator(oracle, project),
             EcosystemId::Dart => packages::dart_operator(oracle),
             EcosystemId::Composer => packages::composer_operator(oracle),

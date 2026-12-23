@@ -71,6 +71,21 @@ satisfies zero versions" question to ask) — and is deliberately conservative:
 **Not yet implemented:** a separate informational diagnostic for a requirement that only
 matches prerelease versions.
 
+## Unrecognised Requirement Syntax
+
+deps-lsp and `deps-cli update` rewrite a requirement only when its syntax is positively recognised by
+the ecosystem's own rules. A typo or a foreign form such as `foo:^1.0.0` or `=>1.0` stays exactly as
+you wrote it: no update lens, "Update to" action, unsatisfiable fix or vulnerability fix writes over
+it. `deps-cli update` reports the row as `skipped`
+([reasons](../cli.md#selecting-one-semver-level---only)).
+
+The diagnostics themselves do not change, so such a dependency can still be reported as outdated.
+Fix the requirement by hand.
+
+"Recognised" follows each ecosystem, so an operator valid in one can be refused in another: `~>1.0`
+is fine in a `Gemfile` and refused in `Cargo.toml`. In Composer, `dev-*`, `*-dev` and `#reference`
+forms are never rewritten.
+
 ## Code Action: Fix Unsatisfiable Requirement
 
 A dependency flagged by the diagnostic above gets a `QUICKFIX` titled `Fix unsatisfiable

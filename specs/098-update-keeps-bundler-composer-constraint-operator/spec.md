@@ -253,6 +253,33 @@ Aggregate targets: 100% of rows above pass; 0 byte differences in the existing t
 - The same rule applies to Poetry: bare, caret and tilde requirements are matched as ranges and keep their operator and precision when rewritten (issues #2213, #2220, PR #2237).
 - Poetry requirements read `||`/`|` unions, whitespace-separated clauses and `=1.0` as an exact pin. A union is a non-empty set of branches: a version is admitted if any branch admits it, and the fallback guard rejects a version if any branch explicitly excludes it (`!=`). A union is checked but never rewritten: it is reported as not rewritable (`Unplannable` with `NoOpRewrite`) and never written, in the update-all lens, `deps-cli update` and per-position actions. Space-separated clauses are rewritten like comma clauses (`>=X,<N`), and `=1.0` keeps its spelling (#2230).
 
+## Recognised-requirement gate (#2506)
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-019 | THE SYSTEM SHALL rewrite declared requirement text only when the ecosystem's formatter positively recognises it (bounded, not a placeholder, syntax in the table below); the four render methods that take the declared text accept only the proof token `RecognisedRequirement` | must |
+| FR-020 | WHEN the text is not recognised THE SYSTEM SHALL leave the manifest byte-identical and report the refusal where a report exists: `UnplannableReason::UnrecognisedRequirement` (after the span defects, ahead of a release-age hold) or `VulnFixSkip::UnrecognisedRequirement` (after every existing skip reason). Lock regeneration refuses as before when no token exists | must |
+| FR-021 | Every `EcosystemId` SHALL supply rows to the write and declaration corpus test through an exhaustive `match` | must |
+
+| Ecosystem | Recognised |
+|---|---|
+| Cargo, Swift | `semver::VersionReq::parse` succeeds; nothing else |
+| Bundler | comma-separated constraints, each an optional `=`, `!=`, `>`, `<`, `>=`, `<=` or `~>` and a valid RubyGems version (`*` is not one) |
+| npm, Deno | no comma; every `\|\|` branch is non-empty and is `operand - operand` or whitespace-separated comparators with no operator or `<`, `<=`, `>`, `>=`, `=`, `~`, `~>`, `^`; operand: optional `v`, one to three parts (`x`, `X`, `*` or a number without leading zero), `-pre` only after three parts, optional `+build` |
+| Dart | `any`, or whitespace-separated comparators with no operator or `<`, `<=`, `>`, `>=`, `^`; digit-led operand, no `v`, no `*`, no comma, pipe or hyphen range |
+| Composer | the shared comparator grammar plus an `@stability` suffix (attached, separate or alone), minus `dev-*`, `*-dev` and `#reference` |
+| PyPI | `parse_requirement` succeeds |
+| Go | exactly one `v`-led version, no operator |
+| NuGet | version, float or interval with digit-led bounds |
+| Maven | one interval or a union of them, or one named version of `[0-9A-Za-z._+-]`, minus channel keywords |
+| Gradle | as Maven, plus reversed brackets and dynamic versions (`1.+`), with the strict marker `!!` split off first; a part may also be exactly `latest.integration`, `latest.milestone` or `latest.release` (never an interval bound); bare `latest`, other `latest.*` and `LATEST`/`RELEASE` are refused |
+| GitHub Actions, pre-commit, GitLab CI | SHA, or a tag or branch without `:` or `@` |
+
+Recognised does not mean rewritten: unions and other bounded ranges stay no-ops with their earlier reason. Diagnostics still classify unrecognised text as before (only the write is refused). Breaking public API change, approved by the user.
+
+> [!warning] Limits of the type guarantee
+> `ManifestEdit` has public fields, `format_version_for_text_edit` and `format_version_exact_pin` are not gated, and the token is not tied to one formatter or dependency. The corpus test covers today's write paths.
+
 ## 10. See Also
 
 - [[constitution]] — project principles

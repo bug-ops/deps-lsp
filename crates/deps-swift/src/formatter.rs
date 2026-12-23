@@ -245,6 +245,10 @@ impl PackageRendering for SwiftFormatter {
 }
 
 impl RequirementResolution for SwiftFormatter {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        semver::VersionReq::parse(requirement.as_str()).is_ok()
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -418,6 +422,7 @@ impl DependencyFormatter for SwiftFormatter {
 mod tests {
     use super::*;
     use crate::scm::SwiftRequirementForm;
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "1",
@@ -1200,8 +1205,11 @@ mod tests {
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
         };
-        let rewritten =
-            fmt.format_version_replacing_for(&dep, &ConcreteVersion::new("2.40.0"), "1.5.0");
+        let rewritten = fmt.format_version_replacing_for(
+            &dep,
+            &ConcreteVersion::new("2.40.0"),
+            recognised(&fmt, "1.5.0"),
+        );
         assert_eq!(rewritten, "2.40.0");
     }
 

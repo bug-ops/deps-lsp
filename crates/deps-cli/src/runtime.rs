@@ -12,8 +12,6 @@ use deps_core::operator_routing::OperatorRoutes;
 use deps_core::osv::{OsvClient, OsvEndpoint};
 use deps_core::policy_config::{PolicyConfig, WorkspaceRegistriesEffect};
 use deps_core::{DepsDevClient, EcosystemRegistry, HttpCache, NetworkMode};
-#[cfg(not(test))]
-use deps_engine::routing::OperatorConfig;
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,12 +23,14 @@ use std::time::Duration;
 /// ```
 /// use deps_cli::runtime::build_runtime_handles;
 /// use deps_core::net_policy::MapEnv;
+/// use deps_core::operator_routing::OperatorRoutes;
 /// use deps_core::osv::OsvEndpoint;
 /// use deps_core::policy_config::PolicyConfig;
 ///
 /// let (_handles, warnings) = build_runtime_handles(
 ///     &PolicyConfig::default(),
 ///     &MapEnv::default(),
+///     OperatorRoutes::default(),
 ///     &OsvEndpoint::Public,
 /// );
 /// assert!(warnings.is_empty());
@@ -280,25 +280,11 @@ fn apply_test_http_mirror(
     }
 }
 
-/// The operator's own settings, which the parsers judge the public registry by (#2614).
-#[cfg(not(test))]
-fn operator_routes(source: impl EnvSource + Send + Sync + 'static) -> OperatorRoutes {
-    OperatorRoutes::new(Arc::new(OperatorConfig::new(
-        deps_core::config_trust::OperatorPath::home(),
-        Arc::new(source),
-    )))
-}
-
-/// Unit tests must not be judged by the settings of the machine they run on.
-#[cfg(test)]
-fn operator_routes(_: impl EnvSource) -> OperatorRoutes {
-    OperatorRoutes::default()
-}
-
 /// Builds the handles for `policy`, reading registry routing from `source`.
 ///
-/// The parsers of the registry also read the operator's package manager settings, from `source`,
-/// the home directory and the machine's configuration files.
+/// The parsers of the registry judge the public registry by `routes`, the operator's package
+/// manager settings: [`process_operator_routes`](deps_engine::routing::process_operator_routes)
+/// for this process, [`OperatorRoutes::default`] to judge nothing.
 ///
 /// The warnings are returned in the order they were found; the caller reports them.
 ///
@@ -308,12 +294,17 @@ fn operator_routes(_: impl EnvSource) -> OperatorRoutes {
 /// use deps_core::policy_config::PolicyConfig;
 /// use deps_cli::runtime::build_runtime_handles;
 /// use deps_core::net_policy::MapEnv;
+/// use deps_core::operator_routing::OperatorRoutes;
 /// use deps_core::osv::OsvEndpoint;
 ///
 /// let environment = MapEnv::new();
 /// let endpoint = OsvEndpoint::from_env(&environment).unwrap();
-/// let (handles, warnings) =
-///     build_runtime_handles(&PolicyConfig::default(), &environment, &endpoint);
+/// let (handles, warnings) = build_runtime_handles(
+///     &PolicyConfig::default(),
+///     &environment,
+///     OperatorRoutes::default(),
+///     &endpoint,
+/// );
 /// assert!(warnings.is_empty());
 /// let _guard = handles.egress_notice_guard("my-tool");
 /// ```
@@ -321,6 +312,7 @@ fn operator_routes(_: impl EnvSource) -> OperatorRoutes {
 pub fn build_runtime_handles(
     policy: &PolicyConfig,
     source: &(impl EnvSource + Clone + Send + Sync + 'static),
+    routes: OperatorRoutes,
     osv_endpoint: &OsvEndpoint,
 ) -> (RuntimeHandles, Vec<StartupWarning>) {
     let environment = RegistryEnvironment::read(source);
@@ -337,10 +329,9 @@ pub fn build_runtime_handles(
     // resolution hit the same mtime-keyed cache instance, instead of each parsing the lock
     // file independently — the same double-parse `deps-lsp`'s `ServerState` avoids.
     let lockfile_cache = Arc::new(deps_core::lockfile::LockFileCache::new());
-    let operator_routes = operator_routes(source.clone());
     let ecosystem_runtime = EcosystemRuntime::from_policy(policy, &environment)
         .with_lockfile_cache(Arc::clone(&lockfile_cache))
-        .with_operator_routing(operator_routes.clone());
+        .with_operator_routing(routes.clone());
     #[cfg(all(feature = "test-util", feature = "npm"))]
     let ecosystem_runtime = with_test_npm_public_base(ecosystem_runtime, source, &mut warnings);
     #[cfg(feature = "swift")]
@@ -368,7 +359,7 @@ pub fn build_runtime_handles(
         lockfile_cache,
         cache,
         ecosystem_registry,
-        operator_routes,
+        operator_routes: routes,
     };
     (handles, warnings)
 }
@@ -387,7 +378,12 @@ mod runtime_handles_tests {
             policy.cache.enabled = enabled;
             policy.cache.persistence = CachePersistence::Disk;
 
-            let (handles, _) = build_runtime_handles(&policy, &MapEnv::new(), &OsvEndpoint::Public);
+            let (handles, _) = build_runtime_handles(
+                &policy,
+                &MapEnv::new(),
+                OperatorRoutes::default(),
+                &OsvEndpoint::Public,
+            );
 
             assert_eq!(handles.cache().cache_mode(), expected);
         }

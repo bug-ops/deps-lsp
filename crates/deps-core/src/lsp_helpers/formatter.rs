@@ -143,12 +143,9 @@ impl<T: PackageNaming + ?Sized> NormalizeName for T {
 /// [`format_version_replacing_for`](DependencyFormatter::format_version_replacing_for)) never change a
 /// requirement's semantics unless the ecosystem has explicitly opted in to that transformation.
 ///
-/// Since #1391, implementors of [`format_version_replacing`](Self::format_version_replacing)/
-/// [`format_version_replacing_for`](DependencyFormatter::format_version_replacing_for) need not guard against
-/// an unexpanded placeholder themselves: [`crate::edit::replacement_text`] is the only
-/// production path that calls into either method, and it never does so once
-/// [`RequirementResolution::bounded_requirement_is_placeholder`]
-/// says `true` for the requirement being replaced.
+/// The declared text those methods replace arrives as a [`RecognisedRequirement`], so
+/// implementors need not guard against a placeholder or a syntax their
+/// [`RequirementResolution::recognises_bounded_requirement`] refuses (#1391, #2506).
 pub trait PackageRendering: Send + Sync {
     /// Format version string for code action text edit.
     fn format_version_for_text_edit(&self, version: &ConcreteVersion) -> String;
@@ -163,7 +160,11 @@ pub trait PackageRendering: Send + Sync {
     /// silently change the requirement's semantics — e.g. PyPI's `==1.0.1`
     /// pin becoming `>=1.0.1,<2` on "update version" would defeat the point
     /// of pinning.
-    fn format_version_replacing(&self, version: &ConcreteVersion, _current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        _current: RecognisedRequirement<'_>,
+    ) -> String {
         self.format_version_for_text_edit(version)
     }
 
@@ -189,7 +190,7 @@ pub trait PackageRendering: Send + Sync {
     fn format_version_exact_pin_replacing(
         &self,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> Option<String> {
         let _ = current;
         self.format_version_exact_pin(version)
@@ -1852,6 +1853,35 @@ pub trait RequirementResolution: Send + Sync {
         false
     }
 
+    /// Whether `requirement` is in a syntax this ecosystem positively recognises, and so may
+    /// be rewritten (#2506).
+    ///
+    /// An implementor answers `true` only for text whose every part it understands: a
+    /// renderer is handed nothing else, through [`RequirementGate::recognise_requirement`].
+    /// Placeholders are refused there first, whatever this answers.
+    ///
+    /// Default: comparators over numeric or wildcard operands
+    /// ([`is_strict_comparator_list`](crate::lsp_helpers::is_strict_comparator_list)), with the
+    /// operators of every ecosystem together. It therefore accepts syntax any one ecosystem
+    /// rejects and serves test formatters only: a shipped ecosystem must override it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::{RequirementGate, RequirementResolution};
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// assert!(DefaultFormatter.recognise_requirement(">=1.0, <2").is_some());
+    /// assert!(DefaultFormatter.recognise_requirement("[1.0,2.0)").is_none());
+    /// ```
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        super::requirement_shape::is_strict_comparator_list(requirement.as_str(), |_, operand| {
+            super::requirement_shape::is_version_operand(operand)
+        })
+    }
+
     /// Check if a version satisfies a requirement string.
     ///
     /// General constraint check (e.g. for completion/candidate filtering) — not the
@@ -2301,6 +2331,32 @@ pub trait RequirementResolution: Send + Sync {
     }
 }
 
+/// Proof that a declared requirement is in a syntax its formatter recognises (#2506).
+///
+/// Only [`RequirementGate::recognise_requirement`] creates it, so a renderer that takes it
+/// cannot be handed unchecked text. It does not tie the text to one formatter or dependency,
+/// and a [`ManifestEdit`](crate::edit::ManifestEdit) can still be assembled by hand.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lsp_helpers::RecognisedRequirement;
+///
+/// fn declared(requirement: RecognisedRequirement<'_>) -> &str {
+///     requirement.as_str()
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecognisedRequirement<'a>(&'a str);
+
+impl<'a> RecognisedRequirement<'a> {
+    /// The recognised text, exactly as declared.
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
 /// The un-overridable entry point for requirement resolution questions.
 ///
 /// Rust cannot mark a trait method non-overridable, so this trait supplies the guarantee
@@ -2326,6 +2382,25 @@ pub trait RequirementResolution: Send + Sync {
 /// deps_core::lsp_helpers::RequirementGate;`) to keep using method syntax — it covers
 /// `&dyn EcosystemFormatter` the same way `RequirementResolution` itself does.
 pub trait RequirementGate: RequirementResolution {
+    /// The proof the renderers of declared text require: `Some` when `current` is within
+    /// [`MAX_REQUIREMENT_LEN`](crate::lsp_helpers::MAX_REQUIREMENT_LEN), no placeholder, and
+    /// [recognised](RequirementResolution::recognises_bounded_requirement).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::{RequirementGate, RequirementResolution};
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// let declared = DefaultFormatter.recognise_requirement("^1.2").unwrap();
+    /// assert_eq!(declared.as_str(), "^1.2");
+    /// assert!(DefaultFormatter.recognise_requirement("{{ version }}").is_none());
+    /// assert!(DefaultFormatter.recognise_requirement("=>1.0").is_none());
+    /// ```
+    fn recognise_requirement<'a>(&self, current: &'a str) -> Option<RecognisedRequirement<'a>>;
+
     /// Whether `requirement` could not be resolved to a concrete version constraint
     /// ([`RequirementResolution::bounded_requirement_is_unresolved`]). An oversized requirement
     /// is unmodellable and reported `true`.
@@ -2502,6 +2577,14 @@ pub trait RequirementGate: RequirementResolution {
 }
 
 impl<T: RequirementResolution + ?Sized> RequirementGate for T {
+    fn recognise_requirement<'a>(&self, current: &'a str) -> Option<RecognisedRequirement<'a>> {
+        let requirement = VersionReq::new(current);
+        let bounded = BoundedVersionReq::new(&requirement)?;
+        (!self.bounded_requirement_is_placeholder(bounded)
+            && self.recognises_bounded_requirement(bounded))
+        .then_some(RecognisedRequirement(current))
+    }
+
     fn requirement_is_unresolved(&self, requirement: &VersionReq) -> bool {
         BoundedVersionReq::new(requirement)
             .is_none_or(|requirement| self.bounded_requirement_is_unresolved(requirement))
@@ -3072,7 +3155,7 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
         &self,
         dep: &Self::Dep,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
         let _ = dep;
         PackageRendering::format_version_replacing(self, version, current)
@@ -3092,7 +3175,7 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
         &self,
         dep: &Self::Dep,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
         self.format_version_replacing_for(dep, version, current)
     }

@@ -418,7 +418,7 @@ Use EARS notation. Prefix with FR-NNN.
 | An index URL resolves to an RFC1918/loopback host under the default `public_only` policy | Blocked by FR-008's policy → that entry drops from the chain (extras) or fails closed (explicit primary); permitted only under `all` |
 | Same package name present with different indexes on two separate requirement lines (rare but possible via multiple `-r` includes) | Out of scope for phase 1's per-file resolution model — documented limitation, not silently merged |
 | `-r base.txt` include declares `--index-url`, the includer file's own dependencies do not | Config does not propagate along the include graph in phase 1 — the includer's dependencies resolve against `pypi.org` unless it declares its own override. Documented known limitation (decided 2026-09-02), not implemented in phase 1 |
-| `pip.conf`/`PIP_INDEX_URL` present, no in-file `--index-url` | No effect in phase 1 (Out of Scope) — dependencies resolve exactly as they do today, against `pypi.org`, which is a known false-negative for that class of project |
+| `pip.conf`/`PIP_INDEX_URL` present, no in-file `--index-url` | A sole usable index is queried by `deps-lsp` and `deps-cli` (amendment r5, FR-015 to FR-024); any other routing setting leaves the dependencies unresolved ([[109-mcp-server/spec#FR-020\|109 FR-020]]) |
 
 ## 7. Success Criteria
 
@@ -487,6 +487,29 @@ Non-blocking, deliberately deferred:
   implementations exist and the actual duplication is visible, rather than
   speculatively generalizing now (matches this project's stated MVP/
   no-premature-abstraction principle).
+
+## Amendment r5: operator index (#2631)
+
+`deps-lsp` and `deps-cli` query the one index an operator configured in place of `pypi.org`. This supersedes, for these settings only, the phase-1 exclusion of `pip.conf` and `PIP_INDEX_URL` in Out of Scope, Edge Cases, Agent Boundaries and Open Questions. Approved by the user. See [[109-mcp-server/spec#FR-020|109 FR-020]] and [[084-unified-registry-trust-rule/spec#2. Requirements (EARS)|084 FR-008]].
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-015 | Supported settings are those that replace the default index with one URL: `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX` (including `name=url`) and `[global] index-url` in a user-level pip config located through `OperatorPath` | must |
+| FR-016 | THE SYSTEM SHALL use an operator index only when every other routing setting is silent and all supported settings that are set agree on one URL; a conflict, an unreadable file or an unknown keeps the packages unresolved. A setting that holds the public URL is silent | must |
+| FR-017 | The URL SHALL be https without userinfo, query, fragment or `$`, classified as Trusted ([[084-unified-registry-trust-rule/spec\|084]]); loopback, link-local and metadata hosts are always refused | must, security |
+| FR-018 | THE SYSTEM SHALL request the index anonymously (no credential, netrc or keyring), over the Baseline egress tier and confined to the index's origin; search and metadata are disabled for this tier | must, security |
+| FR-019 | IF the index answers 401, 403, 404, a server error, times out, redirects off its origin or has no registered client THEN THE SYSTEM SHALL return no data and never ask `pypi.org`. One notice per setting and cause names the setting: index returned no data, or index refused anonymous access (401/403, stating that credentials are not used); a rerouting setting keeps its earlier notice. Affected packages count for `--fail-on unchecked`. Offline records nothing | must |
+| FR-020 | Only plain registry dependencies move to the operator index. A manifest chain that reaches the public index stays unresolved with the notice; private-only and named sources are unchanged. A dependency also stays unresolved when the manifest declares anything about its origin: an index, `--no-index` or `--find-links`, any `[tool.uv.sources]` entry for it, sources in `[tool.uv.pip]`, or a requirements option not known to name no source. `-r`/`-c` lines are not declarations | must, security |
+| FR-021 | OSV and deps.dev SHALL NOT be asked about a moved dependency; its coverage gap is reported as an unverified mirror | must, security |
+| FR-022 | Index queries are opt-in per adapter: `deps-cli` and `deps-lsp` opt in; `deps-mcp` does not, so its routing, notices and requests are unchanged (#2632 makes the routes an explicit input of each adapter) | must |
+| FR-023 | `update --lockfile regenerate` SHALL start no Python lock tool when at least one pin names a dependency that FR-020 moved to the operator index, whichever setting named it; the outcome is unsupported, reason `operator-index`. Without such a pin, regeneration is unaffected by operator index settings | must, security |
+| FR-024 | A token carried in the index URL path SHALL appear in no log, diagnostic, notice, JSON output or `Debug` | must, security |
+
+These stay unresolved with the rerouting notice (#2641): `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `PIPENV_PYPI_MIRROR`, `PDM_PYPI_URL`, `*_NO_INDEX`, `*_FIND_LINKS`, rerouting requirement or constraint variables, `PIP_CONFIG_FILE`, `.venv/pip.conf`, `/etc` and `XDG_CONFIG_DIRS` files, every `uv.toml` and `pdm.toml`, and other `pip.conf` keys.
+
+> [!warning] Accepted limits
+> - Index options inside files included by `-r`/`-c`, and Hatch `env-vars` index settings, are not read as index declarations (#2644).
+> - A lookup abandoned on a path without a fetch deadline records no notice.
 
 ## 10. See Also
 

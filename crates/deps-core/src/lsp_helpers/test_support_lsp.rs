@@ -729,8 +729,12 @@ impl PackageRendering for PinPreservingFormatter {
         format!(">={version}")
     }
 
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
-        if current.starts_with("==") {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        if current.as_str().starts_with("==") {
             format!("=={version}")
         } else {
             self.format_version_for_text_edit(version)
@@ -834,7 +838,11 @@ impl PackageRendering for TruncatingFormatter {
         version.to_string()
     }
 
-    fn format_version_replacing(&self, version: &ConcreteVersion, _current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        _current: RecognisedRequirement<'_>,
+    ) -> String {
         let mut parts = version.as_str().split('.');
         let major = parts.next().unwrap_or("0");
         let minor = parts.next().unwrap_or("0");

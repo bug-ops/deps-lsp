@@ -1,14 +1,50 @@
 //! URL-text redaction: strips embedded credentials, query strings, and fragments from a URL
 //! before it can reach a log line, an error payload, or a client-visible message.
 //!
-//! [`redact_userinfo`] and [`url_for_tracing`] are the two entry points; everything else in
-//! this module is their shared scanning machinery, private to this file except for
+//! [`redact_userinfo`] and [`url_for_tracing`] are the two entry points, and
+//! [`with_hidden_url_paths`] narrows the latter for a request whose path is itself a secret;
+//! everything else in this module is their shared scanning machinery, private to this file except for
 //! `is_authority_bearing_url` and `segment_has_credential_colon`, each visible to
 //! `super::key` (the sibling module) alone via `pub(super)`.
 
 use std::borrow::Cow;
 
 use super::key::sanitize_invisible;
+
+tokio::task_local! {
+    /// Set while the current task runs inside [`with_hidden_url_paths`].
+    static HIDE_URL_PATHS: ();
+}
+
+/// Runs `operation` with URL paths hidden from redacted output.
+///
+/// While it is polled, [`url_for_tracing`], and with it every
+/// [`RedactedUrl`](super::RedactedUrl), keeps only a URL's scheme, host and port:
+/// `https://host/***`. Text that is not such a URL becomes `***`.
+///
+/// For a request whose URL path may hold a secret, which token masking cannot tell from any
+/// other short segment. A value redacted inside stays hidden after `operation` ends.
+///
+/// Pass an `async` block: what runs before the first poll, such as the arguments of a function
+/// returning a future, is outside the scope. The scope belongs to the current task, so it does
+/// not reach into `tokio::spawn` or `spawn_blocking`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::redact::{url_for_tracing, with_hidden_url_paths};
+///
+/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// let url = "https://mirror.corp.example:8443/t0k3n/simple/";
+/// let hidden = with_hidden_url_paths(async { url_for_tracing(url) }).await;
+///
+/// assert_eq!(hidden, "https://mirror.corp.example:8443/***");
+/// assert_eq!(url_for_tracing(url), url);
+/// # });
+/// ```
+pub async fn with_hidden_url_paths<F: Future>(operation: F) -> F::Output {
+    HIDE_URL_PATHS.scope((), operation).await
+}
 
 /// Replaces any embedded `user:pass@`/`user@` userinfo component in `raw` with a fixed
 /// `***@` marker, for a caller to log or retain instead of the raw credential-bearing value.
@@ -2191,12 +2227,26 @@ pub fn url_for_tracing(raw: &str) -> String {
 /// serialize that query/fragment back into the output; the truncated-input case falls back to
 /// [`redact_userinfo`]'s own parse of the (shorter) truncated slice.
 #[must_use]
+pub(super) fn url_for_tracing_with_parsed(raw: &str, parsed: Option<url::Url>) -> String {
+    if HIDE_URL_PATHS.try_with(|()| ()).is_err() {
+        return redact_url(raw, parsed);
+    }
+    let origin = url::Url::parse(raw).map(|url| url.origin());
+    match origin {
+        Ok(origin) if origin.is_tuple() => {
+            format!("{}/***", redact_url(&origin.ascii_serialization(), None))
+        }
+        _ => "***".to_string(),
+    }
+}
+
+/// The redaction [`url_for_tracing`] applies outside [`with_hidden_url_paths`].
 #[expect(
     clippy::string_slice,
     reason = "`end` comes from `find` of ASCII '?'/'#' bytes on the raw input string, so it \
               always lands on a valid char boundary"
 )]
-pub(super) fn url_for_tracing_with_parsed(raw: &str, parsed: Option<url::Url>) -> String {
+fn redact_url(raw: &str, parsed: Option<url::Url>) -> String {
     // #866: truncate raw at the first `?`/`#` before redacting, not after — a credential-shaped
     // `@` in the query/fragment would otherwise get widened over by `extend_credential_at`,
     // consuming that boundary before it can be truncated and leaking the rest of the query.
@@ -2306,6 +2356,33 @@ pub fn strip_url_credentials(raw: &str) -> Option<url::Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hidden_paths_keep_only_an_origin() {
+        for (raw, shown) in [
+            (
+                "https://user:hunter2@mirror.corp.example/t0k3n/simple?key=1#frag",
+                "https://mirror.corp.example/***",
+            ),
+            ("http://127.0.0.1:8080/t0k3n", "http://127.0.0.1:8080/***"),
+            ("mirror.corp.example/t0k3n", "***"),
+            ("file:///home/me/t0k3n", "***"),
+            ("https://[bad/t0k3n", "***"),
+        ] {
+            let hidden = with_hidden_url_paths(async { url_for_tracing(raw) }).await;
+            assert_eq!(hidden, shown, "{raw}");
+        }
+    }
+
+    /// A value redacted inside the scope stays hidden once it is left.
+    #[tokio::test]
+    async fn a_url_redacted_in_the_scope_stays_hidden() {
+        let url = "https://mirror.corp.example/t0k3n/";
+        let held = with_hidden_url_paths(async { super::super::RedactedUrl::new(url) }).await;
+
+        assert_eq!(held.to_string(), "https://mirror.corp.example/***");
+        assert_eq!(url_for_tracing(url), url);
+    }
     use crate::test_util::scaling::{ExpectedGrowth, assert_scaling};
 
     #[test]

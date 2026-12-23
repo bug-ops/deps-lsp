@@ -21,8 +21,6 @@ use deps_core::{
     GossipFindings, LicensePolicy, NormalizedName, ParseResult, ParsedManifest,
     ResolvedCandidatesMap, ResolvedVersionsMap, TyposquatSignal,
 };
-#[cfg(not(test))]
-use deps_engine::routing::OperatorConfig;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1699,10 +1697,8 @@ fn matching_watch_effect<'a>(
 /// The settings of the user running the server, which its parsers judge the public registry by.
 #[cfg(not(test))]
 fn process_operator_routes() -> OperatorRoutes {
-    OperatorRoutes::new(Arc::new(OperatorConfig::new(
-        deps_core::config_trust::OperatorPath::home(),
-        Arc::new(deps_core::net_policy::ProcessEnv),
-    )))
+    deps_engine::routing::process_operator_routes(Arc::new(deps_core::net_policy::ProcessEnv))
+        .with_index_queries()
 }
 
 /// Unit tests must not be judged by the settings of the machine they run on.

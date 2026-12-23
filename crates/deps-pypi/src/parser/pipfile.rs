@@ -64,7 +64,7 @@ impl PypiParser {
         let ctx = IndexContext {
             dialect: TableDialect::Pipfile,
             config: &config,
-            uv_named_by_dep: &no_uv_bindings,
+            uv_sources: &no_uv_bindings,
             blocked_registries: RefCell::new(Vec::new()),
             rejected_registries: RefCell::new(Vec::new()),
             invalid_declarations: RefCell::new(Vec::new()),

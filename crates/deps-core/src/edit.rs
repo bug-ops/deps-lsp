@@ -99,8 +99,9 @@ pub fn requirement_is_placeholder_for(
 /// The only production path that rewrites a manifest's version-requirement text.
 ///
 /// `None` when [`requirement_is_placeholder_for`] says `current`/`dep`'s literal is an
-/// unexpanded placeholder, else `Some(formatter.format_version_replacing_for(dep, version,
-/// current))`.
+/// unexpanded placeholder, or `current` is not
+/// [recognised](crate::lsp_helpers::RequirementGate::recognise_requirement) (#2506), else
+/// `Some(formatter.format_version_replacing_for(dep, version, ..))`.
 ///
 /// Centralizing the placeholder gate here — rather than leaving it to each ecosystem's
 /// [`PackageRendering::format_version_replacing`](crate::lsp_helpers::PackageRendering::format_version_replacing)/
@@ -183,6 +184,7 @@ pub fn replacement_text<F: DependencyFormatter>(
     if requirement_is_placeholder_for(formatter, dep, current) {
         return None;
     }
+    let current = formatter.recognise_requirement(current)?;
     Some(formatter.format_version_replacing_for(dep, version, current))
 }
 
@@ -191,7 +193,7 @@ pub fn replacement_text<F: DependencyFormatter>(
 /// The rendering keeps the requirement's floor at `version` (see
 /// [`crate::lsp_helpers::DependencyFormatter::format_version_replacing_floor_for`]).
 ///
-/// Returns `None` for an unexpanded placeholder, exactly like [`replacement_text`].
+/// Returns `None` for a placeholder or unrecognised text, exactly like [`replacement_text`].
 #[must_use]
 pub fn floor_safe_replacement_text<F: DependencyFormatter>(
     formatter: &F,
@@ -202,6 +204,7 @@ pub fn floor_safe_replacement_text<F: DependencyFormatter>(
     if requirement_is_placeholder_for(formatter, dep, current) {
         return None;
     }
+    let current = formatter.recognise_requirement(current)?;
     Some(formatter.format_version_replacing_floor_for(dep, version, current))
 }
 
@@ -722,6 +725,9 @@ pub enum UnplannableReason {
     /// version is never distinguishable from a flagged one at write time, so neither is ever
     /// planned.
     LatestUnverified,
+    /// The declared requirement is in a syntax the ecosystem does not recognise (#2506), so it
+    /// is never rewritten.
+    UnrecognisedRequirement,
 }
 
 impl UnplannableReason {
@@ -745,7 +751,8 @@ impl UnplannableReason {
             Self::NonLiteralSpan
             | Self::EntityEncodedLiteral
             | Self::AliasedSpecifier
-            | Self::SplitAcrossLines => true,
+            | Self::SplitAcrossLines
+            | Self::UnrecognisedRequirement => true,
             Self::UnsafeLatestVersion
             | Self::NoOpRewrite
             | Self::LatestFlaggedByOsv
@@ -1257,6 +1264,19 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             });
         }
 
+        // Ahead of the hold too: waiting does not make the syntax writable.
+        if formatter
+            .recognise_requirement(version_req.as_str())
+            .is_none()
+        {
+            return Some(UpdateCandidate::Unplannable {
+                key,
+                name_range,
+                reason: UnplannableReason::UnrecognisedRequirement,
+                current: PlannedCurrent::Declared(version_req.clone()),
+            });
+        }
+
         // A held `latest` is reported, never written.
         if let Some(hold) = latest_hold(dep, &key, &versions, self.freshness) {
             return Some(UpdateCandidate::Held {
@@ -1281,7 +1301,7 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
             });
         }
 
-        // Unreachable after the gate above; fails closed rather than unwrapping.
+        // Unreachable after the two gates above; fails closed rather than unwrapping.
         let new_text = replacement_text(formatter, dep, latest, version_req.as_str())?;
         if strip_whitespace(&new_text) == strip_whitespace(literal_target) {
             return unplannable(key, UnplannableReason::NoOpRewrite);
@@ -1623,8 +1643,9 @@ fn writable_fallback_edits(
         *retry = request
             .dep
             .version_requirement()
+            .and_then(|current| formatter.recognise_requirement(current.as_str()))
             .and_then(|current| {
-                formatter.format_version_exact_pin_replacing(request.target, current.as_str())
+                formatter.format_version_exact_pin_replacing(request.target, current)
             })
             .filter(|text| *text != candidate.new_text)
             .map(|new_text| ManifestEdit {
@@ -1821,6 +1842,9 @@ pub enum VulnFixSkip {
     /// A rewrite is needed, but the version is not written at this declaration
     /// ([`RewriteRestriction::VersionElsewhere`]), so no writer touches it.
     VersionElsewhere,
+    /// The declared requirement is in a syntax the ecosystem does not recognise (#2506), so it
+    /// is never rewritten. Reported after every other reason.
+    UnrecognisedRequirement,
 }
 
 /// Per-dependency inputs [`resolve_recommended_fix`] consults beyond the advisories
@@ -2329,7 +2353,8 @@ pub fn plan_vulnerability_fix<F: DependencyFormatter>(
 /// [`VulnFixSkip::OversizedRequirement`], [`VulnFixSkip::UnresolvedPlaceholder`],
 /// [`VulnFixSkip::RequirementAlreadyResolves`], [`VulnFixSkip::NoReleaseTagForFix`],
 /// [`VulnFixSkip::CalledPathMissing`],
-/// [`VulnFixSkip::UnverifiedTarget`] (a commit pin whose tag list is unavailable), or
+/// [`VulnFixSkip::UnverifiedTarget`] (a commit pin whose tag list is unavailable),
+/// [`VulnFixSkip::UnrecognisedRequirement`] or
 /// [`VulnFixSkip::NoOpRewrite`] — the causes that can still make an edit unnecessary or
 /// impossible once the fix is already known resolved and verified.
 pub fn plan_verified_fix<F: DependencyFormatter>(
@@ -2404,9 +2429,13 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         return Err(VulnFixSkip::CalledPathMissing);
     }
 
-    // Unreachable after the gate above; fails closed rather than unwrapping.
     let Some(new_text) = floor_safe_replacement_text(formatter, dep, &fix_concrete, current) else {
-        return Err(VulnFixSkip::UnresolvedPlaceholder);
+        // Placeholders were refused above, so only unrecognised text is left; every other
+        // reason keeps its meaning by being reported first.
+        if dep.rewrite_restriction() == Some(RewriteRestriction::VersionElsewhere) {
+            return Err(VulnFixSkip::VersionElsewhere);
+        }
+        return Err(VulnFixSkip::UnrecognisedRequirement);
     };
     let literal_target = dep.version_literal().unwrap_or(current);
     if strip_whitespace(literal_target) == strip_whitespace(&new_text) {
@@ -2701,6 +2730,7 @@ mod tests {
     mod collect_update_tests {
         use super::*;
         use crate::lsp_helpers::PackageVersions;
+        use crate::lsp_helpers::RecognisedRequirement;
         use crate::lsp_helpers::test_support::{MOCK_FORMATTER, MockDep, MockParseResult, pkg};
         use crate::{EcosystemId, PackageName};
         use std::assert_matches;
@@ -3278,9 +3308,9 @@ mod tests {
                 fn format_version_replacing(
                     &self,
                     _version: &ConcreteVersion,
-                    current: &str,
+                    current: RecognisedRequirement<'_>,
                 ) -> String {
-                    current.to_string()
+                    current.as_str().to_string()
                 }
             }
             impl crate::lsp_helpers::RequirementResolution for NoOpFormatter {
@@ -3403,6 +3433,12 @@ mod tests {
                 }
             }
             impl crate::lsp_helpers::RequirementResolution for ShaPinResolvedFormatter {
+                fn recognises_bounded_requirement(
+                    &self,
+                    requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
+                ) -> bool {
+                    crate::lsp_helpers::is_git_ref_name(requirement.as_str())
+                }
                 fn is_bounded_requirement_up_to_date(
                     &self,
                     _requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
@@ -3491,6 +3527,12 @@ mod tests {
                 }
             }
             impl crate::lsp_helpers::RequirementResolution for UnpublishedFormatter {
+                fn recognises_bounded_requirement(
+                    &self,
+                    requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
+                ) -> bool {
+                    crate::lsp_helpers::is_git_ref_name(requirement.as_str())
+                }
                 fn is_bounded_requirement_up_to_date(
                     &self,
                     _requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
@@ -3842,6 +3884,7 @@ mod tests {
         use super::*;
         use crate::PackageName;
         use crate::VersionReq;
+        use crate::lsp_helpers::RecognisedRequirement;
         use crate::lsp_helpers::test_support::{
             MOCK_FORMATTER, MockDep, StrictSemverFormatter, pkg,
         };
@@ -3900,12 +3943,18 @@ mod tests {
             fn format_version_replacing(
                 &self,
                 version: &ConcreteVersion,
-                _current: &str,
+                _current: RecognisedRequirement<'_>,
             ) -> String {
                 format!("{version} # v-resolved")
             }
         }
         impl RequirementResolution for ShaPinFormatter {
+            fn recognises_bounded_requirement(
+                &self,
+                requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
+            ) -> bool {
+                crate::lsp_helpers::is_git_ref_name(requirement.as_str())
+            }
             fn bounded_requirement_is_unresolved(
                 &self,
                 _requirement: crate::lsp_helpers::BoundedVersionReq<'_>,
@@ -3951,7 +4000,11 @@ mod tests {
                 fn format_version_for_text_edit(&self, v: &ConcreteVersion) -> String {
                     v.to_string()
                 }
-                fn format_version_replacing(&self, v: &ConcreteVersion, _current: &str) -> String {
+                fn format_version_replacing(
+                    &self,
+                    v: &ConcreteVersion,
+                    _current: RecognisedRequirement<'_>,
+                ) -> String {
                     v.as_str().split('.').next().unwrap_or_default().to_owned()
                 }
                 fn package_url(&self, name: &PackageName) -> String {
@@ -3977,7 +4030,7 @@ mod tests {
                     &self,
                     _dep: &MockDep,
                     v: &ConcreteVersion,
-                    _current: &str,
+                    _current: RecognisedRequirement<'_>,
                 ) -> String {
                     v.to_string()
                 }
@@ -4173,7 +4226,7 @@ mod tests {
                 "\"1.0.2\"",
                 &dv,
                 FixTargetContext::default(),
-                &MOCK_FORMATTER,
+                &MOCK_FORMATTER.with_every_requirement_recognised(),
             );
             assert_eq!(planned, Err(VulnFixSkip::NoOpRewrite));
         }

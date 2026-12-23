@@ -959,6 +959,9 @@ impl PlannedUpdateItem {
             NotEditable::Unplannable(UnplannableReason::NoOpRewrite) => {
                 "no single unambiguous rewrite exists for this dependency's requirement syntax"
             }
+            NotEditable::Unplannable(UnplannableReason::UnrecognisedRequirement) => {
+                "the declared requirement is in a syntax that is not recognised and is not rewritten: edit it by hand"
+            }
             NotEditable::CalledPathMissing => {
                 "the called file or path does not exist at the target tag"
             }
@@ -2541,6 +2544,7 @@ pub fn apply_plan(
 
 #[cfg(test)]
 mod tests {
+    use deps_core::lsp_helpers::RecognisedRequirement;
     fn run_of(plan: &UpdatePlan) -> UpdateRun {
         UpdateRun {
             plan: plan.clone(),
@@ -4130,7 +4134,11 @@ mod tests {
         fn format_version_for_text_edit(&self, v: &deps_core::ConcreteVersion) -> String {
             v.to_string()
         }
-        fn format_version_replacing(&self, v: &deps_core::ConcreteVersion, _: &str) -> String {
+        fn format_version_replacing(
+            &self,
+            v: &deps_core::ConcreteVersion,
+            _: RecognisedRequirement<'_>,
+        ) -> String {
             v.as_str().split('.').next().unwrap_or_default().to_owned()
         }
         fn package_url(&self, name: &PackageName) -> String {
@@ -4156,7 +4164,7 @@ mod tests {
             &self,
             _dep: &TestDep,
             v: &deps_core::ConcreteVersion,
-            _current: &str,
+            _current: RecognisedRequirement<'_>,
         ) -> String {
             v.to_string()
         }

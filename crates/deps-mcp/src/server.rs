@@ -131,7 +131,13 @@ fn start(cli: Cli) -> Result<State, ServeError> {
         Vec::new()
     };
     let osv_endpoint = OsvEndpoint::from_env(&ProcessEnv)?;
-    let (handles, warnings) = build_runtime_handles(&config.policy, &ProcessEnv, &osv_endpoint);
+    let (handles, warnings) = build_runtime_handles(
+        &config.policy,
+        &ProcessEnv,
+        // No index queries: an operator's index is for the adapters that opt in (#2631).
+        deps_engine::routing::process_operator_routes(std::sync::Arc::new(ProcessEnv)),
+        &osv_endpoint,
+    );
     for warning in warnings {
         tracing::warn!("{warning}");
     }
@@ -311,7 +317,12 @@ mod tests {
         let mut policy = PolicyConfig::default();
         policy.cache.persistence = CachePersistence::Memory;
         policy.network.offline = true;
-        let (handles, _) = build_runtime_handles(&policy, &MapEnv::new(), &OsvEndpoint::Public);
+        let (handles, _) = build_runtime_handles(
+            &policy,
+            &MapEnv::new(),
+            deps_core::operator_routing::OperatorRoutes::default(),
+            &OsvEndpoint::Public,
+        );
         Server {
             state: Arc::new(State {
                 root: WorkspaceRoot::new(root).unwrap(),

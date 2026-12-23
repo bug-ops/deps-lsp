@@ -5,9 +5,10 @@ use std::ops::Bound;
 use crate::types::MavenDependency;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning, format_version_replacing_by_shape,
-    grammar_candidates, grammar_matcher, requirement_contains_template_placeholder,
+    OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
+    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
+    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    requirement_contains_template_placeholder,
 };
 use deps_core::{
     ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, is_safe_maven_coordinate_segment,
@@ -235,7 +236,12 @@ impl PackageRendering for MavenFormatter {
     /// bracket-wrapped hard pin (`[1.0.0]`) to bare would silently drop its upper bound (or,
     /// for the hard pin, its exclusivity), widening what the requirement accepts instead of
     /// updating it.
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         format_version_replacing_by_shape(
             version,
             current,
@@ -251,6 +257,18 @@ impl PackageRendering for MavenFormatter {
 }
 
 impl RequirementResolution for MavenFormatter {
+    /// One named version, or an interval or union of intervals.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        let requirement = requirement.as_str().trim();
+        deps_core::lsp_helpers::is_named_version(requirement)
+            || deps_core::lsp_helpers::count_intervals(
+                requirement,
+                deps_core::lsp_helpers::VersionOperand::Named,
+                deps_core::lsp_helpers::IntervalBrackets::Standard,
+            )
+            .is_some()
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_interval_set(requirement.as_str())
     }
@@ -349,6 +367,7 @@ impl DependencyFormatter for MavenFormatter {
 
 #[cfg(test)]
 mod tests {
+    use deps_core::test_util::recognised;
     #[test]
     fn latest_satisfying_skips_a_candidate_and_refuses_a_property() {
         use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
@@ -466,7 +485,10 @@ mod tests {
     fn test_format_version_replacing_bounded_range_refused() {
         let f = MavenFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("33.7.1-jre"), "[20.0,30.0)"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("33.7.1-jre"),
+                recognised(&f, "[20.0,30.0)")
+            ),
             "[20.0,30.0)"
         );
     }
@@ -477,7 +499,7 @@ mod tests {
     fn test_format_version_replacing_bracket_exact_pin_preserved() {
         let f = MavenFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), "[1.0.0]"),
+            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), recognised(&f, "[1.0.0]")),
             "[2.0.0]"
         );
     }
@@ -918,7 +940,7 @@ mod tests {
     fn test_format_version_replacing_resolved_requirement_still_rewritten() {
         let f = MavenFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), "1.0.0"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), recognised(&f, "1.0.0")),
             "1.2.0"
         );
     }

@@ -8,9 +8,9 @@ use deps_core::InvalidPackageName;
 use deps_core::PackageName;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, BuildMetadataPolicy, CandidateSet, DependencyFormatter, DiagnosticMessages,
-    DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
-    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
-    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
+    RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar,
+    bare_meaning, format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
 };
 use deps_core::normalize_operator_spacing;
 
@@ -117,7 +117,12 @@ impl PackageRendering for DartFormatter {
     /// since it is a genuinely wider range than bare on this ecosystem.
     ///
     /// [`RequirementRewriteShape::ExplicitCaret`]: deps_core::lsp_helpers::RequirementRewriteShape::ExplicitCaret
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         format_version_replacing_by_shape(
             version,
             current,
@@ -133,6 +138,33 @@ impl PackageRendering for DartFormatter {
 }
 
 impl RequirementResolution for DartFormatter {
+    /// `any`, or whitespace-separated `<`, `<=`, `>`, `>=`, `^` or bare comparators over
+    /// operands starting with a digit.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        use deps_core::lsp_helpers::ComparatorOperator;
+
+        let requirement = requirement.as_str().trim();
+        requirement == "any"
+            || (!requirement.contains([',', '|'])
+                && !requirement.split_whitespace().any(|token| token == "-")
+                && deps_core::lsp_helpers::is_strict_comparator_list(
+                    requirement,
+                    |operator, operand| {
+                        matches!(
+                            operator,
+                            ComparatorOperator::Bare
+                                | ComparatorOperator::Less
+                                | ComparatorOperator::LessOrEqual
+                                | ComparatorOperator::Greater
+                                | ComparatorOperator::GreaterOrEqual
+                                | ComparatorOperator::Caret
+                        ) && operand.starts_with(|c: char| c.is_ascii_digit())
+                            && !operand.contains('*')
+                            && deps_core::lsp_helpers::is_numeric_led_version(operand)
+                    },
+                ))
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -209,6 +241,7 @@ mod tests {
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+    use deps_core::test_util::recognised;
 
     #[test]
     fn discontinued_wording_and_rename_support() {
@@ -359,7 +392,10 @@ mod tests {
     fn test_format_version_replacing_compound_constraint_collapses_to_bare() {
         let f = DartFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.4.0"), ">=1.2.0 <2.0.0"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&f, ">=1.2.0 <2.0.0")
+            ),
             "1.4.0"
         );
     }
@@ -371,7 +407,7 @@ mod tests {
     fn test_format_version_replacing_bare_constraint_stays_bare_not_caret() {
         let f = DartFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), "1.5.0"),
+            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), recognised(&f, "1.5.0")),
             "2.0.0"
         );
     }
@@ -382,7 +418,7 @@ mod tests {
     fn test_format_version_replacing_explicit_caret_constraint_preserved() {
         let f = DartFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), "^1.5.0"),
+            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), recognised(&f, "^1.5.0")),
             "^2.0.0"
         );
     }
@@ -395,7 +431,7 @@ mod tests {
         let f = DartFormatter;
         for current in ["^0", "^0.0"] {
             assert_eq!(
-                f.format_version_replacing(&ConcreteVersion::new("0.3.2"), current),
+                f.format_version_replacing(&ConcreteVersion::new("0.3.2"), recognised(&f, current)),
                 "^0.3.2"
             );
         }
@@ -408,11 +444,11 @@ mod tests {
     fn test_format_version_replacing_single_bound_and_any_collapse_to_bare_pin() {
         let f = DartFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.4.0"), ">=1.2.0"),
+            f.format_version_replacing(&ConcreteVersion::new("1.4.0"), recognised(&f, ">=1.2.0")),
             "1.4.0"
         );
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.4.0"), "any"),
+            f.format_version_replacing(&ConcreteVersion::new("1.4.0"), recognised(&f, "any")),
             "1.4.0"
         );
     }
