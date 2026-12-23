@@ -1,10 +1,17 @@
 //! Acceptance tests (tester-owned) for #2585, #2606 and #2633 through the MCP wire contract.
 
-#![expect(clippy::indexing_slicing, reason = "test code indexes JSON values")]
+#![cfg_attr(
+    feature = "swift",
+    expect(clippy::indexing_slicing, reason = "test code indexes JSON values")
+)]
 
-use serde_json::{Value, json};
+#[cfg(any(feature = "npm", feature = "swift"))]
+use serde_json::Value;
+use serde_json::json;
 
-use crate::harness::{Reply, Server, Setup, Tree};
+#[cfg(any(feature = "npm", feature = "nuget"))]
+use crate::harness::Reply;
+use crate::harness::{Server, Setup, Tree};
 
 fn mirrored(mirror: &mockito::ServerGuard) -> (Server, Tree) {
     let root = Tree::new();

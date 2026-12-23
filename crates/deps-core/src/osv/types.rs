@@ -2265,10 +2265,6 @@ pub enum SkipReason {
     /// The ecosystem is matched locally and an advisory exists for the package, but its
     /// affected ranges could not be evaluated against the in-use version — possibly vulnerable.
     UnevaluableAdvisoryRange,
-    /// The ecosystem is matched locally and OSV.dev lists an advisory with an id that cannot be
-    /// fetched, so a clean answer is not possible. A retry does not clear it, unlike
-    /// [`Self::QueryFailed`].
-    InvalidAdvisoryRecord,
     /// The sibling release tags of the version could not be established (truncated tag index,
     /// or a cold or failed tag fetch), so a clean answer for the version alone is not
     /// trustworthy. Phase B reports it for a candidate whose siblings are unknown or
@@ -2285,6 +2281,10 @@ pub enum SkipReason {
     /// The declared version is not the version in use: a go.mod `exclude` or `replace` selects
     /// or overrides it (#2234).
     VersionSelector,
+    /// The ecosystem is matched locally and OSV.dev lists an advisory with an id that cannot be
+    /// fetched, so a clean answer is not possible. A retry does not clear it, unlike
+    /// [`Self::QueryFailed`].
+    InvalidAdvisoryRecord,
 }
 
 /// What a [`SkipReason`] means for someone asking whether to try again.
