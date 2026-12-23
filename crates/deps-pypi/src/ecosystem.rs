@@ -20,13 +20,16 @@ use deps_core::{
     WatchedConfigEffect,
 };
 
+use deps_core::operator_routing::OperatorRoute;
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
 
+use crate::config::IndexDeclaration;
 use crate::formatter::PypiFormatter;
 use crate::native::UvConfigCache;
 use crate::parser::PypiParser;
 use crate::registry::{PypiRegistry, is_public_registry_url};
+use crate::types::PypiIndexRoute;
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::fs_probe::{LeadingParent, lexically_fold};
@@ -178,6 +181,76 @@ impl PypiEcosystem {
                     dependency.uv_index.as_ref(),
                 );
             }
+        }
+    }
+
+    /// Applies the operator's settings to the dependencies that would ask pypi.org. Where they
+    /// only replace the default index, a plain dependency moves to the operator's one; every
+    /// other such dependency becomes unresolved (#2614, #2631). Plain means the manifest
+    /// declares nothing about it: a declared chain reaching pypi.org, pypi.org itself and
+    /// `--no-index` all stay where the manifest put them.
+    fn apply_operator_routing(&self, result: &mut crate::parser::ParseResult, uri: &Url) {
+        let public_chains: HashSet<&str> = result
+            .resolved_chains
+            .iter()
+            .filter(|chain| {
+                chain.implicit_public_fallback || chain.hops.iter().any(is_public_registry_url)
+            })
+            .map(|chain| chain.key.as_str())
+            .collect();
+        let reaches_public = |source: &DependencySource| match source {
+            DependencySource::Registry => true,
+            DependencySource::AlternateRegistry { index, .. } => {
+                public_chains.contains(index.as_str())
+            }
+            _ => false,
+        };
+        if !result
+            .dependencies
+            .iter()
+            .any(|dep| reaches_public(&dep.source))
+        {
+            return;
+        }
+        let ecosystem = deps_core::EcosystemId::Pypi;
+        let route = self.operator_routes.judge_manifest(ecosystem, uri);
+        let Some(setting) = route.setting() else {
+            return;
+        };
+        let operator_index = match &route {
+            OperatorRoute::Index(index) => PypiRegistry::register_operator_index(
+                &self.registry,
+                index,
+                &self.policy,
+                self.operator_routes.index_reporter(ecosystem, index),
+            ),
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
+        };
+        let mut unresolved = false;
+        for dependency in &mut result.dependencies {
+            if !reaches_public(&dependency.source) {
+                continue;
+            }
+            match (
+                &operator_index,
+                &dependency.source,
+                dependency.index_declaration,
+            ) {
+                (Some(key), DependencySource::Registry, IndexDeclaration::Silent) => {
+                    dependency.source = DependencySource::AlternateRegistry {
+                        index: key.clone(),
+                        mirrors_public_registry: false,
+                    };
+                    dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
+                }
+                _ => {
+                    dependency.source = DependencySource::UnresolvedRepository;
+                    unresolved = true;
+                }
+            }
+        }
+        if unresolved {
+            self.operator_routes.note_rerouted(ecosystem, setting);
         }
     }
 
@@ -386,27 +459,7 @@ impl TypedEcosystem for PypiEcosystem {
             if matches!(kind, PypiManifestKind::PyProject) {
                 self.apply_uv_native_cooldown(&mut result, content, uri);
             }
-            // An index of the operator's replaces pypi.org wherever a chain would ask it.
-            let public_chains: HashSet<&str> = result
-                .resolved_chains
-                .iter()
-                .filter(|chain| {
-                    chain.implicit_public_fallback || chain.hops.iter().any(is_public_registry_url)
-                })
-                .map(|chain| chain.key.as_str())
-                .collect();
-            self.operator_routes.apply_reaching_public(
-                deps_core::EcosystemId::Pypi,
-                uri,
-                result.dependencies.iter_mut().map(|dep| &mut dep.source),
-                |source| match source {
-                    DependencySource::Registry => true,
-                    DependencySource::AlternateRegistry { index, .. } => {
-                        public_chains.contains(index.as_str())
-                    }
-                    _ => false,
-                },
-            );
+            self.apply_operator_routing(&mut result, uri);
             Ok(result)
         })
     }
@@ -1352,6 +1405,232 @@ dependencies = []
             parsed_dependencies(&own)[0].1,
             DependencySource::AlternateRegistry { .. }
         );
+    }
+
+    #[derive(Debug)]
+    struct ReplacedDefault;
+
+    impl deps_core::operator_routing::OperatorRouting for ReplacedDefault {
+        fn judge(&self, _: deps_core::EcosystemId, _: Option<&std::path::Path>) -> OperatorRoute {
+            let env = deps_core::net_policy::MapEnv::new()
+                .with_var("PIP_INDEX_URL", "https://mirror.corp.invalid/simple");
+            deps_core::operator_routing::OperatorIndex::from_env(
+                &env,
+                deps_core::operator_routing::IndexVariable::PipIndexUrl,
+            )
+            .map(OperatorRoute::Index)
+            .unwrap()
+        }
+    }
+
+    /// #2631: only a plain dependency moves to the operator's index.
+    #[tokio::test]
+    async fn a_replaced_default_index_takes_plain_dependencies_only() {
+        let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
+            .with_index_queries();
+        let registry = Arc::new(PypiRegistry::new(Arc::new(deps_core::HttpCache::new())));
+        let ecosystem = PypiEcosystem::with_policy(
+            Arc::clone(&registry),
+            Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
+        )
+        .with_operator_routing(routes.clone());
+        let uri = deps_core::test_util::test_uri("/project/pyproject.toml");
+
+        let plain = ecosystem
+            .parse("[project]\ndependencies = [\"requests>=2\"]\n", &uri)
+            .await
+            .unwrap();
+        let DependencySource::AlternateRegistry { index, .. } = &plain.dependencies[0].source
+        else {
+            panic!("not moved: {:?}", plain.dependencies[0].source);
+        };
+        assert!(registry.alternate_client(index).is_some());
+        assert_eq!(
+            plain.dependencies[0].index_route(),
+            Some(PypiIndexRoute::ReplacesPublic)
+        );
+        assert!(routes.take_notices().is_empty());
+
+        let chained = ecosystem
+            .parse(
+                "[project]\ndependencies = [\"requests>=2\"]\n\n[[tool.uv.index]]\n\
+                 url = \"https://pypi.corp.example/simple\"\n",
+                &uri,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            chained.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(routes.take_notices().len(), 1);
+    }
+
+    /// A manifest that says where its packages come from keeps saying so, even when it names
+    /// pypi.org or no index at all: pip and the lock tools let it override the operator's.
+    #[tokio::test]
+    async fn a_manifest_declaring_its_index_never_moves_to_the_operator_index() {
+        const PEP621: &str = "[project]\ndependencies = [\"requests>=2\"]\n";
+        const PUBLIC: &str = "https://pypi.org/simple";
+        let manifests = [
+            (
+                "requirements.txt",
+                format!("--index-url {PUBLIC}\nrequests>=2\n"),
+            ),
+            ("requirements.txt", format!("-i {PUBLIC}\nrequests>=2\n")),
+            ("requirements.txt", format!("-i{PUBLIC}\nrequests>=2\n")),
+            (
+                "requirements.txt",
+                format!("--extra-index-url={PUBLIC}\nrequests>=2\n"),
+            ),
+            ("requirements.txt", "--no-index\nrequests>=2\n".to_owned()),
+            (
+                "requirements.txt",
+                "--find-links ./wheels\nrequests>=2\n".to_owned(),
+            ),
+            (
+                "requirements.txt",
+                "-f https://host.invalid/w\nrequests>=2\n".to_owned(),
+            ),
+            (
+                "requirements.txt",
+                "--pre --no-index\nrequests>=2\n".to_owned(),
+            ),
+            (
+                "Pipfile",
+                format!(
+                    "[[source]]\nname = \"pypi\"\nurl = \"{PUBLIC}\"\n[packages]\nrequests = \"*\"\n"
+                ),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[[tool.uv.index]]\nurl = \"{PUBLIC}\"\ndefault = true\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[[tool.uv.index]]\nurl = \"{PUBLIC}\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[tool.uv]\nindex-url = \"{PUBLIC}\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[tool.uv]\nno-index = true\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[tool.uv]\nfind-links = [\"./wheels\"]\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!(
+                    "{PEP621}[[tool.poetry.source]]\nname = \"PyPI\"\npriority = \"primary\"\n"
+                ),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[[tool.poetry.source]]\nname = \"PyPI\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[[tool.pdm.source]]\nname = \"pypi\"\nurl = \"{PUBLIC}\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!(
+                    "{PEP621}[[tool.pdm.source]]\nname = \"w\"\nurl = \"./w\"\ntype = \"find_links\"\n"
+                ),
+            ),
+            (
+                "pyproject.toml",
+                format!(
+                    "{PEP621}[[tool.uv.index]]\nname = \"pub\"\nurl = \"{PUBLIC}\"\nexplicit = true\n[tool.uv.sources]\nrequests = {{ index = \"pub\" }}\n"
+                ),
+            ),
+            (
+                "requirements.txt",
+                format!("--pypi-url {PUBLIC}\nrequests>=2\n"),
+            ),
+            (
+                "requirements.txt",
+                format!("--pypi-url={PUBLIC}\nrequests>=2\n"),
+            ),
+            (
+                "requirements.txt",
+                format!("--index {PUBLIC}\nrequests>=2\n"),
+            ),
+            ("requirements.txt", "--no-ind\nrequests>=2\n".to_owned()),
+            (
+                "requirements.txt",
+                "--pre --find-l ./wheels\nrequests>=2\n".to_owned(),
+            ),
+            (
+                "requirements.txt",
+                format!("--pre \"--index-url\" {PUBLIC}\nrequests>=2\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!(
+                    "{PEP621}[tool.uv.sources]\nrequests = [{{ index = \"pub\", marker = \"sys_platform == 'linux'\" }}]\n"
+                ),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[[tool.uv.sources.requests]]\nindex = \"pub\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!(
+                    "{PEP621}[tool.uv.sources]\nRequests = {{ git = \"https://host.invalid/r\" }}\n"
+                ),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[tool.uv.pip]\nindex-url = \"{PUBLIC}\"\n"),
+            ),
+            (
+                "pyproject.toml",
+                format!("{PEP621}[tool.uv.pip]\nno-index = true\n"),
+            ),
+        ];
+
+        for (file, manifest) in manifests {
+            let routes =
+                deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
+                    .with_index_queries();
+            let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+                .with_operator_routing(routes.clone());
+            let uri = deps_core::test_util::test_uri(&format!("/project/{file}"));
+
+            let parsed = ecosystem.parse(&manifest, &uri).await.unwrap();
+
+            assert_eq!(
+                parsed.dependencies[0].source,
+                DependencySource::UnresolvedRepository,
+                "{manifest}"
+            );
+            assert_eq!(routes.take_notices().len(), 1, "{manifest}");
+        }
+    }
+
+    /// Options that name no source leave a plain dependency to the operator index.
+    #[tokio::test]
+    async fn options_naming_no_source_leave_the_operator_index_in_use() {
+        let manifest = "--pre\n--prefer-binary\n--trusted-host=host.invalid\n--only-binary :all:\nrequests>=2\n";
+        let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
+            .with_index_queries();
+        let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+            .with_operator_routing(routes.clone());
+        let uri = deps_core::test_util::test_uri("/project/requirements.txt");
+
+        let parsed = ecosystem.parse(manifest, &uri).await.unwrap();
+
+        assert_ne!(
+            parsed.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+        assert!(routes.take_notices().is_empty());
     }
 
     /// A file with no index declaration anywhere never constructs more than an empty
@@ -2551,6 +2830,7 @@ dependencies = []
                     section: crate::types::PypiDependencySection::Requirements,
                     source,
                     index_route: None,
+                    index_declaration: crate::config::IndexDeclaration::Silent,
                     native_cooldown: None,
                     uv_index: None,
                     rewrite_restriction: None,

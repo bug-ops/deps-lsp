@@ -1905,9 +1905,15 @@ mod tests {
         use super::*;
         use crate::precommit::parse_precommit_config;
         use deps_core::lsp_helpers::{CommitSha, DependencyFormatter, TagIndex};
+        use deps_core::test_util::recognised;
 
         const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        fn parsed_requirement(parsed: &crate::types::GithubActionsParseResult) -> &str {
+            let requirement = deps_core::Dependency::version_requirement(&parsed.dependencies[0]);
+            requirement.map(deps_core::VersionReq::as_str).unwrap()
+        }
 
         fn rewritten(flavor: GitTagsFlavor, written_comment: &str) -> String {
             let registry = Arc::new(GithubActionsRegistry::new(Arc::new(
@@ -1926,7 +1932,7 @@ mod tests {
             eco.formatter.format_version_replacing_for(
                 &parsed.dependencies[0],
                 &deps_core::ConcreteVersion::new("v2.0.0"),
-                "",
+                recognised(&eco.formatter, parsed_requirement(&parsed)),
             )
         }
 

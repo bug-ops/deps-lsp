@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use deps_core::edit::{ManifestEdit, apply_edits};
+use deps_core::lsp_helpers::RequirementGate;
 use deps_core::{ConcreteVersion, NormalizeName, PackageName};
 
 use super::rekey::{self, LockRekey};
@@ -444,7 +445,11 @@ impl Session<'_> {
                 }
                 Relax::Reinstall | Relax::Rekey(_) => {
                     let Some(text) =
-                        formatter.format_version_exact_pin_replacing(&pin.target, current.as_str())
+                        formatter
+                            .recognise_requirement(current.as_str())
+                            .and_then(|declared| {
+                                formatter.format_version_exact_pin_replacing(&pin.target, declared)
+                            })
                     else {
                         return Ok(None);
                     };
@@ -535,6 +540,63 @@ mod tests {
         assert!(same_json(b"{\"a\":1}", b"{\n  \"a\": 1\n}\n"));
         assert!(!same_json(b"{\"a\":1}", b"{\"a\":2}"));
         assert!(!same_json(b"not json", b"not json"));
+    }
+
+    /// #2506: a declared text the ecosystem does not recognise is never replaced by an exact pin,
+    /// so the run ends in the unsupported refusal before any write.
+    #[cfg(feature = "npm")]
+    #[tokio::test]
+    async fn an_unrecognised_declaration_gets_no_exact_pin() {
+        use super::super::tests::{ecosystem, inherit_runner};
+        use super::super::{LockPin, ManifestTarget, OriginalManifest, PinOrigin};
+        use deps_core::EcosystemId;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest = dir.path().join("package.json");
+        let uri = url::Url::from_file_path(&manifest).expect("file url");
+        let display_path = PathBuf::from("package.json");
+        let ecosystem = ecosystem(EcosystemId::Npm);
+        let target = ManifestTarget {
+            ecosystem: &ecosystem,
+            manifest_path: &manifest,
+            display_path: &display_path,
+            uri: &uri,
+            original: OriginalManifest::new(""),
+        };
+        let pins = [LockPin {
+            package: PackageName::new("x"),
+            normalized: ecosystem
+                .formatter()
+                .normalize_package_name(&PackageName::new("x")),
+            target: ConcreteVersion::from("1.2.8"),
+            cooldown_fallback: true,
+            cooldown_held: Vec::new(),
+            origin: PinOrigin::ManifestEdit,
+        }];
+        let runner = inherit_runner();
+        let snapshot = std::sync::OnceLock::new();
+        let session = Session {
+            target: &target,
+            runner: &runner,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            pins: &pins,
+            manifest_dir: dir.path(),
+            snapshot: &snapshot,
+            scope: super::super::LockfileScope::Unrestricted,
+        };
+        let pinned = |declared: &str| {
+            let manifest = format!(r#"{{"dependencies":{{"x":"{declared}"}}}}"#);
+            session
+                .exact_pinned_text(manifest.as_bytes(), Relax::Reinstall)
+                .expect("parses")
+                .map(|pins| pins.text)
+        };
+
+        assert_eq!(
+            pinned("^1.2.0").as_deref(),
+            Some(r#"{"dependencies":{"x":"1.2.8"}}"#)
+        );
+        assert_eq!(pinned(">=1.0.0, <2.0.0"), None);
     }
 
     #[test]

@@ -8,11 +8,11 @@ use deps_core::lsp_helpers::{
     AheadProof, BoundedVersionReq, BranchEvidence, CandidateTagSource, CommentCheck, CommentSlot,
     CommitRewrite, CommitSha, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     GitPinView, NormalizeName, OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering,
-    PartialTagPolicy, PinResolution, ProbeRef, ProbeStores, RequirementResolution,
-    RequirementStatus, ShaPinLookup, ShaPinTail, SourcePolicy, compare_tags, concrete_pin_version,
-    git_candidate_tag_source, git_commit_rewrite, git_tag_replacement, is_partial_semver_shaped,
-    requirement_contains_template_placeholder, resolve_git_pin, sha_pin_rewrite_with_default_style,
-    tag_has_precedence, tag_pin_is_up_to_date,
+    PartialTagPolicy, PinResolution, ProbeRef, ProbeStores, RecognisedRequirement,
+    RequirementResolution, RequirementStatus, ShaPinLookup, ShaPinTail, SourcePolicy, compare_tags,
+    concrete_pin_version, git_candidate_tag_source, git_commit_rewrite, git_tag_replacement,
+    is_partial_semver_shaped, requirement_contains_template_placeholder, resolve_git_pin,
+    sha_pin_rewrite_with_default_style, tag_has_precedence, tag_pin_is_up_to_date,
 };
 use deps_core::parser::DependencySource;
 use deps_core::{
@@ -411,6 +411,11 @@ impl PackageRendering for GithubActionsFormatter {
 }
 
 impl RequirementResolution for GithubActionsFormatter {
+    /// A commit, tag or branch name.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        deps_core::lsp_helpers::is_git_ref_name(requirement.as_str().trim())
+    }
+
     /// The grammar [`crate::registry::GithubActionsRegistry::get_latest_matching`] reads.
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         let text = requirement.as_str();
@@ -513,8 +518,9 @@ impl DependencyFormatter for GithubActionsFormatter {
         &self,
         gha_dep: &GithubActionsDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         match &gha_dep.pin {
             Some(PinStyle::Tag) => {
                 let index = self.tag_index.get(gha_dep.name());
@@ -872,6 +878,7 @@ mod tests {
     use deps_core::osv::SiblingCoverage;
     use deps_core::pagination::ListCoverage;
     use deps_core::parser::DependencySource;
+    use deps_core::test_util::recognised;
     use deps_core::{Position, Range, VersionReq};
     use std::assert_matches;
 
@@ -2964,7 +2971,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&old_sha, Some("v3"))),
             "actions/checkout",
         );
-        let written = fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v4"), "v3");
+        let written = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v4"),
+            recognised(&fmt, "v3"),
+        );
         assert_eq!(written, format!("{sha} # v4"));
 
         let content = format!("steps:\n  - uses: actions/checkout@{written}\n");
@@ -3076,11 +3087,19 @@ mod tests {
         let fmt = formatter();
         let d = dep(Some(PinStyle::Tag), "actions/checkout");
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("5.0.0"), "v4"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("5.0.0"),
+                recognised(&fmt, "v4")
+            ),
             "v5.0.0"
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), "4"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v5.0.0"),
+                recognised(&fmt, "4")
+            ),
             "5.0.0"
         );
     }
@@ -3278,8 +3297,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&"1".repeat(40), Some("v4.2.0"))),
             "actions/checkout",
         );
-        let new_text =
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), "v4.2.0");
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v5.0.0"),
+            recognised(&fmt, "v4.2.0"),
+        );
         assert_eq!(new_text, format!("{} # v5.0.0", "deadbeef".repeat(5)));
     }
 
@@ -3304,8 +3326,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&"1".repeat(40), Some("v4.1.2"))),
             "actions/checkout",
         );
-        let new_text =
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("4.1.3"), "v4.1.2");
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("4.1.3"),
+            recognised(&fmt, "v4.1.2"),
+        );
         assert_eq!(new_text, format!("{} # v4.1.3", "d".repeat(40)));
     }
 
@@ -3319,8 +3344,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&"1".repeat(40), Some("v1.2.2"))),
             "o/r",
         );
-        let new_text =
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v1.2.3"), "v1.2.2");
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v1.2.3"),
+            recognised(&fmt, "v1.2.2"),
+        );
         assert_eq!(new_text, format!("{} # v1.2.3", "a".repeat(40)));
     }
 
@@ -3473,8 +3501,11 @@ mod tests {
         let d = &parsed.dependencies[0];
         assert!(!d.is_plain_scalar);
 
-        let new_text =
-            fmt.format_version_replacing_for(d, &ConcreteVersion::new("v5.0.0"), "v4.2.0");
+        let new_text = fmt.format_version_replacing_for(
+            d,
+            &ConcreteVersion::new("v5.0.0"),
+            recognised(&fmt, "v4.2.0"),
+        );
         assert_eq!(new_text, format!("{}\" # v5.0.0", "deadbeef".repeat(5)));
     }
 
@@ -3493,7 +3524,11 @@ mod tests {
             "actions/checkout",
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("stable"), "v4.2.0"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("stable"),
+                recognised(&fmt, "v4.2.0")
+            ),
             "deadbeef".repeat(5)
         );
     }
@@ -3512,8 +3547,11 @@ mod tests {
         let parsed = crate::parser::parse_workflow_yaml(&content, &uri).unwrap();
         let d = &parsed.dependencies[0];
         let range = d.version_range.unwrap();
-        let replacement =
-            fmt.format_version_replacing_for(d, &ConcreteVersion::new("stable"), "v1.0.0");
+        let replacement = fmt.format_version_replacing_for(
+            d,
+            &ConcreteVersion::new("stable"),
+            recognised(&fmt, "v1.0.0"),
+        );
         let edited_line = content.lines().nth(1).unwrap();
         let (start, end) = (range.start.character as usize, range.end.character as usize);
         format!(
@@ -3577,7 +3615,11 @@ mod tests {
         d.is_last_on_line = false;
 
         // #1724: only the 40 hex is rewritten; `version_range` never covers the flow siblings.
-        let new_text = fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), sha);
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v5.0.0"),
+            recognised(&fmt, sha),
+        );
         assert_eq!(
             new_text,
             "deadbeef".repeat(5),
@@ -3600,11 +3642,19 @@ mod tests {
         d.is_plain_scalar = false;
 
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), sha),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v5.0.0"),
+                recognised(&fmt, sha)
+            ),
             "deadbeef".repeat(5)
         );
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v9.9.9"), sha),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v9.9.9"),
+                recognised(&fmt, sha)
+            ),
             sha,
             "an index miss keeps the no-op literal fallback"
         );
@@ -3631,8 +3681,11 @@ mod tests {
         );
         assert!(d.is_last_on_line);
 
-        let new_text =
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), "v4.2.0");
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v5.0.0"),
+            recognised(&fmt, "v4.2.0"),
+        );
         assert_eq!(new_text, format!("{} # v5.0.0", "deadbeef".repeat(5)));
     }
 
@@ -3646,8 +3699,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&sha, Some("v4.2.0"))),
             "actions/checkout",
         );
-        let new_text =
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v5.0.0"), "v4.2.0");
+        let new_text = fmt.format_version_replacing_for(
+            &d,
+            &ConcreteVersion::new("v5.0.0"),
+            recognised(&fmt, "v4.2.0"),
+        );
         assert_eq!(new_text, format!("{sha} # v4.2.0"));
         assert_ne!(new_text, "v4.2.0");
     }
@@ -3657,7 +3713,11 @@ mod tests {
         let fmt = formatter();
         let d = dep(Some(PinStyle::Branch), "dev/tool");
         assert_eq!(
-            fmt.format_version_replacing_for(&d, &ConcreteVersion::new("v1.0.0"), "main"),
+            fmt.format_version_replacing_for(
+                &d,
+                &ConcreteVersion::new("v1.0.0"),
+                recognised(&fmt, "main")
+            ),
             "main"
         );
     }
@@ -3723,8 +3783,11 @@ mod tests {
             Some(PinStyle::sha_for_test(&"c".repeat(40), Some("v3"))),
             "actions/checkout",
         );
-        let via_outdated_sha_update =
-            fmt.format_version_replacing_for(&sha_dep, &ConcreteVersion::new("v4"), "v3");
+        let via_outdated_sha_update = fmt.format_version_replacing_for(
+            &sha_dep,
+            &ConcreteVersion::new("v4"),
+            recognised(&fmt, "v3"),
+        );
 
         assert_eq!(via_sha_pin_action, via_outdated_sha_update);
     }

@@ -4,9 +4,11 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use deps_core::config_trust::may_exist;
+use deps_core::config_trust::{EnvPath, OperatorEnvVar, OperatorPath, may_exist};
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
-use deps_core::operator_routing::OperatorSetting;
+use deps_core::operator_routing::{
+    IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting, PIP_OPTIONS_NAMING_NO_SOURCE,
+};
 use toml_span::value::{Table, Value};
 
 use super::follow::MAX_FILES;
@@ -33,24 +35,6 @@ const INDEX_VARS: [&str; 9] = [
 /// Variables naming requirements files read on every run, options included.
 const INCLUDE_VARS: [&str; 3] = ["PIP_CONSTRAINT", "PIP_REQUIREMENT", "UV_CONSTRAINT"];
 
-/// Requirements file options that do not say where packages come from.
-const OTHER_OPTIONS: [&str; 14] = [
-    "-C",
-    "-e",
-    "--config-settings",
-    "--editable",
-    "--global-option",
-    "--hash",
-    "--install-option",
-    "--no-binary",
-    "--only-binary",
-    "--pre",
-    "--prefer-binary",
-    "--require-hashes",
-    "--trusted-host",
-    "--use-feature",
-];
-
 /// Most `-r` and `-c` files followed one from another.
 const MAX_INCLUDE_DEPTH: usize = 8;
 
@@ -64,14 +48,85 @@ pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidenc
 /// The operator's environment and pip, uv and PDM configuration. Without a project directory
 /// only the user's and the machine's files are read.
 pub(super) fn operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
+    scan(oracle, dir, &mut Scan::Everything)
+}
+
+/// Where the operator's settings send `PyPI` packages: to the index that does nothing but
+/// replace the public one, else away from the public registry.
+pub(super) fn route(oracle: &RoutingOracle, dir: Option<&Path>) -> OperatorRoute {
+    let Some((setting, _)) = operator(oracle, dir) else {
+        return OperatorRoute::Default;
+    };
+    sole_index(oracle, dir).map_or(OperatorRoute::NotPublic(setting), OperatorRoute::Index)
+}
+
+/// The one index every supported setting names, when no other setting says anything. Anything
+/// unreadable, unusable or in disagreement answers `None`.
+fn sole_index(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorIndex> {
+    let mut declared = Vec::new();
+    for variable in IndexVariable::ALL {
+        let Some(value) = oracle.var(variable.name()).ok()? else {
+            continue;
+        };
+        if value.split_whitespace().all(is_public_index) {
+            continue;
+        }
+        declared.push(OperatorIndex::from_env(oracle.env.as_ref(), variable)?);
+    }
+    if scan(oracle, dir, &mut Scan::BesideIndex(&mut declared)).is_some() {
+        return None;
+    }
+    let mut declared = declared.into_iter();
+    let first = declared.next()?;
+    declared
+        .all(|other| other.same_url(&first))
+        .then_some(first)
+}
+
+/// What a scan does with the settings that can name the one index.
+enum Scan<'a> {
+    /// Counts them like every other.
+    Everything,
+    /// Passes over the [`IndexVariable`]s, already read, and over a usable `[global]`
+    /// `index-url` of the user's own pip configuration, which it collects.
+    BesideIndex(&'a mut Vec<OperatorIndex>),
+}
+
+impl Scan<'_> {
+    fn passes_over(&self, name: &str) -> bool {
+        match self {
+            Self::Everything => false,
+            Self::BesideIndex(_) => IndexVariable::ALL
+                .iter()
+                .any(|variable| variable.name() == name),
+        }
+    }
+
+    /// Takes the `[global]` `index-url` `value` of `file` as the index, `false` when it must
+    /// count as a setting against the public registry.
+    fn declare(&mut self, file: &PipFile, value: &str) -> bool {
+        match (self, file) {
+            (Self::BesideIndex(declared), PipFile::User(path)) => {
+                OperatorIndex::from_pip_config(path, value)
+                    .map(|index| declared.push(index))
+                    .is_some()
+            }
+            (Self::Everything, _) | (Self::BesideIndex(_), PipFile::Other(_)) => false,
+        }
+    }
+}
+
+fn scan(oracle: &RoutingOracle, dir: Option<&Path>, mode: &mut Scan<'_>) -> Finding {
     let includes = RefCell::default();
-    environment(oracle, dir, &includes).or_else(|| configuration(oracle, dir, &includes))
+    environment(oracle, dir, &includes, mode)
+        .or_else(|| configuration(oracle, dir, &includes, mode))
 }
 
 fn environment(
     oracle: &RoutingOracle,
     dir: Option<&Path>,
     includes: &RefCell<Includes>,
+    mode: &Scan<'_>,
 ) -> Finding {
     let judged = |name: &'static str, check: &dyn Fn(&str) -> Evidence| {
         let evidence = oracle.var(name).map_or_else(
@@ -94,6 +149,7 @@ fn environment(
     };
     INDEX_VARS
         .into_iter()
+        .filter(|name| !mode.passes_over(name))
         .find_map(|name| judged(name, &indexes))
         .or_else(|| {
             ["PIP_NO_INDEX", "UV_NO_INDEX"]
@@ -159,26 +215,35 @@ fn configuration(
     oracle: &RoutingOracle,
     dir: Option<&Path>,
     includes: &RefCell<Includes>,
+    mode: &mut Scan<'_>,
 ) -> Finding {
+    let pip = pip_files(oracle, dir).map_or_else(
+        |unknown| unknown,
+        |files| {
+            Evidence::first(files.iter().map(|file| {
+                check_file(file.path(), |content| {
+                    pip_config(content, dir, &mut includes.borrow_mut(), &mut |value| {
+                        mode.declare(file, value)
+                    })
+                })
+            }))
+        },
+    );
     let judged = |setting: OperatorSetting,
                   files: Result<Vec<PathBuf>, Evidence>,
                   check: &dyn Fn(&str) -> Evidence| {
         let evidence = files.map_or_else(|unknown| unknown, |files| check_files(files, check));
         finding(setting, evidence)
     };
-    judged(
-        OperatorSetting::PipConfig,
-        pip_files(oracle, dir),
-        &|content| pip_config(content, dir, &mut includes.borrow_mut()),
-    )
-    .or_else(|| judged(OperatorSetting::UvConfig, uv_files(oracle, dir), &uv_config))
-    .or_else(|| {
-        judged(
-            OperatorSetting::PdmConfig,
-            pdm_files(oracle, dir),
-            &pdm_config,
-        )
-    })
+    finding(OperatorSetting::PipConfig, pip)
+        .or_else(|| judged(OperatorSetting::UvConfig, uv_files(oracle, dir), &uv_config))
+        .or_else(|| {
+            judged(
+                OperatorSetting::PdmConfig,
+                pdm_files(oracle, dir),
+                &pdm_config,
+            )
+        })
 }
 
 /// The directories from the project upwards, none without a project.
@@ -232,42 +297,79 @@ fn pdm_config(content: &str) -> Evidence {
     Evidence::rerouted_if(pypi.is_some_and(|pypi| pypi.as_table().is_none_or(names_other_url)))
 }
 
-fn pip_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
-    let mut files: Vec<PathBuf> = [
+/// A configuration file pip reads.
+enum PipFile {
+    /// The invoking user's own, whose index can be used.
+    User(OperatorPath),
+    /// The machine's, the environment's or one a variable names.
+    Other(PathBuf),
+}
+
+impl PipFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::User(path) => path.as_path(),
+            Self::Other(path) => path,
+        }
+    }
+}
+
+fn pip_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PipFile>, Evidence> {
+    let mut files: Vec<PipFile> = [
         "etc/pip.conf",
         "etc/xdg/pip/pip.conf",
         "Library/Application Support/pip/pip.conf",
         "ProgramData/pip/pip.ini",
     ]
-    .map(|file| oracle.system(file))
-    .to_vec();
-    files.extend(config_dirs(oracle)?.map(|dir| dir.join("pip").join("pip.conf")));
-    if let Some(config) = oracle.config_home()? {
-        files.push(config.join("pip").join("pip.conf"));
-    }
-    files.extend(
-        [
-            ".pip/pip.conf",
-            "Library/Application Support/pip/pip.conf",
-            "pip/pip.ini",
-        ]
-        .into_iter()
-        .filter_map(|file| oracle.in_home(file)),
-    );
-    if let Some(app_data) = oracle.var_path("APPDATA")? {
-        files.push(app_data.join("pip").join("pip.ini"));
-    }
+    .map(|file| PipFile::Other(oracle.system(file)))
+    .into();
+    files.extend(config_dirs(oracle)?.map(|dir| PipFile::Other(dir.join("pip").join("pip.conf"))));
+    files.extend(user_pip_files(oracle)?.into_iter().map(PipFile::User));
     let environments = oracle
         .var_path("VIRTUAL_ENV")?
         .into_iter()
         .chain(above(dir).map(|dir| dir.join(".venv")));
-    files.extend(environments.flat_map(|venv| ["pip.conf", "pip.ini"].map(|name| venv.join(name))));
+    files.extend(
+        environments
+            .flat_map(|venv| ["pip.conf", "pip.ini"].map(|name| PipFile::Other(venv.join(name)))),
+    );
     // The null device turns pip's configuration files off; reading the others only adds caution.
     if let Some(named) = oracle.var("PIP_CONFIG_FILE")?
         && !named.eq_ignore_ascii_case("nul")
         && named != "/dev/null"
     {
-        files.extend(oracle.var_path("PIP_CONFIG_FILE")?);
+        files.extend(oracle.var_path("PIP_CONFIG_FILE")?.map(PipFile::Other));
+    }
+    Ok(files)
+}
+
+/// The invoking user's own pip configuration files.
+fn user_pip_files(oracle: &RoutingOracle) -> Result<Vec<OperatorPath>, Evidence> {
+    let home = oracle.home.as_ref();
+    let directory = |var| match OperatorPath::from_env(oracle.env.as_ref(), var) {
+        EnvPath::Path(path) => Ok(Some(path)),
+        EnvPath::Unset => Ok(None),
+        EnvPath::Ignored => Err(Evidence::Unknown),
+    };
+    let mut files = Vec::new();
+    if let Some(config) =
+        directory(OperatorEnvVar::XdgConfigHome)?.or_else(|| home.map(|home| home.join(".config")))
+    {
+        files.push(config.join("pip").join("pip.conf"));
+    }
+    if let Some(home) = home {
+        files.extend(
+            [
+                ".pip/pip.conf",
+                "Library/Application Support/pip/pip.conf",
+                "pip/pip.ini",
+            ]
+            .map(|file| home.join(file)),
+        );
+    }
+    // ASSUMPTION: `%APPDATA%` is user-level, being where pip reads it on Windows.
+    if let Some(app_data) = directory(OperatorEnvVar::AppData)? {
+        files.push(app_data.join("pip").join("pip.ini"));
     }
     Ok(files)
 }
@@ -338,8 +440,15 @@ fn is_public_index(value: &str) -> bool {
     is_public_url(url, &PUBLIC)
 }
 
-/// Reads a `pip.conf`: INI keys of any section, with indented continuation lines.
-fn pip_config(content: &str, dir: Option<&Path>, includes: &mut Includes) -> Evidence {
+/// Reads a `pip.conf`: INI keys of any section, with indented continuation lines. `declare`
+/// takes a `[global]` `index-url` naming another index and says whether it is used as the
+/// index; one it refuses counts like every other key.
+fn pip_config(
+    content: &str,
+    dir: Option<&Path>,
+    includes: &mut Includes,
+    declare: &mut dyn FnMut(&str) -> bool,
+) -> Evidence {
     const KEYS: [&str; 7] = [
         "constraint",
         "requirement",
@@ -350,6 +459,7 @@ fn pip_config(content: &str, dir: Option<&Path>, includes: &mut Includes) -> Evi
         "no-index",
     ];
     let mut current: Option<&str> = None;
+    let mut in_global = false;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
@@ -357,6 +467,7 @@ fn pip_config(content: &str, dir: Option<&Path>, includes: &mut Includes) -> Evi
         }
         if trimmed.starts_with('[') {
             current = None;
+            in_global = line.trim_end() == "[global]";
             continue;
         }
         let assignment = trimmed.split_once(['=', ':']).and_then(|(key, value)| {
@@ -374,6 +485,9 @@ fn pip_config(content: &str, dir: Option<&Path>, includes: &mut Includes) -> Evi
             None => trimmed,
         };
         let found = match current {
+            Some("index-url") if in_global && !value.split_whitespace().all(is_public_index) => {
+                Evidence::rerouted_if(!declare(value))
+            }
             Some("index-url" | "pypi-url" | "extra-index-url") => {
                 Evidence::rerouted_if(value.split_whitespace().any(|url| !is_public_index(url)))
             }
@@ -588,7 +702,9 @@ fn requirement_options(
                 }
                 // pip also takes abbreviations such as `--index`, so an unknown option is not
                 // assumed to be harmless.
-                other if other.starts_with('-') && !OTHER_OPTIONS.contains(&other) => {
+                other
+                    if other.starts_with('-') && !PIP_OPTIONS_NAMING_NO_SOURCE.contains(&other) =>
+                {
                     Evidence::Unknown
                 }
                 _ => Evidence::Default,
@@ -652,7 +768,7 @@ mod tests {
             "[global]\nfind-links = /srv/wheels",
         ] {
             assert_eq!(
-                pip_config(config, None, &mut Includes::default()),
+                pip_config(config, None, &mut Includes::default(), &mut |_| false),
                 Evidence::Rerouted,
                 "{config}"
             );
@@ -663,7 +779,7 @@ mod tests {
             "# index-url = https://r.example/simple",
         ] {
             assert_eq!(
-                pip_config(config, None, &mut Includes::default()),
+                pip_config(config, None, &mut Includes::default(), &mut |_| false),
                 Evidence::Default,
                 "{config}"
             );

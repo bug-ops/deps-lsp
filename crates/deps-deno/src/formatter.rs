@@ -11,9 +11,9 @@ use crate::specifier::{Scheme, is_dot_prefixed, split_scheme, split_scoped};
 use crate::types::DenoDependency;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    SourcePolicy, grammar_candidates, grammar_matcher, up_to_date_via_compiled_matcher,
-    warn_rejected_value,
+    OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
+    RequirementResolution, SourcePolicy, grammar_candidates, grammar_matcher,
+    up_to_date_via_compiled_matcher, warn_rejected_value,
 };
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use deps_core::{ConcreteVersion, Dependency, InvalidPackageName, PackageName, VersionReq};
@@ -80,7 +80,11 @@ impl PackageRendering for DenoFormatter {
     }
 
     /// Same shape-preserving policy as `deps-npm` (#1885, #1895).
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
         deps_npm::NpmFormatter.format_version_replacing(version, current)
     }
 
@@ -115,6 +119,10 @@ impl PackageRendering for DenoFormatter {
 }
 
 impl RequirementResolution for DenoFormatter {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        deps_npm::recognises_node_requirement(requirement.as_str())
+    }
+
     fn requirement_tag(
         &self,
         requirement: &deps_core::VersionReq,
@@ -206,8 +214,9 @@ impl DependencyFormatter for DenoFormatter {
         &self,
         _dep: &DenoDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         deps_npm::format_node_semver_replacing_floor(version, current)
     }
 
@@ -268,6 +277,7 @@ impl DependencyFormatter for DenoFormatter {
 
 #[cfg(test)]
 mod tests {
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "^1.2.3",
@@ -333,8 +343,9 @@ mod tests {
             ">=1.0.0 <2.0.0",
         ] {
             assert_eq!(
-                DenoFormatter.format_version_replacing(&new, current),
-                deps_npm::NpmFormatter.format_version_replacing(&new, current),
+                DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, current)),
+                deps_npm::NpmFormatter
+                    .format_version_replacing(&new, recognised(&deps_npm::NpmFormatter, current)),
                 "{current:?}"
             );
         }
@@ -344,19 +355,20 @@ mod tests {
     fn test_format_version_replacing_keeps_caret_tilde_and_collapses_ranges() {
         let new = ConcreteVersion::new("2.0.0");
         assert_eq!(
-            DenoFormatter.format_version_replacing(&new, "^1.5.0"),
+            DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, "^1.5.0")),
             "^2.0.0"
         );
         assert_eq!(
-            DenoFormatter.format_version_replacing(&new, "~1.5.0"),
+            DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, "~1.5.0")),
             "~2.0.0"
         );
         assert_eq!(
-            DenoFormatter.format_version_replacing(&new, "1.5.0"),
+            DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, "1.5.0")),
             "2.0.0"
         );
         assert_eq!(
-            DenoFormatter.format_version_replacing(&new, ">=1.0.0 <2.0.0"),
+            DenoFormatter
+                .format_version_replacing(&new, recognised(&DenoFormatter, ">=1.0.0 <2.0.0")),
             "2.0.0"
         );
     }
@@ -364,8 +376,14 @@ mod tests {
     #[test]
     fn test_format_version_replacing_bare_partial_keeps_precision_1895() {
         let new = ConcreteVersion::new("6.2.1");
-        assert_eq!(DenoFormatter.format_version_replacing(&new, "5"), "6");
-        assert_eq!(DenoFormatter.format_version_replacing(&new, "1.2"), "6.2");
+        assert_eq!(
+            DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, "5")),
+            "6"
+        );
+        assert_eq!(
+            DenoFormatter.format_version_replacing(&new, recognised(&DenoFormatter, "1.2")),
+            "6.2"
+        );
     }
 
     #[test]
@@ -373,7 +391,11 @@ mod tests {
         let dep = test_dep("npm:lodash", "3");
         let fix = ConcreteVersion::new("4.17.21");
         assert_eq!(
-            DenoFormatter.format_version_replacing_floor_for(&dep, &fix, "3"),
+            DenoFormatter.format_version_replacing_floor_for(
+                &dep,
+                &fix,
+                recognised(&DenoFormatter, "3")
+            ),
             "4.17.21"
         );
     }

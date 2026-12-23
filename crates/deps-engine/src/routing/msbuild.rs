@@ -286,16 +286,41 @@ fn is_built_file(name: &str) -> bool {
     })
 }
 
+/// An absolute directory in its lexically normal form, so that one directory is listed once
+/// however it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NormalDir(PathBuf);
+
+impl NormalDir {
+    /// `None` for a relative path, and where the normal form names another directory than
+    /// `written`: `p1/..` is not what holds `p1` when `p1` is a link.
+    fn new(written: &Path) -> Option<Self> {
+        let normal = lexically_normalize(written)?;
+        if normal != written {
+            match (
+                std::fs::canonicalize(written),
+                std::fs::canonicalize(&normal),
+            ) {
+                (Ok(physical), Ok(named)) if physical == named => {}
+                // Nothing is there either way, which is judged as a missing directory.
+                (Err(_), Err(_)) => {}
+                _ => return None,
+            }
+        }
+        Some(Self(normal))
+    }
+}
+
 /// The files at or below each directory one evaluation has listed.
 #[derive(Default)]
-struct Listings(RefCell<HashMap<PathBuf, Listing>>);
+struct Listings(RefCell<HashMap<NormalDir, Listing>>);
 
 /// Every file of a directory tree, or why it cannot be told.
 type Listing = Result<Rc<[PathBuf]>, Evidence>;
 
 impl Listings {
     /// The tree at `dir`, walked the first time it is asked for.
-    fn below(&self, dir: &Path) -> Listing {
+    fn below(&self, dir: &NormalDir) -> Listing {
         let mut held = self.0.borrow_mut();
         if let Some(listing) = held.get(dir) {
             return listing.clone();
@@ -303,8 +328,8 @@ impl Listings {
         if held.len() >= MAX_LISTINGS {
             return Err(Evidence::Unknown);
         }
-        let listing = files_below(dir).map(Rc::from);
-        held.insert(dir.to_path_buf(), listing.clone());
+        let listing = files_below(&dir.0).map(Rc::from);
+        held.insert(dir.clone(), listing.clone());
         listing
     }
 }
@@ -340,8 +365,9 @@ fn name_of(file: &Path) -> Option<&str> {
 
 /// The directories at or below `root` holding a project.
 fn project_directories(listings: &Listings, root: &Path) -> Result<BTreeSet<PathBuf>, Evidence> {
+    let root = NormalDir::new(root).ok_or(Evidence::Unknown)?;
     let found: BTreeSet<PathBuf> = listings
-        .below(root)?
+        .below(&root)?
         .iter()
         .filter(|file| name_of(file).is_some_and(is_built_file))
         .filter_map(|file| file.parent().map(Path::to_path_buf))
@@ -610,21 +636,24 @@ impl Reader<'_> {
             return None;
         }
         properties.used.extend(pattern.properties.iter().cloned());
+        let Some(dir) = NormalDir::new(dir) else {
+            return Some(Pull::Unread);
+        };
         let reserved = pattern
             .properties
             .iter()
             .all(|name| RESERVED_NAMES.contains(&name.as_str()));
         let found = if reserved {
-            files_in(dir, |name| pattern.matches(name))
+            files_in(&dir.0, |name| pattern.matches(name))
         } else if rest.starts_with("$(") && rest == written.replace('\\', "/") {
             // Nothing is written before the property, which may hold a whole directory.
             return Some(Pull::Unread);
         } else {
             // The toolset may set the property to a path, which then leads below `dir`.
-            self.listings.below(dir).map(|files| {
+            self.listings.below(&dir).map(|files| {
                 let matches = |file: &&PathBuf| {
                     name_of(file).is_some_and(|name| {
-                        if file.parent() == Some(dir) {
+                        if file.parent() == Some(dir.0.as_path()) {
                             pattern.matches(name)
                         } else {
                             name.to_ascii_lowercase().ends_with(&pattern.suffix)
@@ -635,7 +664,9 @@ impl Reader<'_> {
             })
         };
         match found {
-            Ok(files) if files.is_empty() && guarded && (dir.is_dir() || surely_missing(dir)) => {
+            Ok(files)
+                if files.is_empty() && guarded && (dir.0.is_dir() || surely_missing(&dir.0)) =>
+            {
                 None
             }
             // No match is an empty list of places, which cannot be judged.
@@ -975,6 +1006,54 @@ mod tests {
 
     fn pulls(path: &str) -> Vec<Pull> {
         read(&format!("<Project><Import Project=\"{path}\" /></Project>")).pulls
+    }
+
+    fn workspace(directories: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temp dir");
+        for directory in directories {
+            std::fs::create_dir_all(root.path().join(directory)).expect("dir");
+        }
+        root
+    }
+
+    #[test]
+    fn one_directory_however_written_is_listed_once() {
+        let root = workspace(&["eng", "src/p1", "src/p2"]);
+        let listings = Listings::default();
+        for written in ["eng", "src/p1/../../eng", "src/p2/../../eng"] {
+            let dir = NormalDir::new(&root.path().join(written)).expect("normal form");
+            assert!(listings.below(&dir).is_ok(), "{written}");
+        }
+        assert_eq!(listings.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_directory_has_a_normal_form_only_where_it_names_the_same_one() {
+        let root = workspace(&["eng"]);
+        let normal = |written: &str| NormalDir::new(&root.path().join(written));
+
+        assert_eq!(NormalDir::new(Path::new("eng")), None);
+        // One spelling resolves and the other does not.
+        #[cfg(unix)]
+        assert_eq!(normal("missing/../eng"), None);
+        // Neither does, so the missing-directory rule decides.
+        assert_eq!(normal("missing/../gone"), normal("gone"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_on_the_way_counts_only_when_it_leads_elsewhere() {
+        let root = workspace(&["eng", "beside", "other/eng", "other/p1"]);
+        let link = |from: &str, to: &str| {
+            std::os::unix::fs::symlink(root.path().join(to), root.path().join(from))
+                .expect("symlink");
+        };
+        link("elsewhere", "other/p1");
+        link("sibling", "beside");
+        let normal = |written: &str| NormalDir::new(&root.path().join(written));
+
+        assert_eq!(normal("elsewhere/../eng"), None);
+        assert_eq!(normal("sibling/../eng"), normal("eng"));
     }
 
     #[test]

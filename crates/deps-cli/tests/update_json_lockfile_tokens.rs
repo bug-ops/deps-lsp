@@ -137,6 +137,11 @@ fn new_unsupported_reasons_serialize_their_wire_tokens() {
             "other-floating-requirements",
             json!(null),
         ),
+        (
+            UnsupportedReason::OperatorIndex,
+            "operator-index",
+            json!(null),
+        ),
     ] {
         assert_eq!(
             lockfile_json(LockfileOutcome::Unsupported {

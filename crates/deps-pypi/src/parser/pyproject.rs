@@ -4,7 +4,7 @@
 use super::{
     ParseResult, PypiParser, Segment, SourceMap, normalize_marker_string, span_start, span_to_range,
 };
-use crate::config::PypiIndexConfig;
+use crate::config::{IndexDeclaration, PypiIndexConfig};
 use crate::error::Result;
 use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource};
 use deps_core::lsp_helpers::LineOffsetTable;
@@ -27,9 +27,9 @@ pub(super) struct IndexContext<'a> {
     pub(super) dialect: TableDialect,
     /// The primary/extras/named-source router (FR-005's chain rules).
     pub(super) config: &'a PypiIndexConfig,
-    /// `[tool.uv.sources] <dep> = { index = "<name>" }` bindings, keyed by dependency name
-    /// (FR-013) — the uv analogue of Poetry's per-dependency `source = "<name>"` key.
-    pub(super) uv_named_by_dep: &'a HashMap<String, String>,
+    /// `[tool.uv.sources]` entries, keyed by dependency name (FR-013) — the uv analogue of
+    /// Poetry's per-dependency `source = "<name>"` key.
+    pub(super) uv_sources: &'a HashMap<String, UvSource>,
     /// Accumulates a [`BlockedRegistryOccurrence`] (#925) for every dependency
     /// [`Self::resolve`] routes through an entry blocked by the current
     /// `registries.workspace_registries` policy — a `RefCell` because `resolve` is called from
@@ -42,6 +42,16 @@ pub(super) struct IndexContext<'a> {
     /// Declarations no helper could turn into a dependency (#2181), behind a `RefCell` for the
     /// same reason as [`Self::blocked_registries`].
     pub(super) invalid_declarations: RefCell<Vec<InvalidDeclarationOccurrence>>,
+}
+
+/// What a `[tool.uv.sources]` entry says about its dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UvSource {
+    /// `{ index = "<name>" }`: resolved against that declared index.
+    Index(String),
+    /// Any other entry: the manifest says something about the dependency's origin, so it never
+    /// moves to the operator's index.
+    Elsewhere,
 }
 
 /// The key spellings that differ between Poetry's and pipenv's dependency tables, which
@@ -146,11 +156,16 @@ impl IndexContext<'_> {
         if dep.source != PypiDependencySource::Registry {
             return;
         }
-        let named = self
-            .uv_named_by_dep
-            .get(dep.name.as_str())
-            .map(String::as_str);
+        let uv_source = self.uv_sources.get(dep.name.as_str());
+        let named = match uv_source {
+            Some(UvSource::Index(index)) => Some(index.as_str()),
+            Some(UvSource::Elsewhere) | None => None,
+        };
         (dep.source, dep.index_route) = self.config.resolve_for(named);
+        dep.index_declaration = match uv_source {
+            Some(UvSource::Elsewhere) => IndexDeclaration::Declared,
+            Some(UvSource::Index(_)) | None => self.config.declaration_for(named),
+        };
         dep.uv_index = named.and_then(deps_core::native_cooldown::UvIndexLabel::new);
         self.record_unusable_route(named, dep.name_range);
     }
@@ -240,7 +255,7 @@ impl PypiParser {
         // `tool.poetry`/`tool.uv` before any dependency is parsed already gives every
         // dependency function the fully-collected config (spec FR-007/FR-013).
         let mut config = PypiIndexConfig::new();
-        let mut uv_named_by_dep: HashMap<String, String> = HashMap::new();
+        let mut uv_sources: HashMap<String, UvSource> = HashMap::new();
         if let Some(tool_table) = get_table(root_table, "tool") {
             if let Some(poetry) = get_table(tool_table, "poetry") {
                 collect_poetry_sources(poetry, &mut config, policy);
@@ -249,7 +264,8 @@ impl PypiParser {
                 collect_uv_index_url(uv, &mut config, policy);
                 collect_uv_index(uv, &mut config, policy);
                 collect_uv_extra_index_url(uv, &mut config, policy);
-                collect_uv_sources(uv, &mut uv_named_by_dep);
+                collect_uv_flat_sources(uv, &mut config);
+                collect_uv_sources(uv, &mut uv_sources);
             }
             if let Some(pdm) = get_table(tool_table, "pdm") {
                 collect_pdm_sources(pdm, &mut config, policy);
@@ -258,7 +274,7 @@ impl PypiParser {
         let ctx = IndexContext {
             dialect: TableDialect::Poetry,
             config: &config,
-            uv_named_by_dep: &uv_named_by_dep,
+            uv_sources: &uv_sources,
             blocked_registries: RefCell::new(Vec::new()),
             rejected_registries: RefCell::new(Vec::new()),
             invalid_declarations: RefCell::new(Vec::new()),
@@ -771,6 +787,7 @@ impl PypiParser {
                 section: PypiDependencySection::PoetryDependencies,
                 source,
                 index_route,
+                index_declaration: ctx.config.declaration_for(None),
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
@@ -799,6 +816,9 @@ impl PypiParser {
                 .filter(|_| markers.is_some())
                 .map(|v| span_to_range(content, line_table, v.span));
 
+            let named_source = table
+                .get(ctx.dialect.named_source_key())
+                .and_then(|s| s.as_str());
             let (source, index_route) = if table.contains_key("git") {
                 let git = PypiDependencySource::Git {
                     url: table
@@ -834,11 +854,8 @@ impl PypiParser {
                 // FR-007: a `source = "<name>"` key routes to that named Poetry source;
                 // absent, the dependency routes through the primary/extras chain like any
                 // other plain dependency.
-                let source_name = table
-                    .get(ctx.dialect.named_source_key())
-                    .and_then(|s| s.as_str());
-                ctx.record_unusable_route(source_name, name_range);
-                ctx.config.resolve_for(source_name)
+                ctx.record_unusable_route(named_source, name_range);
+                ctx.config.resolve_for(named_source)
             };
 
             return Ok(PypiDependency {
@@ -853,6 +870,7 @@ impl PypiParser {
                 section: PypiDependencySection::PoetryDependencies,
                 source,
                 index_route,
+                index_declaration: ctx.config.declaration_for(named_source),
                 native_cooldown: None,
                 uv_index: None,
                 rewrite_restriction: None,
@@ -957,13 +975,17 @@ fn collect_poetry_sources(
         let Some(table) = entry.as_table() else {
             continue;
         };
+        let priority = table.get("priority").and_then(Value::as_str);
+        // The built-in PyPI source carries no `url`, so it is noted before the entry is skipped.
+        if priority != Some("explicit") {
+            config.declare_without_index();
+        }
         let Some(name) = table.get("name").and_then(Value::as_str) else {
             continue;
         };
         let Some(url) = table.get("url").and_then(Value::as_str) else {
             continue;
         };
-        let priority = table.get("priority").and_then(Value::as_str);
 
         let resolved = crate::config::resolve_entry(url, policy);
         config.add_named_source_resolved(name.to_string(), resolved.clone());
@@ -985,6 +1007,21 @@ fn collect_uv_index_url(
 ) {
     if let Some(url) = uv.get("index-url").and_then(Value::as_str) {
         config.set_tail_hop_resolved(crate::config::resolve_entry(url, policy));
+    }
+}
+
+/// `[tool.uv] no-index` and `find-links` take packages from elsewhere without naming an index,
+/// and `[tool.uv.pip]` sets sources for `uv pip` only.
+fn collect_uv_flat_sources(uv: &Table<'_>, config: &mut PypiIndexConfig) {
+    let flat = |table: &Table<'_>| {
+        table.get("no-index").and_then(Value::as_bool) == Some(true)
+            || table.get("find-links").is_some()
+    };
+    let pip_names_source = get_table(uv, "pip").is_some_and(|pip| {
+        flat(pip) || pip.get("index-url").is_some() || pip.get("extra-index-url").is_some()
+    });
+    if flat(uv) || pip_names_source {
+        config.declare_without_index();
     }
 }
 
@@ -1010,6 +1047,7 @@ fn collect_pdm_sources(
     let sources = pdm.get("source").and_then(Value::as_array);
     for table in sources.into_iter().flatten().filter_map(Value::as_table) {
         if table.get("type").and_then(Value::as_str) == Some("find_links") {
+            config.declare_without_index();
             continue;
         }
         let Some(url) = table.get("url").and_then(Value::as_str) else {
@@ -1068,33 +1106,36 @@ fn collect_uv_index(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &Regis
     }
 }
 
-/// Parses `[tool.uv.sources] <dep> = { index = "<name>" }` bindings into `uv_named_by_dep`,
-/// keyed by dependency name (spec FR-013) — the uv analogue of Poetry's per-dependency
-/// `source = "<name>"` key. Every other `[tool.uv.sources]` shape (`git =`, `path =`,
-/// `workspace = true`, or any table without an `index =` key) is deliberately not recognized
-/// here — dependency provenance, not registry routing, explicitly out of this feature's
-/// scope (spec Out of Scope).
-fn collect_uv_sources(uv: &Table<'_>, uv_named_by_dep: &mut HashMap<String, String>) {
+/// Parses `[tool.uv.sources]` into `uv_sources`, keyed by dependency name (spec FR-013). A
+/// `{ index = "<name>" }` entry is the uv analogue of Poetry's per-dependency
+/// `source = "<name>"` key.
+fn collect_uv_sources(uv: &Table<'_>, uv_sources: &mut HashMap<String, UvSource>) {
     let Some(sources) = uv.get("sources").and_then(Value::as_table) else {
         return;
     };
 
     for (dep_key, value) in sources {
-        if let Some(table) = value.as_table()
-            && let Some(index_name) = table.get("index").and_then(Value::as_str)
+        // Validator finding S4: both sides normalized per PEP 503 — the dependency-name
+        // key (so it matches `dep.name.as_str()`, itself already PEP 508-normalized —
+        // see `PypiDependency::name`'s own doc) and the target index name (so it matches
+        // `collect_uv_index`'s normalized `named_sources` key above). Without this, a
+        // casing/separator mismatch between `[tool.uv.sources]`'s own key and the actual
+        // parsed dependency name would silently miss the binding, falling through to
+        // `resolve_source_for(None)` — for a file with no other index declared, that
+        // resolves to plain `pypi.org`, exactly the leak this feature exists to prevent.
+        let name = crate::name::normalize(&dep_key.name);
+        match value
+            .as_table()
+            .and_then(|table| table.get("index"))
+            .and_then(Value::as_str)
         {
-            // Validator finding S4: both sides normalized per PEP 503 — the dependency-name
-            // key (so it matches `dep.name.as_str()`, itself already PEP 508-normalized —
-            // see `PypiDependency::name`'s own doc) and the target index name (so it matches
-            // `collect_uv_index`'s normalized `named_sources` key above). Without this, a
-            // casing/separator mismatch between `[tool.uv.sources]`'s own key and the actual
-            // parsed dependency name would silently miss the binding, falling through to
-            // `resolve_source_for(None)` — for a file with no other index declared, that
-            // resolves to plain `pypi.org`, exactly the leak this feature exists to prevent.
-            uv_named_by_dep.insert(
-                crate::name::normalize(&dep_key.name),
-                crate::name::normalize(index_name),
-            );
+            Some(index) => {
+                uv_sources.insert(name, UvSource::Index(crate::name::normalize(index)));
+            }
+            // Another spelling of the name may hold the index binding, which must survive.
+            None => {
+                uv_sources.entry(name).or_insert(UvSource::Elsewhere);
+            }
         }
     }
 }
@@ -3270,6 +3311,30 @@ dependencies = ["flask-sqlalchemy>=1.0.0"]
                 mirrors_public_registry: false,
             }
         );
+    }
+
+    /// Two spellings of one dependency name, one bound to an index and one not: the binding
+    /// holds whichever comes first.
+    #[test]
+    fn test_uv_sources_index_binding_survives_a_second_spelling() {
+        const INDEX: &str = "{ index = \"corp\" }";
+        const PATH: &str = "{ path = \"./x\" }";
+        for (first, second) in [(INDEX, PATH), (PATH, INDEX)] {
+            let content = format!(
+                "[[tool.uv.index]]\nname = \"corp\"\nurl = \"https://pypi.mycorp.example/simple\"\nexplicit = true\n\n[tool.uv.sources]\nFoo = {first}\nfoo = {second}\n\n[project]\ndependencies = [\"foo>=1\"]\n"
+            );
+
+            let result = parse_with_all_policy(&content);
+
+            assert_eq!(
+                result.dependencies[0].source,
+                PypiDependencySource::AlternateRegistry {
+                    index: "https://pypi.mycorp.example/simple".to_string(),
+                    mirrors_public_registry: false,
+                },
+                "{content}"
+            );
+        }
     }
 
     /// `[tool.uv.sources] { index = "<name>" }` also works for a non-`explicit` entry (FR-013

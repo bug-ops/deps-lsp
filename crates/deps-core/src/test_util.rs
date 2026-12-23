@@ -199,6 +199,43 @@ pub fn package_key(name: &str) -> crate::PackageKey {
     crate::PackageKey::new(&crate::PackageName::new(name), &StubFormatter::DEFAULT)
 }
 
+/// The token the renderers take, for text a test expects `formatter` to recognise.
+///
+/// # Panics
+///
+/// Panics when `formatter` does not recognise `current`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::ConcreteVersion;
+/// use deps_core::lsp_helpers::PackageRendering;
+/// use deps_core::test_util::{StubFormatter, recognised};
+///
+/// let formatter = StubFormatter::DEFAULT;
+/// let version = ConcreteVersion::new("2.0.0");
+/// assert_eq!(
+///     formatter.format_version_replacing(&version, recognised(&formatter, "^1.0")),
+///     "2.0.0"
+/// );
+/// ```
+#[must_use]
+#[expect(
+    clippy::panic,
+    reason = "test helper: an unrecognised fixture is a broken test"
+)]
+pub fn recognised<'a, F>(
+    formatter: &F,
+    current: &'a str,
+) -> crate::lsp_helpers::RecognisedRequirement<'a>
+where
+    F: crate::lsp_helpers::RequirementGate + ?Sized,
+{
+    formatter
+        .recognise_requirement(current)
+        .unwrap_or_else(|| panic!("not a recognised requirement: {current:?}"))
+}
+
 /// Builds a [`crate::osv::VulnKey`] from a plain name, for [`crate::osv::VulnerabilityMap`]
 /// test fixtures.
 ///

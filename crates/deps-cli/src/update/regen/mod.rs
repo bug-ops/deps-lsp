@@ -333,6 +333,9 @@ pub enum UnsupportedReason {
     /// Other dependencies of the project have floating or range requirements the tool would
     /// re-resolve as a side effect of the run.
     OtherFloatingRequirements,
+    /// An updated package was taken from the index the operator's own settings name, which the
+    /// lock tool may not read; running it could ask the public index for a private name.
+    OperatorIndex,
 }
 
 /// A file operation of a regeneration run, named as a verb phrase for error messages.
@@ -698,6 +701,9 @@ ancestor declares a workspace, or the workspace directory is set through the env
             Self::ToolTooOld(program) => {
                 write!(f, "the installed {program} is too old for lockfile regeneration")
             }
+            Self::OperatorIndex => f.write_str(
+                "an updated package comes from an index named by your own settings (such as PIP_INDEX_URL or a pip configuration file), which the lock tool may not read, so it could ask the public index for a private name; regenerate the lock file with that index configured for the tool itself",
+            ),
             Self::OtherFloatingRequirements => f.write_str(
                 "other dependencies have floating or range requirements the restore would re-resolve",
             ),

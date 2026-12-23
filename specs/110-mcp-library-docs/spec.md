@@ -217,7 +217,7 @@ WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-ls
 - name-only lookups (`resolve_latest`, `library_docs`) do not send a private module to `proxy.golang.org`; `resolve_latest` fails as `registry_unavailable` when the `GOPROXY` chain may not be used;
 - an existing but unreadable `$GOENV` forbids public lookup, also for `go.mod` analysis in `deps-lsp`, `deps-cli` and `check_manifest`;
 - outside Go, `resolve_latest` fails as `private_source` for a name that project or operator configuration routes elsewhere, or whose routing cannot be determined (NFR-SEC-007, #2600). This includes users behind a corporate mirror, for whom public packages are refused too.
-- `deps-lsp`, `deps-cli` and `check_manifest` report packages that an operator setting redirects as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting ([[109-mcp-server/spec#FR-020|109 FR-020]], #2614; approved by the user).
+- `deps-lsp`, `deps-cli` and `check_manifest` report packages that an operator setting redirects as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting ([[109-mcp-server/spec#FR-020|109 FR-020]], #2614; approved by the user). Exception: `deps-lsp` and `deps-cli` look up PyPI packages at a sole operator index instead ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631).
 
 **Priority**: must
 
@@ -287,6 +287,7 @@ The verdict comes from what a package manager would read: the manifest, project 
   - A shared manifest or name-only call that reaches a project-dependent import is judged once per project directory below the workspace root; assignments are never merged, the first non-public verdict wins, and no project found is private.
   - A non-reserved property in a file name needs something written before it; every file below that directory with the written suffix is judged. Assigned values must be plain names. A property ending in `Path` or `Dir`, an environment variable of that name, a `Directory.Build.rsp` setting or a late assignment makes it private.
   - A cap reached (4096 directories, 512 projects, 64 listed directories), a listing gap or a symlinked directory is private.
+  - The listing memo and its 64-directory cap count directories after lexical normalization, so different spellings of one directory count once (#2635). Where normalization changes the path, the written and the normalized directory must resolve to the same target: different targets, only one of them resolving, or a relative path are private.
 - MSBuild import hooks (`DirectoryPackagesPropsPath`, `DirectoryBuild*Path`, `CustomBefore*`, `CustomAfter*` and the SDK's `*TargetsPath` hooks) are imports of their value, from a project file, `Directory.Build.rsp` or the environment (#2626). NuGet `fallbackPackageFolders` make names private (#2627).
 - Gradle subprojects named by a literal `include`, and their parents, are judged; a computed `include` or a `buildFileName` assignment is private (#2623).
 - A pip or uv constraint or requirement file named by an operator setting is judged by content. A URL, or a file that is not found, is private.
@@ -394,8 +395,8 @@ None. Resolved by the user:
 | Issue | Limitation |
 |-------|------------|
 | #2606 | A 304 retrieval time is not persisted; npm extract on 429/5xx |
-| #2631 | `deps-lsp` and `deps-cli` do not query the index the operator configured |
-| #2635 | Follow-up to the MSBuild per-call directory listing memo |
+| #2640 | Operator-configured indexes are not queried for ecosystems other than PyPI ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631) |
+| #2641 | Other PyPI operator settings than a sole replacement index stay unresolved |
 | #2636, #2637 | Sanitizer limits of NFR-SEC-002 |
 
 #2614-#2617, #2622-#2624, #2626 and #2627 are resolved by [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].

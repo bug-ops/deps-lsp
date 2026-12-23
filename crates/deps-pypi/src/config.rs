@@ -227,6 +227,17 @@ struct CaseBChain {
     implicit_public_fallback: bool,
 }
 
+/// Whether a manifest itself says where a registry dependency comes from, whatever it names:
+/// an index option, source table or source binding, pypi.org and "no index" included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum IndexDeclaration {
+    /// Nothing in the manifest does, so the operator's index may answer for it.
+    #[default]
+    Silent,
+    /// The manifest does, and tools let it override the operator's settings.
+    Declared,
+}
+
 /// Resolved index configuration for one `requirements.txt`/`pyproject.toml` file.
 ///
 /// Built once per parse (two-pass for `requirements.txt` — see `parser::requirements`'s
@@ -256,6 +267,8 @@ pub struct PypiIndexConfig {
     /// only when a dependency declares `source = "<name>"` (Poetry) or an `index = "<name>"`
     /// uv-sources binding (FR-013), never auto-included in the primary/extras/tail chain.
     named_sources: HashMap<String, Result<PypiIndexUrl, InvalidEntry>>,
+    /// Declarations the chain does not hold: `--no-index`, `--find-links` and the like.
+    other_declarations: IndexDeclaration,
 }
 
 fn all_public(hops: &[PypiIndexUrl]) -> bool {
@@ -351,6 +364,25 @@ impl PypiIndexConfig {
     /// `default = true` index, an already-resolved candidate.
     pub(crate) fn set_tail_hop_resolved(&mut self, result: Result<PypiIndexUrl, InvalidEntry>) {
         self.tail_hop = Some(result);
+    }
+
+    /// Records a declaration that adds no index to the chain.
+    pub(crate) const fn declare_without_index(&mut self) {
+        self.other_declarations = IndexDeclaration::Declared;
+    }
+
+    /// Whether the manifest says where a dependency bound to `named_source`, or to none,
+    /// comes from.
+    pub(crate) fn declaration_for(&self, named_source: Option<&str>) -> IndexDeclaration {
+        if named_source.is_some()
+            || self.primary.is_some()
+            || !self.extras.is_empty()
+            || self.tail_hop.is_some()
+        {
+            IndexDeclaration::Declared
+        } else {
+            self.other_declarations
+        }
     }
 
     /// FR-007/FR-013: registers a Poetry/uv named source, reachable via

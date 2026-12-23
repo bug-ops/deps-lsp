@@ -588,6 +588,16 @@ fn classify_vulnerable_dependency(
             fix.advisory_ids,
             ignore_rule_overridden,
         ),
+        Err(VulnFixSkip::UnrecognisedRequirement) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(crate::update::NotEditable::Unplannable(
+                UnplannableReason::UnrecognisedRequirement,
+            )),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
         Err(VulnFixSkip::HashPinned) => declined_fix_item(
             dep,
             current,
@@ -641,8 +651,7 @@ fn classify_vulnerable_dependency(
             VulnFixSkip::UnverifiedTarget
             | VulnFixSkip::NoRecommendedFix
             | VulnFixSkip::UnsafeVersion
-            | VulnFixSkip::UnresolvedPlaceholder
-            | VulnFixSkip::UnrecognisedRequirement,
+            | VulnFixSkip::UnresolvedPlaceholder,
         ) => unfixable_item(
             dep,
             current,
@@ -870,6 +879,7 @@ mod tests {
     use crate::config::IgnoreRule;
     use crate::update::cooldown_held_versions;
     use deps_core::licenses::LicensePolicy;
+    use deps_core::lsp_helpers::RecognisedRequirement;
     use deps_core::lsp_helpers::{
         DependencyFormatter, DiagnosticMessages, DiagnosticPolicy, MAX_REQUIREMENT_LEN, OsvNaming,
         PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution, SourcePolicy,
@@ -1118,9 +1128,9 @@ mod tests {
         fn format_version_replacing(
             &self,
             _version: &deps_core::ConcreteVersion,
-            current: &str,
+            current: RecognisedRequirement<'_>,
         ) -> String {
-            current.to_string()
+            current.as_str().to_string()
         }
     }
     impl RequirementResolution for UnsupportedShapeFormatter {
@@ -1153,9 +1163,9 @@ mod tests {
         fn format_version_replacing(
             &self,
             _version: &deps_core::ConcreteVersion,
-            current: &str,
+            current: RecognisedRequirement<'_>,
         ) -> String {
-            current.to_string()
+            current.as_str().to_string()
         }
     }
     impl RequirementResolution for CommitPinFormatter {
@@ -1198,9 +1208,9 @@ mod tests {
         fn format_version_replacing(
             &self,
             _version: &deps_core::ConcreteVersion,
-            current: &str,
+            current: RecognisedRequirement<'_>,
         ) -> String {
-            current.to_string()
+            current.as_str().to_string()
         }
     }
     impl RequirementResolution for BoundedRangeLikeFormatter {
@@ -1254,9 +1264,9 @@ mod tests {
         fn format_version_replacing(
             &self,
             _version: &deps_core::ConcreteVersion,
-            current: &str,
+            current: RecognisedRequirement<'_>,
         ) -> String {
-            current.to_string()
+            current.as_str().to_string()
         }
     }
     impl RequirementResolution for IndeterminateFormatter {
@@ -1291,9 +1301,9 @@ mod tests {
         fn format_version_replacing(
             &self,
             _version: &deps_core::ConcreteVersion,
-            current: &str,
+            current: RecognisedRequirement<'_>,
         ) -> String {
-            current.to_string()
+            current.as_str().to_string()
         }
     }
     impl RequirementResolution for PanicsIfCompiledFormatter {
@@ -1412,6 +1422,42 @@ mod tests {
         );
         assert!(!item.is_unresolved());
         assert_eq!(item.advisory_ids.len(), 1);
+    }
+
+    /// #2506: a verified fix for a requirement in an unrecognised syntax is skipped and the
+    /// report says why.
+    #[test]
+    fn test_classify_unrecognised_requirement_is_skipped_with_its_reason() {
+        let analysis = test_analysis(cached_with("serde", "1.0.2"), HashSet::new());
+        let item = classify(
+            mock_parse(dep("serde", "latest")),
+            &verified_dv("1.0.2"),
+            None,
+            &deps_core::test_util::package_key("serde"),
+            &analysis,
+            TestFormatter {
+                requirement_already_admits_fix: false,
+                osv_native_differs: false,
+            },
+            EcosystemId::Cargo,
+            &IgnoreRules::empty(),
+        );
+
+        assert_matches!(
+            item.outcome,
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::Unplannable(
+                        UnplannableReason::UnrecognisedRequirement
+                    )
+                ),
+                target: Some(_),
+            }
+        );
+        assert_eq!(
+            item.reason(),
+            "the declared requirement is in a syntax that is not recognised and is not rewritten: edit it by hand"
+        );
     }
 
     /// #2528: a vulnerable go.work replacement whose requirement already resolves to the fix is

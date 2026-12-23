@@ -1631,11 +1631,136 @@ fn operator_settings_that_reroute_are_named() {
     ];
     for (ecosystem, fixture, named) in cases {
         for saved in [true, false] {
-            let OperatorRoute::NotPublic(setting) = operator_verdict(&fixture, ecosystem, saved)
-            else {
-                panic!("{ecosystem:?} {named}: public");
-            };
-            assert_eq!(setting.to_string(), named);
+            let route = operator_verdict(&fixture, ecosystem, saved);
+            let setting = route.setting();
+            assert_eq!(
+                setting.map(ToString::to_string).as_deref(),
+                Some(named),
+                "{ecosystem:?}"
+            );
+        }
+    }
+}
+
+const MIRROR: &str = "https://mirror.corp.invalid/simple";
+const USER_PIP_CONF: &str = ".config/pip/pip.conf";
+
+fn user_index(url: &str) -> String {
+    format!("[global]\nindex-url = {url}\n")
+}
+
+/// The URL of the index the `PyPI` settings of `fixture` amount to.
+fn pypi_index(fixture: &Fixture) -> Option<String> {
+    match operator_verdict(fixture, EcosystemId::Pypi, true) {
+        OperatorRoute::Index(index) => Some(index.expose_url().to_string()),
+        OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
+    }
+}
+
+/// #2631: settings that only replace the default index name it.
+#[test]
+fn a_sole_replacement_of_the_default_index_is_named() {
+    let slashed = format!("{MIRROR}/");
+    let named_index = format!("corp={MIRROR}");
+    let cases = [
+        Fixture::new().var("PIP_INDEX_URL", MIRROR),
+        Fixture::new().var("UV_INDEX_URL", &slashed),
+        Fixture::new().var("UV_DEFAULT_INDEX", &named_index),
+        Fixture::new()
+            .var("PIP_INDEX_URL", "https://pypi.org/simple")
+            .var("UV_INDEX_URL", MIRROR),
+        Fixture::new().home_file(USER_PIP_CONF, &user_index(MIRROR)),
+        Fixture::new().home_file(".pip/pip.conf", &user_index(MIRROR)),
+        Fixture::new()
+            .var("PIP_INDEX_URL", MIRROR)
+            .home_file("pip/pip.ini", &user_index(&slashed)),
+    ];
+    for fixture in cases {
+        assert_eq!(
+            pypi_index(&fixture).as_deref(),
+            Some(MIRROR),
+            "{:?}",
+            fixture.env
+        );
+    }
+}
+
+/// #2631: anything beside one agreed replacement leaves the packages unresolved.
+#[test]
+fn any_other_setting_keeps_the_index_unused() {
+    let env = || Fixture::new().var("PIP_INDEX_URL", MIRROR);
+    let conf = user_index(MIRROR);
+    let cases = [
+        env().var("UV_INDEX_URL", "https://other.corp.invalid/simple"),
+        env().home_file(
+            USER_PIP_CONF,
+            &user_index("https://other.corp.invalid/simple"),
+        ),
+        env().var("PIP_EXTRA_INDEX_URL", MIRROR),
+        env().var("UV_INDEX", MIRROR),
+        env().var("PDM_PYPI_URL", MIRROR),
+        env().var("PIP_NO_INDEX", "1"),
+        env().var("UV_FIND_LINKS", "/srv/wheels"),
+        env().var("PIP_CONSTRAINT", "nowhere.txt"),
+        env().file(
+            "uv.toml",
+            "index-url = \"https://mirror.corp.invalid/simple\"",
+        ),
+        env().file(".venv/pip.conf", &conf),
+        env().system_file("etc/pip.conf", &conf),
+        env().home_file(
+            USER_PIP_CONF,
+            "[install]\nindex-url = https://mirror.corp.invalid/simple",
+        ),
+        env().home_file(
+            USER_PIP_CONF,
+            "[global]\nextra-index-url = https://mirror.corp.invalid/simple",
+        ),
+        Fixture::new()
+            .home_file("named.conf", &conf)
+            .var_in_home("PIP_CONFIG_FILE", "named.conf"),
+        Fixture::new()
+            .home_file(USER_PIP_CONF, &conf)
+            .var_in_home("PIP_CONFIG_FILE", USER_PIP_CONF),
+        Fixture::new()
+            .home_file(USER_PIP_CONF, &conf)
+            .var_in_home("XDG_CONFIG_DIRS", ".config"),
+        Fixture::new().var("PIP_PYPI_URL", MIRROR),
+    ];
+    for fixture in cases {
+        assert_eq!(pypi_index(&fixture), None, "{:?}", fixture.env);
+        assert_ne!(
+            operator_verdict(&fixture, EcosystemId::Pypi, true),
+            OperatorRoute::Default,
+            "{:?}",
+            fixture.env
+        );
+    }
+}
+
+/// #2631: only a plain https URL on a host that can be a registry is used.
+#[test]
+fn an_unusable_url_is_not_an_index() {
+    for url in [
+        "http://mirror.corp.invalid/simple",
+        "https://user:secret@mirror.corp.invalid/simple",
+        "https://mirror.corp.invalid/simple?token=1",
+        "https://mirror.corp.invalid/simple#a",
+        "https://mirror.corp.invalid/$TOKEN/simple",
+        "https://mirror.corp.invalid/simple https://other.corp.invalid/simple",
+        "https://169.254.169.254/simple",
+        "mirror.corp.invalid/simple",
+    ] {
+        for fixture in [
+            Fixture::new().var("PIP_INDEX_URL", url),
+            Fixture::new().home_file(USER_PIP_CONF, &user_index(url)),
+        ] {
+            assert_eq!(pypi_index(&fixture), None, "{url}");
+            assert_ne!(
+                operator_verdict(&fixture, EcosystemId::Pypi, true),
+                OperatorRoute::Default,
+                "{url}"
+            );
         }
     }
 }

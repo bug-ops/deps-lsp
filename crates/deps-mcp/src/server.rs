@@ -134,7 +134,8 @@ fn start(cli: Cli) -> Result<State, ServeError> {
     let (handles, warnings) = build_runtime_handles(
         &config.policy,
         &ProcessEnv,
-        deps_core::operator_routing::OperatorRoutes::default(),
+        // No index queries: an operator's index is for the adapters that opt in (#2631).
+        deps_engine::routing::process_operator_routes(std::sync::Arc::new(ProcessEnv)),
         &osv_endpoint,
     );
     for warning in warnings {

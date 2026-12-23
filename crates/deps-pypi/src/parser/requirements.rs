@@ -18,6 +18,7 @@ use crate::types::{PypiDependencySection, PypiDependencySource};
 use deps_core::RewriteRestriction;
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
+use deps_core::operator_routing::PIP_OPTIONS_NAMING_NO_SOURCE;
 use url::Url;
 
 /// Pip option tokens recognized on an option line (a line whose first
@@ -255,6 +256,7 @@ impl PypiParser {
                     // routing concept.
                     if dep.source == PypiDependencySource::Registry {
                         (dep.source, dep.index_route) = config.resolve_for(None);
+                        dep.index_declaration = config.declaration_for(None);
                         if let Some(classification) = config.blocked_class_for(None) {
                             blocked_registries.push(classification.into_occurrence(dep.name_range));
                         } else if let Some(classification) = config.rejected_reason_for(None) {
@@ -405,6 +407,10 @@ fn collect_index_config(
             continue;
         }
 
+        if trimmed.split_whitespace().any(declares_index) {
+            config.declare_without_index();
+        }
+
         let option_name = first_token.split('=').next().unwrap_or(first_token);
         if !matches!(option_name, "--index-url" | "-i" | "--extra-index-url") {
             continue;
@@ -422,6 +428,23 @@ fn collect_index_config(
     }
 
     config
+}
+
+/// Whether an option-line token may say where packages come from: anything not known to name
+/// no source. Attached short values (`-ihttps://...`) and quoted options count too.
+fn declares_index(token: &str) -> bool {
+    let token = token.trim_start_matches(['"', '\'']);
+    if !token.starts_with('-') || token == "-" {
+        return false;
+    }
+    let name = if token.starts_with("--") {
+        token.split('=').next()
+    } else {
+        token.get(..2)
+    };
+    let name = name.unwrap_or(token).trim_end_matches(['"', '\'']);
+    !PIP_OPTIONS_NAMING_NO_SOURCE.contains(&name)
+        && !matches!(name, "-r" | "--requirement" | "-c" | "--constraint")
 }
 
 /// Extracts the target path/URL text and its byte offset within `text` for a
@@ -563,6 +586,7 @@ fn looks_like_requirement(text: &str) -> bool {
 )]
 mod tests {
     use super::*;
+    use deps_core::test_util::recognised;
 
     use std::assert_matches;
 
@@ -1229,8 +1253,11 @@ mod tests {
             let result = parse(content);
             let dep = &result.dependencies[0];
             let current = dep.version_req.as_ref().unwrap().as_str();
-            let rewritten = crate::formatter::PypiFormatter
-                .format_version_replacing_for(dep, &version, current);
+            let rewritten = crate::formatter::PypiFormatter.format_version_replacing_for(
+                dep,
+                &version,
+                recognised(&crate::formatter::PypiFormatter, current),
+            );
             assert_eq!(rewritten, expected, "{content:?}");
         }
     }

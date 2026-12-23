@@ -3898,7 +3898,11 @@ mod tests {
             version.to_string()
         }
 
-        fn format_version_replacing(&self, version: &ConcreteVersion, _current: &str) -> String {
+        fn format_version_replacing(
+            &self,
+            version: &ConcreteVersion,
+            _current: RecognisedRequirement<'_>,
+        ) -> String {
             version
                 .as_str()
                 .split('.')
@@ -4670,7 +4674,7 @@ mod tests {
             fn format_version_replacing(
                 &self,
                 _version: &ConcreteVersion,
-                _current: &str,
+                _current: RecognisedRequirement<'_>,
             ) -> String {
                 "still-bad".to_string()
             }
@@ -4720,7 +4724,7 @@ mod tests {
             fn format_version_replacing(
                 &self,
                 _version: &ConcreteVersion,
-                _current: &str,
+                _current: RecognisedRequirement<'_>,
             ) -> String {
                 "9.9.9".to_string()
             }

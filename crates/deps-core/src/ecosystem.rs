@@ -1055,6 +1055,13 @@ pub trait Dependency: Send + Sync {
         false
     }
 
+    /// Whether this dependency's packages are looked up at the index the operator's own settings
+    /// name, although the manifest declares none. A lock tool does not necessarily read those
+    /// settings, so callers must not start one to update it.
+    fn is_from_operator_index(&self) -> bool {
+        false
+    }
+
     /// Role of this dependency within its manifest; `None` when unknown.
     fn kind(&self) -> Option<crate::DependencyKind> {
         None

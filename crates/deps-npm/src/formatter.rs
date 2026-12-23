@@ -1,10 +1,11 @@
 use crate::types::{NpmDependency, NpmDependencyOrigin, NpmDependencySection, NpmRegistryEntry};
 use deps_core::lsp_helpers::{
-    BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    MAX_REQUIREMENT_LEN, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
-    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
-    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
-    requirement_len_exceeds_cap, up_to_date_via_compiled_matcher,
+    BoundedVersionReq, CandidateSet, ComparatorOperator, DependencyFormatter, DiagnosticMessages,
+    DiagnosticPolicy, MAX_REQUIREMENT_LEN, OsvNaming, PackageNaming, PackageRendering,
+    RecognisedRequirement, RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy,
+    VersionGrammar, bare_meaning, format_version_replacing_by_shape, grammar_candidates,
+    grammar_matcher, is_strict_comparator_list, requirement_len_exceeds_cap,
+    up_to_date_via_compiled_matcher,
 };
 use deps_core::osv::{LockResolution, NonPublicRoute};
 use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq};
@@ -671,6 +672,78 @@ impl PartialPrecision {
     }
 }
 
+/// Whether `requirement` is a node-semver range that may be rewritten, for npm and Deno.
+///
+/// No comma; every `||` branch is either `operand - operand` or whitespace-separated `<`,
+/// `<=`, `>`, `>=`, `=`, `~`, `~>`, `^` or bare comparators. An operand is an optional `v`,
+/// one to three numbers or `x`/`X`/`*` wildcards, a `-prerelease` after all three, and an
+/// optional `+build`. Stricter than [`parse_range_safe`], which reads a comma or a single
+/// pipe, and also admits `^x` and `^*`, which it rejects.
+///
+/// # Examples
+///
+/// ```
+/// use deps_npm::recognises_node_requirement;
+///
+/// assert!(recognises_node_requirement("^1.2 || 2.x"));
+/// assert!(recognises_node_requirement("1.0.0 - 2.0.0"));
+/// assert!(!recognises_node_requirement(">=1.0, <2.0"));
+/// assert!(!recognises_node_requirement("==1.0.0"));
+/// ```
+#[must_use]
+pub fn recognises_node_requirement(requirement: &str) -> bool {
+    !requirement.contains(',') && requirement.split("||").all(is_node_branch)
+}
+
+fn is_node_branch(branch: &str) -> bool {
+    if let Some((low, high)) = branch.split_once(" - ") {
+        return is_node_operand(low.trim()) && is_node_operand(high.trim());
+    }
+    !branch.contains('|')
+        && !branch.split_whitespace().any(|token| token == "-")
+        && is_strict_comparator_list(branch, |operator, operand| {
+            matches!(
+                operator,
+                ComparatorOperator::Bare
+                    | ComparatorOperator::Less
+                    | ComparatorOperator::LessOrEqual
+                    | ComparatorOperator::Greater
+                    | ComparatorOperator::GreaterOrEqual
+                    | ComparatorOperator::Equal
+                    | ComparatorOperator::Tilde
+                    | ComparatorOperator::TildeGreater
+                    | ComparatorOperator::Caret
+            ) && is_node_operand(operand)
+        })
+}
+
+fn is_node_operand(operand: &str) -> bool {
+    let operand = operand.strip_prefix('v').unwrap_or(operand);
+    let (version, build) = operand
+        .split_once('+')
+        .map_or((operand, None), |(version, build)| (version, Some(build)));
+    let (core, prerelease) = version
+        .split_once('-')
+        .map_or((version, None), |(core, pre)| (core, Some(pre)));
+    let is_suffix = |suffix: &str| {
+        suffix
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    };
+    let is_part = |part: &str| {
+        matches!(part, "x" | "X" | "*")
+            || (!part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0')))
+    };
+    let parts = core.split('.').count();
+    parts <= 3
+        && (prerelease.is_none() || parts == 3)
+        && core.split('.').all(is_part)
+        && prerelease.is_none_or(is_suffix)
+        && build.is_none_or(is_suffix)
+}
+
 /// Renders a security-fix or fallback target for the node-semver requirement `current`.
 ///
 /// Same as [`format_node_semver_replacing`] without the bare-partial precision rule, because
@@ -718,7 +791,12 @@ impl PackageRendering for NpmFormatter {
     }
 
     /// See [`format_node_semver_replacing`].
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         format_node_semver_replacing(version, current)
     }
 
@@ -734,6 +812,10 @@ impl PackageRendering for NpmFormatter {
 }
 
 impl RequirementResolution for NpmFormatter {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        recognises_node_requirement(requirement.as_str())
+    }
+
     fn requirement_tag(
         &self,
         requirement: &deps_core::VersionReq,
@@ -812,8 +894,9 @@ impl DependencyFormatter for NpmFormatter {
         &self,
         _dep: &NpmDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         format_node_semver_replacing_floor(version, current)
     }
 
@@ -870,6 +953,7 @@ impl DependencyFormatter for NpmFormatter {
 
 #[cfg(test)]
 mod tests {
+    use deps_core::test_util::recognised;
     #[test]
     fn latest_satisfying_prefers_the_stable_latest_and_survives_it_being_unlisted() {
         use deps_core::lsp_helpers::{LatestSatisfying, latest_satisfying};
@@ -1102,7 +1186,10 @@ mod tests {
     fn test_format_version_replacing_space_separated_and_range_collapses_to_bare() {
         let formatter = NpmFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), ">=1.2.0 <2.0.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&formatter, ">=1.2.0 <2.0.0")
+            ),
             "1.4.0"
         );
     }
@@ -1113,7 +1200,10 @@ mod tests {
     fn test_format_version_replacing_bare_requirement_stays_bare() {
         let formatter = NpmFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), "1.5.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, "1.5.0")
+            ),
             "2.0.0"
         );
     }
@@ -1124,22 +1214,52 @@ mod tests {
     fn test_format_version_replacing_keeps_caret_tilde_and_exact_operator() {
         let formatter = NpmFormatter;
         let new = ConcreteVersion::new("2.0.0");
-        assert_eq!(formatter.format_version_replacing(&new, "^1.5.0"), "^2.0.0");
-        assert_eq!(formatter.format_version_replacing(&new, "~1.5.0"), "~2.0.0");
-        assert_eq!(formatter.format_version_replacing(&new, "=1.5.0"), "=2.0.0");
-        assert_eq!(formatter.format_version_replacing(&new, "*"), "2.0.0");
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "^1.5.0")),
+            "^2.0.0"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "~1.5.0")),
+            "~2.0.0"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "=1.5.0")),
+            "=2.0.0"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "*")),
+            "2.0.0"
+        );
     }
 
     #[test]
     fn test_format_version_replacing_bare_partial_keeps_precision_1895() {
         let formatter = NpmFormatter;
         let new = ConcreteVersion::new("6.2.1");
-        assert_eq!(formatter.format_version_replacing(&new, "5"), "6");
-        assert_eq!(formatter.format_version_replacing(&new, " 5 "), "6");
-        assert_eq!(formatter.format_version_replacing(&new, "1.2"), "6.2");
-        assert_eq!(formatter.format_version_replacing(&new, "1.2.3"), "6.2.1");
-        assert_eq!(formatter.format_version_replacing(&new, "1.x"), "6.2.1");
-        assert_eq!(formatter.format_version_replacing(&new, "^5"), "^6.2.1");
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "5")),
+            "6"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, " 5 ")),
+            "6"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "1.2")),
+            "6.2"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "1.2.3")),
+            "6.2.1"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "1.x")),
+            "6.2.1"
+        );
+        assert_eq!(
+            formatter.format_version_replacing(&new, recognised(&formatter, "^5")),
+            "^6.2.1"
+        );
     }
 
     #[test]
@@ -1148,7 +1268,7 @@ mod tests {
         let new = ConcreteVersion::new("6.2.1");
         for current in ["*", "x", "1.x", "1.*", "1.2.x", "1.2.3", "0.0.1"] {
             assert_eq!(
-                formatter.format_version_replacing(&new, current),
+                formatter.format_version_replacing(&new, recognised(&formatter, current)),
                 "6.2.1",
                 "{current}"
             );
@@ -1160,11 +1280,11 @@ mod tests {
         let formatter = NpmFormatter;
         let new = ConcreteVersion::new("6.0.0-beta.1");
         assert_eq!(
-            formatter.format_version_replacing(&new, "5"),
+            formatter.format_version_replacing(&new, recognised(&formatter, "5")),
             "6.0.0-beta.1"
         );
         assert_eq!(
-            formatter.format_version_replacing(&new, "1.2"),
+            formatter.format_version_replacing(&new, recognised(&formatter, "1.2")),
             "6.0.0-beta.1"
         );
     }
@@ -1179,7 +1299,8 @@ mod tests {
             let requirement = VersionReq::new(requirement);
             NpmFormatter.requirement_already_resolves_to(&requirement, &withheld)
         };
-        let caret = NpmFormatter.format_version_replacing(&fallback, "^1.0.0");
+        let caret =
+            NpmFormatter.format_version_replacing(&fallback, recognised(&NpmFormatter, "^1.0.0"));
         assert_eq!(caret, "^2.1.0");
         assert!(admits(&caret));
         let exact = NpmFormatter.format_version_exact_pin(&fallback).unwrap();

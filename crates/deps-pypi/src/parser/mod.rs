@@ -831,6 +831,7 @@ impl PypiParser {
             section: PypiDependencySection::Dependencies,
             source,
             index_route: None,
+            index_declaration: crate::config::IndexDeclaration::Silent,
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,

@@ -55,7 +55,9 @@ extensions to install and keep in sync.
   and license findings, for named packages or globs. When your own settings (such as
   `PIP_INDEX_URL` or a Maven mirror) redirect packages, they are
   [reported as unchecked](https://bug-ops.github.io/deps-lsp/cli.html#operator-registry-settings)
-  and not looked up publicly.
+  and not looked up publicly. When they only replace PyPI with one
+  [index of your own](https://bug-ops.github.io/deps-lsp/ecosystems/pypi.html#your-own-package-index),
+  the LSP server and CLI ask it for versions, anonymously over `https`.
 - **One-click fixes** — Code actions to bump a version, resolve an unsatisfiable range, or patch a
   known vulnerability; code lenses batch-update outdated dependencies in the file at once (plus opt-in `code_lens.scoped_updates` lenses for patch/minor/major updates).
 - **Fast** — Parallel registry fetching and aggressive caching keep hover and inlay hints

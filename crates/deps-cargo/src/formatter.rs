@@ -1,9 +1,9 @@
 use crate::types::CargoDependency;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OsvNaming, PackageNaming, PackageRendering, RequirementMatcher, RequirementResolution,
-    RewriteTarget, SemverGrammar, SourcePolicy, VersionGrammar, bare_meaning,
-    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
+    RequirementResolution, RewriteTarget, SemverGrammar, SourcePolicy, VersionGrammar,
+    bare_meaning, format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
     up_to_date_for_comparators_via_compiled_matcher,
 };
 use deps_core::parser::DependencySource;
@@ -167,7 +167,12 @@ impl PackageRendering for CargoFormatter {
     /// shapes above — the caller's [`deps_core::edit::collect_update_candidates`] no-op guard
     /// then classifies the dependency as [`deps_core::edit::UnplannableReason::NoOpRewrite`]
     /// instead of silently writing a rewrite that changes what the requirement admits.
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         self.render_replacing(version, current, RewriteTarget::Update)
     }
 
@@ -196,13 +201,18 @@ impl DependencyFormatter for CargoFormatter {
         &self,
         _dep: &CargoDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         self.render_replacing(version, current, RewriteTarget::Floor)
     }
 }
 
 impl RequirementResolution for CargoFormatter {
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        semver::VersionReq::parse(requirement.as_str()).is_ok()
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -279,6 +289,7 @@ mod tests {
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "1",
@@ -366,21 +377,28 @@ mod tests {
         };
         let picked = ConcreteVersion::new("0.10.3");
         assert_eq!(
-            CargoFormatter.format_version_replacing(&picked, "~0.7"),
+            CargoFormatter.format_version_replacing(&picked, recognised(&CargoFormatter, "~0.7")),
             "~0.10"
         );
-        assert_eq!(CargoFormatter.format_version_replacing(&picked, "~0"), "~0");
         assert_eq!(
-            CargoFormatter.format_version_replacing(&picked, "~0.7.1"),
+            CargoFormatter.format_version_replacing(&picked, recognised(&CargoFormatter, "~0")),
+            "~0"
+        );
+        assert_eq!(
+            CargoFormatter.format_version_replacing(&picked, recognised(&CargoFormatter, "~0.7.1")),
             "~0.10.3"
         );
         assert_eq!(
-            CargoFormatter.format_version_replacing_floor_for(&dep, &picked, "~0.7"),
+            CargoFormatter.format_version_replacing_floor_for(
+                &dep,
+                &picked,
+                recognised(&CargoFormatter, "~0.7")
+            ),
             "~0.10.3"
         );
         let pre = ConcreteVersion::new("0.10.3-rc.1");
         assert_eq!(
-            CargoFormatter.format_version_replacing(&pre, "~0.7"),
+            CargoFormatter.format_version_replacing(&pre, recognised(&CargoFormatter, "~0.7")),
             "~0.10.3-rc.1"
         );
     }
@@ -397,17 +415,24 @@ mod tests {
             ("0.7.1", "0.10.3"),
         ] {
             assert_eq!(
-                CargoFormatter.format_version_replacing(&picked, current),
+                CargoFormatter
+                    .format_version_replacing(&picked, recognised(&CargoFormatter, current)),
                 expected,
                 "{current}"
             );
         }
         assert_eq!(
-            CargoFormatter.format_version_replacing(&ConcreteVersion::new("1.0.19"), "^0.4"),
+            CargoFormatter.format_version_replacing(
+                &ConcreteVersion::new("1.0.19"),
+                recognised(&CargoFormatter, "^0.4")
+            ),
             "1.0"
         );
         assert_eq!(
-            CargoFormatter.format_version_replacing(&ConcreteVersion::new("0.10.3-rc.1"), "0.7"),
+            CargoFormatter.format_version_replacing(
+                &ConcreteVersion::new("0.10.3-rc.1"),
+                recognised(&CargoFormatter, "0.7")
+            ),
             "0.10.3-rc.1"
         );
     }
@@ -521,7 +546,10 @@ mod tests {
     fn test_format_version_replacing_preserves_exact_pin_operator() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), "=1.5.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, "=1.5.0")
+            ),
             "=2.0.0"
         );
     }
@@ -532,7 +560,10 @@ mod tests {
     fn test_format_version_replacing_bare_requirement_stays_bare() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), "1.5.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, "1.5.0")
+            ),
             "2.0.0"
         );
     }
@@ -543,7 +574,10 @@ mod tests {
     fn test_format_version_replacing_caret_requirement_stays_bare() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), "^1.5.0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, "^1.5.0")
+            ),
             "2.0.0"
         );
     }
@@ -554,12 +588,18 @@ mod tests {
         let formatter = CargoFormatter;
         for current in ["0", "^0"] {
             assert_eq!(
-                formatter.format_version_replacing(&ConcreteVersion::new("0.3.2"), current),
+                formatter.format_version_replacing(
+                    &ConcreteVersion::new("0.3.2"),
+                    recognised(&formatter, current)
+                ),
                 current
             );
         }
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), "0"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&formatter, "0")
+            ),
             "1.4.0"
         );
     }
@@ -571,7 +611,10 @@ mod tests {
     fn test_format_version_replacing_preserves_tilde_operator() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.2.4"), "~1.2.3"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.2.4"),
+                recognised(&formatter, "~1.2.3")
+            ),
             "~1.2.4"
         );
     }
@@ -585,7 +628,10 @@ mod tests {
     fn test_format_version_replacing_compound_requirement_left_unchanged() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), ">=1.2, <1.5"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&formatter, ">=1.2, <1.5")
+            ),
             ">=1.2, <1.5"
         );
     }
@@ -597,7 +643,10 @@ mod tests {
     fn test_format_version_replacing_compound_requirement_with_leading_operator_left_unchanged() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), "~1.2, <1.5"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&formatter, "~1.2, <1.5")
+            ),
             "~1.2, <1.5"
         );
     }
@@ -609,7 +658,10 @@ mod tests {
     fn test_format_version_replacing_wildcard_requirement_left_unchanged() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), "1.2.*"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("1.4.0"),
+                recognised(&formatter, "1.2.*")
+            ),
             "1.2.*"
         );
     }
@@ -625,7 +677,10 @@ mod tests {
         let formatter = CargoFormatter;
         for requirement in ["<1.5", "<=1.5.0", ">1.0", ">=1.2"] {
             assert_eq!(
-                formatter.format_version_replacing(&ConcreteVersion::new("1.4.0"), requirement),
+                formatter.format_version_replacing(
+                    &ConcreteVersion::new("1.4.0"),
+                    recognised(&formatter, requirement)
+                ),
                 requirement,
                 "expected {requirement:?} to be echoed back unchanged"
             );
@@ -639,7 +694,10 @@ mod tests {
     fn test_format_version_replacing_any_version_wildcard_collapses_to_bare() {
         let formatter = CargoFormatter;
         assert_eq!(
-            formatter.format_version_replacing(&ConcreteVersion::new("2.0.0"), "*"),
+            formatter.format_version_replacing(
+                &ConcreteVersion::new("2.0.0"),
+                recognised(&formatter, "*")
+            ),
             "2.0.0"
         );
     }

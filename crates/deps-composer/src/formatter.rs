@@ -9,10 +9,11 @@ use deps_core::StabilityFloor;
 use deps_core::interval::{VersionRange, range_from_edges, tighter_lower, tighter_upper};
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, PinResolution, RequirementGate,
-    RequirementMatcher, RequirementResolution, RequirementStatus, ResolvedPin, RewriteTarget,
-    SourcePolicy, VersionGrammar, concrete_pin_version, grammar_candidates, grammar_matcher,
-    is_full_semver_shape, match_v_prefix_style, requirement_contains_template_placeholder,
+    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, PinResolution,
+    RecognisedRequirement, RequirementGate, RequirementMatcher, RequirementResolution,
+    RequirementStatus, ResolvedPin, RewriteTarget, SourcePolicy, VersionGrammar,
+    concrete_pin_version, grammar_candidates, grammar_matcher, is_full_semver_shape,
+    match_v_prefix_style, requirement_contains_template_placeholder,
 };
 use deps_core::normalize_operator_spacing;
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
@@ -1075,7 +1076,12 @@ impl PackageRendering for ComposerFormatter {
     /// would be rewritten to a `v`-prefixed one on every "update version" action even though
     /// Composer itself already strips `v`/`V` before comparing
     /// (`walk_requirement`'s own leading strip).
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         render_composer_requirement(self, version, current, RewriteTarget::Update)
     }
 
@@ -1083,8 +1089,9 @@ impl PackageRendering for ComposerFormatter {
     fn format_version_exact_pin_replacing(
         &self,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> Option<String> {
+        let current = current.as_str();
         Some(OperatorGrammar::COMPOSER.exact_pin(version, current))
     }
 
@@ -1141,8 +1148,9 @@ impl DependencyFormatter for ComposerFormatter {
         &self,
         _dep: &ComposerDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         render_composer_requirement(self, version, current, RewriteTarget::Floor)
     }
 
@@ -1231,6 +1239,27 @@ impl DependencyFormatter for ComposerFormatter {
 }
 
 impl RequirementResolution for ComposerFormatter {
+    /// Comparators whose operands may carry an `@stability` flag; a `#<reference>` is not
+    /// recognised.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        let is_bare_flag = |term: &str| matches!(strip_stability_flag(term), ("", Some(_)));
+        let requirement = requirement.as_str().trim();
+        // `^5.0 @beta` writes the flag apart from its comparator; `@dev` alone is `*@dev`.
+        let comparators: Vec<&str> = requirement
+            .split_whitespace()
+            .enumerate()
+            .filter(|&(position, term)| position == 0 || !is_bare_flag(term))
+            .map(|(_, term)| term)
+            .collect();
+        is_bare_flag(requirement)
+            || deps_core::lsp_helpers::is_strict_comparator_list(
+                &comparators.join(" "),
+                |_, operand| {
+                    deps_core::lsp_helpers::is_version_operand(strip_stability_flag(operand).0)
+                },
+            )
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -1667,6 +1696,7 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
 mod tests {
     use super::*;
     use crate::types::{ComposerDependency, ComposerSection};
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "^1.2",
@@ -1796,7 +1826,10 @@ mod tests {
     fn test_format_version_replacing_preserves_unprefixed_style() {
         let f = ComposerFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("v4.0.0-alpha1"), "3.28.0"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("v4.0.0-alpha1"),
+                recognised(&f, "3.28.0")
+            ),
             "4.0.0-alpha1"
         );
     }
@@ -1807,7 +1840,7 @@ mod tests {
     fn test_format_version_replacing_preserves_v_prefixed_style() {
         let f = ComposerFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("4.0.0"), "v3.28.0"),
+            f.format_version_replacing(&ConcreteVersion::new("4.0.0"), recognised(&f, "v3.28.0")),
             "v4.0.0"
         );
     }
@@ -3943,7 +3976,7 @@ mod tests {
     fn test_format_version_replacing_resolved_requirement_still_rewritten() {
         let f = ComposerFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), "^1.0"),
+            f.format_version_replacing(&ConcreteVersion::new("1.2.0"), recognised(&f, "^1.0")),
             "^1.2"
         );
     }
@@ -4604,14 +4637,17 @@ mod tests {
     }
 
     fn composer_update(current: &str, picked: &str) -> String {
-        ComposerFormatter.format_version_replacing(&ConcreteVersion::new(picked), current)
+        ComposerFormatter.format_version_replacing(
+            &ConcreteVersion::new(picked),
+            recognised(&ComposerFormatter, current),
+        )
     }
 
     fn composer_floor(current: &str, picked: &str) -> String {
         ComposerFormatter.format_version_replacing_floor_for(
             &placeholder_probe_dependency(),
             &ConcreteVersion::new(picked),
-            current,
+            recognised(&ComposerFormatter, current),
         )
     }
 
@@ -4653,15 +4689,18 @@ mod tests {
             ("2.*@beta", "3.2.1", "3.*@beta"),
             ("v2.*", "v3.2.1", "v3.*"),
             ("2.*", "3.0.0-beta1", "3.0.0-beta1"),
-            ("2.x-dev", "3.2.1", "3.2.1"),
             ("*", "3.2.1", "3.2.1"),
-            ("^", "3.2.1", "3.2.1"),
-            ("^é", "3.2.1", "3.2.1"),
         ] {
             assert_eq!(
                 composer_update(current, picked),
                 expected,
                 "{current} -> {picked}"
+            );
+        }
+        for current in ["2.x-dev", "^", "^é"] {
+            assert!(
+                ComposerFormatter.recognise_requirement(current).is_none(),
+                "{current}"
             );
         }
     }
@@ -4681,8 +4720,10 @@ mod tests {
     #[test]
     fn test_exact_pin_keeps_stability_flag_and_v_style_1933() {
         let pin = |current: &str, picked: &str| {
-            ComposerFormatter
-                .format_version_exact_pin_replacing(&ConcreteVersion::new(picked), current)
+            ComposerFormatter.format_version_exact_pin_replacing(
+                &ConcreteVersion::new(picked),
+                recognised(&ComposerFormatter, current),
+            )
         };
         assert_eq!(pin("^2.0@beta", "2.9.1").as_deref(), Some("2.9.1@beta"));
         assert_eq!(pin("^v2.0", "2.9.1").as_deref(), Some("v2.9.1"));
@@ -4695,7 +4736,10 @@ mod tests {
     #[test]
     fn test_branch_constraints_are_not_range_rewritten_1933() {
         for current in ["dev-main", "1.0.x-dev", "dev-main as 1.0.x-dev"] {
-            assert_eq!(composer_update(current, "2.0.0"), "2.0.0", "{current}");
+            assert!(
+                ComposerFormatter.recognise_requirement(current).is_none(),
+                "{current}"
+            );
         }
     }
 

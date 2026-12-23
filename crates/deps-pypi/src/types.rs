@@ -1,3 +1,4 @@
+use crate::config::IndexDeclaration;
 use deps_core::position::Range;
 
 /// Parsed dependency from pyproject.toml with position tracking.
@@ -62,6 +63,9 @@ pub struct PypiDependency {
     /// How the declared index configuration routed this dependency; `None` when it stayed on
     /// plain public PyPI or is not a registry dependency.
     pub(crate) index_route: Option<PypiIndexRoute>,
+    /// Whether the manifest says where this dependency comes from; only a silent one may
+    /// move to an operator's index.
+    pub(crate) index_declaration: IndexDeclaration,
     /// The uv release-age window that applies to this dependency, resolved at parse time from
     /// `exclude-newer`/`exclude-newer-package`; `None` when no window applies or reading it is
     /// turned off.
@@ -543,6 +547,15 @@ impl deps_core::Dependency for PypiDependency {
         self.source.clone()
     }
 
+    fn is_from_operator_index(&self) -> bool {
+        // Only the operator's route gives an alternate registry to a manifest declaring none.
+        self.index_declaration == IndexDeclaration::Silent
+            && matches!(
+                self.source,
+                deps_core::parser::DependencySource::AlternateRegistry { .. }
+            )
+    }
+
     fn features(&self) -> &[String] {
         &self.extras
     }
@@ -608,6 +621,7 @@ impl deps_core::lsp_helpers::ProbeDependency for PypiDependency {
             section: PypiDependencySection::Dependencies,
             source,
             index_route: None,
+            index_declaration: IndexDeclaration::Silent,
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,
@@ -651,6 +665,7 @@ mod tests {
             section: PypiDependencySection::Dependencies,
             source: PypiDependencySource::Registry,
             index_route: None,
+            index_declaration: IndexDeclaration::Silent,
             native_cooldown: None,
             uv_index: None,
             rewrite_restriction: None,

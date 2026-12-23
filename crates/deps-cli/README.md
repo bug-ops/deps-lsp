@@ -287,6 +287,9 @@ github|gitlab`, `--close-superseded` (needs `--open-pr`) and `--group <NAME>`.
   applied version; the JSON report always carries a `lockfile` object. It does nothing under
   `--dry-run` or `--offline`, never creates a lockfile, and reports `unsupported` for Yarn Classic,
   Maven, NuGet plans made only of other lock-file-only pins, and the other refusals listed in the mdBook.
+  No Python lock tool runs when an updated package comes from
+  [your own PyPI index](https://bug-ops.github.io/deps-lsp/ecosystems/pypi.html#your-own-package-index)
+  (reason `operator-index`).
   A legacy `gradle/dependency-locks` layout is migrated to `gradle.lockfile` first.
   npm, pnpm and Yarn Berry workspace members are regenerated. Run it only on repositories you trust: the tool executes repository files such as
   `.pnpmfile.cjs`, a `Gemfile` or `.cargo/config.toml`, with your full environment. On unix a

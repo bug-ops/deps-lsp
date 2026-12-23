@@ -1,7 +1,8 @@
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    HoverProvenance, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
-    RequirementResolution, SourcePolicy, VersionGrammar, grammar_candidates, grammar_matcher,
+    HoverProvenance, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
+    RequirementMatcher, RequirementResolution, SourcePolicy, VersionGrammar, grammar_candidates,
+    grammar_matcher,
 };
 use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use deps_core::parser::DependencySource;
@@ -123,6 +124,18 @@ impl PackageRendering for GoFormatter {
 }
 
 impl RequirementResolution for GoFormatter {
+    /// Exactly one `v`-led version: go.mod has no operators.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        requirement
+            .as_str()
+            .trim()
+            .strip_prefix('v')
+            .is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_ascii_digit())
+                    && deps_core::lsp_helpers::is_numeric_led_version(rest)
+            })
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         // Queries such as `>=v1.2.3` are valid too.
         deps_core::lsp_helpers::is_version_word(
@@ -300,8 +313,9 @@ impl DependencyFormatter for GoFormatter {
         &self,
         _dep: &GoDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         keep_incompatible_marker(self.format_version_for_text_edit(version), current)
     }
 
@@ -364,6 +378,7 @@ mod tests {
     use super::*;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "v1.2.3",
@@ -417,7 +432,7 @@ mod tests {
                 GoFormatter.format_version_replacing_for(
                     &dep,
                     &ConcreteVersion::new(version),
-                    current
+                    recognised(&GoFormatter, current)
                 ),
                 expected,
                 "{current} -> {version}"

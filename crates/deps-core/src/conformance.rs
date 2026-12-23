@@ -308,6 +308,12 @@ pub fn assert_version_satisfies_requirement(
 /// [`BareMeaning::ExactPin`](crate::lsp_helpers::BareMeaning::ExactPin), collapsing to bare
 /// always narrows or preserves what the requirement accepts, so this function asserts nothing
 /// for it — that ecosystem's own conformance/unit tests own that guarantee instead.
+/// A sample the formatter does not recognise is refused already and is not rendered.
+///
+/// # Panics
+///
+/// Panics when a recognised sample is rewritten, or when the formatter recognises no sample,
+/// which would leave nothing checked.
 ///
 /// This is the shared, per-`BareMeaning` half of #1602's "every ecosystem either refuses or
 /// shape-preserves a bounded-range rewrite" invariant; ecosystems whose `format_version_replacing`
@@ -323,9 +329,19 @@ pub fn assert_bare_meaning_never_widens_bounded_range(
     if meaning == crate::lsp_helpers::BareMeaning::ExactPin {
         return;
     }
+    // Unrecognised text never reaches a renderer, so it is refused already.
+    let recognised: Vec<_> = bounded_range_samples
+        .iter()
+        .filter_map(|sample| formatter.recognise_requirement(sample))
+        .collect();
+    assert!(
+        !recognised.is_empty(),
+        "nothing checked: {ecosystem:?} recognises none of {bounded_range_samples:?}"
+    );
     let new_version = ConcreteVersion::new("99.0.0");
-    for &sample in bounded_range_samples {
-        let rewritten = formatter.format_version_replacing(&new_version, sample);
+    for declared in recognised {
+        let sample = declared.as_str();
+        let rewritten = formatter.format_version_replacing(&new_version, declared);
         assert_eq!(
             rewritten, sample,
             "{sample:?}: a bounded-range requirement must be refused (left unchanged), not \

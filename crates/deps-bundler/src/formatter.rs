@@ -7,9 +7,10 @@ use deps_core::InvalidPackageName;
 use deps_core::PackageName;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
-    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, grammar_candidates,
-    grammar_matcher, requirement_contains_template_placeholder, requirement_is_compound,
+    OperatorGrammar, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
+    RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar,
+    grammar_candidates, grammar_matcher, requirement_contains_template_placeholder,
+    requirement_is_compound,
 };
 use deps_core::osv::NonPublicRoute;
 use deps_core::parser::DependencySource;
@@ -333,8 +334,9 @@ impl DependencyFormatter for BundlerFormatter {
         &self,
         dep: &BundlerDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         let literal_target = dep.version_literal.as_deref().unwrap_or(current);
         if literal_span_has_mixed_quote_styles(literal_target) {
             return literal_target.to_string();
@@ -348,8 +350,9 @@ impl DependencyFormatter for BundlerFormatter {
         &self,
         dep: &BundlerDependency,
         version: &ConcreteVersion,
-        current: &str,
+        current: RecognisedRequirement<'_>,
     ) -> String {
+        let current = current.as_str();
         let literal_target = dep.version_literal.as_deref().unwrap_or(current);
         if literal_span_has_mixed_quote_styles(literal_target) {
             return literal_target.to_string();
@@ -369,6 +372,28 @@ fn render_bundler_requirement(
 }
 
 impl RequirementResolution for BundlerFormatter {
+    /// Comma-separated RubyGems constraints: an optional `=`, `!=`, `>`, `<`, `>=`, `<=` or
+    /// `~>` and a version.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        use deps_core::lsp_helpers::ComparatorOperator;
+
+        requirement.as_str().split(',').all(|constraint| {
+            ComparatorOperator::split(constraint.trim()).is_some_and(|(operator, operand)| {
+                matches!(
+                    operator,
+                    ComparatorOperator::Bare
+                        | ComparatorOperator::Equal
+                        | ComparatorOperator::NotEqual
+                        | ComparatorOperator::Greater
+                        | ComparatorOperator::Less
+                        | ComparatorOperator::GreaterOrEqual
+                        | ComparatorOperator::LessOrEqual
+                        | ComparatorOperator::TildeGreater
+                ) && crate::version::is_valid_rubygems_version(operand)
+            })
+        })
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
@@ -463,6 +488,7 @@ mod tests {
     use deps_core::NormalizeName;
     use deps_core::VersionReq;
     use deps_core::lsp_helpers::RequirementGate;
+    use deps_core::test_util::recognised;
 
     const REQUIREMENTS: &[&str] = &[
         "~> 1.2",
@@ -1290,7 +1316,7 @@ mod tests {
         BundlerFormatter.format_version_replacing_for(
             &placeholder_probe_dependency(),
             &ConcreteVersion::new(picked),
-            current,
+            recognised(&BundlerFormatter, current),
         )
     }
 
@@ -1298,7 +1324,7 @@ mod tests {
         BundlerFormatter.format_version_replacing_floor_for(
             &placeholder_probe_dependency(),
             &ConcreteVersion::new(picked),
-            current,
+            recognised(&BundlerFormatter, current),
         )
     }
 
@@ -1322,7 +1348,6 @@ mod tests {
             (">= 5.0, < 6.0", "6.1.0", "6.1.0"),
             ("< 6.0", "5.9.0", "5.9.0"),
             ("~> 1.0, != 1.5", "1.9.0", "1.9.0"),
-            ("*", "1.9.0", "1.9.0"),
         ] {
             assert_eq!(
                 bundler_update(current, picked),
@@ -1345,7 +1370,10 @@ mod tests {
     fn test_exact_pin_is_bare_version_1933() {
         assert_eq!(
             BundlerFormatter
-                .format_version_exact_pin_replacing(&ConcreteVersion::new("2.9.1"), "~> 2.0")
+                .format_version_exact_pin_replacing(
+                    &ConcreteVersion::new("2.9.1"),
+                    recognised(&BundlerFormatter, "~> 2.0")
+                )
                 .as_deref(),
             Some("2.9.1")
         );
@@ -1359,7 +1387,7 @@ mod tests {
             BundlerFormatter.format_version_replacing_for(
                 &dep,
                 &ConcreteVersion::new("6.1.0"),
-                ">= 5.0, < 6.0"
+                recognised(&BundlerFormatter, ">= 5.0, < 6.0")
             ),
             "'>= 5.0', \"< 6.0\""
         );

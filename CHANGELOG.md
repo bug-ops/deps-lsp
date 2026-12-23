@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- **deps-core**: the four render methods that take the declared requirement text now take `RecognisedRequirement`, and `UnplannableReason` and `VulnFixSkip` gain `UnrecognisedRequirement` (#2506)
+- **deps-cli**: `UnsupportedReason` and `UnsupportedToken` gain `OperatorIndex` (JSON `operator-index`) (#2631)
+- **all ecosystems**: a requirement whose syntax is not positively recognised is no longer rewritten by `update` or code actions (#2506)
+
 ### Added
+- **deps-cli, deps-lsp**: PyPI packages are checked against the single index the operator configured (`PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, user `pip.conf`) (#2631)
+- **deps-cli**: `update --lockfile regenerate` starts no Python lock tool when an updated package comes from an operator-configured index, and reports the lock file as `operator-index` (#2631)
+- **deps-maven, deps-nuget, deps-bundler**: property tests for the version ordering laws (#2612)
 - **deps-mcp**: `library_docs` tool returns the sanitized README, or metadata and links, of the dependency version a project uses (#2592, #2609)
 - **deps-core, deps-maven, deps-nuget, deps-npm**: `library_docs` module, `pom` and `nuspec` parsers, and dated cache reads (#2592, #2609)
 - **deps-mcp**: new stdio MCP server binary exposing `check_manifest`, `resolve_latest`, `suggest_update`, and `explain_advisory` to AI agents (#2578)
@@ -31,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-lsp, deps-cli, deps-mcp**: packages redirected by operator registry settings are reported as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting (#2614, #2638)
 
 ### Fixed
+- **deps-mcp**: MSBuild import directories written in different ways count once toward the listing cap (#2635)
+- **deps-mcp, deps-cli**: in-process tests no longer read the machine's own package manager configuration (#2632)
 - **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599, #2609)
 - **deps-cli**: `update --security-only` no longer replaces a property or variable reference with a literal version (#2566, #2591)
 - **deps-cli**: `--help` no longer prints the rustdoc examples (#2571, #2591)

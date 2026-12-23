@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use deps_core::lsp_helpers::{DiagnosticSeverities, ProbePhase};
+use deps_core::test_util::recognised;
 use deps_core::{ConcreteVersion, Dependency, ParsedView, TypedEcosystem};
 
 use super::GithubActionsEcosystem;
@@ -55,10 +56,14 @@ async fn messages(eco: &GithubActionsEcosystem, parsed: &GithubActionsParseResul
 fn rewrite(formatter: &GithubActionsFormatter, parsed: &GithubActionsParseResult) -> String {
     let dep = &parsed.dependencies[0];
     let current = dep
-        .version_literal()
-        .or_else(|| dep.version_requirement().map(deps_core::VersionReq::as_str))
+        .version_requirement()
+        .map(deps_core::VersionReq::as_str)
         .unwrap();
-    formatter.format_version_replacing_for(dep, &ConcreteVersion::new("v2.0.0"), current)
+    formatter.format_version_replacing_for(
+        dep,
+        &ConcreteVersion::new("v2.0.0"),
+        recognised(formatter, current),
+    )
 }
 
 #[tokio::test]
@@ -453,7 +458,9 @@ async fn target_probes_checks_older_osv_fix_target_outside_post_fetch_window() {
         let planned = plan_vulnerability_fix(
             dep,
             dep.version_range.unwrap(),
-            dep.version_literal().unwrap_or("v1.0.0"),
+            dep.version_requirement()
+                .map(deps_core::VersionReq::as_str)
+                .unwrap(),
             &dv,
             FixTargetContext::default(),
             &eco.formatter,

@@ -3,9 +3,9 @@
 use crate::types::{NuGetDependency, NuGetFeedRoute};
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, RequirementMatcher,
-    RequirementResolution, RequirementRewriteShape, RewriteTarget, SourcePolicy, VersionGrammar,
-    bare_meaning, classify_requirement_rewrite_shape, fit_segments,
+    NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
+    RequirementMatcher, RequirementResolution, RequirementRewriteShape, RewriteTarget,
+    SourcePolicy, VersionGrammar, bare_meaning, classify_requirement_rewrite_shape, fit_segments,
     format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
     requirement_contains_template_placeholder,
 };
@@ -182,7 +182,12 @@ impl PackageRendering for NuGetFormatter {
     /// A stable numeric floating pattern (`3.*`, `1.1.*`) is the one exception: it keeps its
     /// wildcard and its declared segment count (`5.*`, `1.2.*`), which admits the picked version
     /// without dropping the float (#1939). A bounded interval is still left unchanged.
-    fn format_version_replacing(&self, version: &ConcreteVersion, current: &str) -> String {
+    fn format_version_replacing(
+        &self,
+        version: &ConcreteVersion,
+        current: RecognisedRequirement<'_>,
+    ) -> String {
+        let current = current.as_str();
         if let Some(floating) = rewrite_numeric_float(version, current) {
             return floating;
         }
@@ -201,6 +206,17 @@ impl PackageRendering for NuGetFormatter {
 }
 
 impl RequirementResolution for NuGetFormatter {
+    /// A version or float starting with a digit or `*`, or one interval with such bounds.
+    fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        let requirement = requirement.as_str().trim();
+        deps_core::lsp_helpers::is_numeric_led_version(requirement)
+            || deps_core::lsp_helpers::count_intervals(
+                requirement,
+                deps_core::lsp_helpers::VersionOperand::NumericLed,
+                deps_core::lsp_helpers::IntervalBrackets::Standard,
+            ) == Some(1)
+    }
+
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
         deps_core::lsp_helpers::is_interval_set(requirement.as_str())
     }
@@ -467,6 +483,7 @@ impl DependencyFormatter for NuGetFormatter {
 
 #[cfg(test)]
 mod tests {
+    use deps_core::test_util::recognised;
     /// #2569: a floating pre-release pattern restores to the newest admitted version, above
     /// `latest`.
     #[test]
@@ -685,7 +702,10 @@ mod tests {
     fn test_format_version_replacing_bounded_range_refused() {
         let f = NuGetFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("13.0.4"), "[12.0.1,13.0.0)"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("13.0.4"),
+                recognised(&f, "[12.0.1,13.0.0)")
+            ),
             "[12.0.1,13.0.0)"
         );
     }
@@ -700,14 +720,14 @@ mod tests {
             ("3.*", "5.0.0", "5.*"),
             ("3.*", "5.0.0-rc.1", "3.*"),
             ("3.*-*", "5.0.0", "3.*-*"),
-            ("x.*", "5.0.0", "x.*"),
         ] {
             assert_eq!(
-                f.format_version_replacing(&ConcreteVersion::new(picked), current),
+                f.format_version_replacing(&ConcreteVersion::new(picked), recognised(&f, current)),
                 expected,
                 "{current}"
             );
         }
+        assert!(f.recognise_requirement("x.*").is_none());
     }
 
     /// #1939: an interval has no update edit, so its notice does not promise a fix.
@@ -765,7 +785,10 @@ mod tests {
     fn test_format_version_replacing_prerelease_label_float_refused() {
         let f = NuGetFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("13.0.4"), "1.2.0-rc.*"),
+            f.format_version_replacing(
+                &ConcreteVersion::new("13.0.4"),
+                recognised(&f, "1.2.0-rc.*")
+            ),
             "1.2.0-rc.*"
         );
     }
@@ -776,7 +799,7 @@ mod tests {
     fn test_format_version_replacing_bracket_exact_pin_preserved() {
         let f = NuGetFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), "[1.0.0]"),
+            f.format_version_replacing(&ConcreteVersion::new("2.0.0"), recognised(&f, "[1.0.0]")),
             "[2.0.0]"
         );
     }
@@ -787,7 +810,7 @@ mod tests {
     fn test_format_version_replacing_bare_still_collapses() {
         let f = NuGetFormatter;
         assert_eq!(
-            f.format_version_replacing(&ConcreteVersion::new("13.0.4"), "12.0.1"),
+            f.format_version_replacing(&ConcreteVersion::new("13.0.4"), recognised(&f, "12.0.1")),
             "13.0.4"
         );
     }
