@@ -13,6 +13,8 @@ mod harness;
 mod index_mock;
 
 use cargo::{DIRECT, INDEX_PATH, USER_CONFIG, arguments, assert_answered, index_mock, session};
+use std::path::Path;
+
 use harness::{Setup, Tree};
 use index_mock::Mock;
 use serde_json::json;
@@ -158,11 +160,11 @@ fn resolve_latest_cargo_redirect_to_another_origin_is_not_followed() {
 }
 
 /// A server with `CARGO_HOME` unset, or set to `cargo_home`, and `HOME` set to `home`.
-fn with_home(mock: &Mock, root: &Tree, home: &Tree, cargo_home: Option<&str>) -> harness::Server {
+fn with_home(mock: &Mock, root: &Tree, home: &Path, cargo_home: Option<&str>) -> harness::Server {
     let mut setup = Setup::new(&root.path)
         .env("DEPS_CLI_TEST_HTTP_MIRROR", mock.url())
-        .env("HOME", home.path.to_string_lossy())
-        .env("USERPROFILE", home.path.to_string_lossy());
+        .env("HOME", home.to_string_lossy())
+        .env("USERPROFILE", home.to_string_lossy());
     if let Some(value) = cargo_home {
         setup = setup.env("CARGO_HOME", value);
     }
@@ -176,7 +178,7 @@ fn resolve_latest_cargo_unset_cargo_home_reads_the_home_config() {
     let elsewhere = Tree::new();
     elsewhere.write("Cargo.toml", DIRECT);
     let mock = index_mock();
-    let mut server = with_home(&mock, &elsewhere, &home, None);
+    let mut server = with_home(&mock, &elsewhere, &home.path, None);
     assert_answered(&mut server, &mock, "Cargo.toml");
 
     let inside = harness::Tree::new();
@@ -191,19 +193,20 @@ fn resolve_latest_cargo_unset_cargo_home_reads_the_home_config() {
     assert_answered(&mut server, &mock, "Cargo.toml");
 }
 
-/// A repository checked out as the home directory does not supply the operator's address.
+/// A home directory inside the workspace does not supply the operator's address.
 #[test]
 fn resolve_latest_cargo_home_config_is_ignored_inside_the_workspace_or_relative() {
-    let home = Tree::new();
-    home.write(".cargo/config.toml", USER_CONFIG);
+    let repository = Tree::new();
+    repository.write("home/.cargo/config.toml", USER_CONFIG);
+    repository.write("Cargo.toml", DIRECT);
+    let home = repository.path.join("home");
     let elsewhere = Tree::new();
     elsewhere.write("Cargo.toml", DIRECT);
     let control = index_mock();
     let mut server = with_home(&control, &elsewhere, &home, None);
     assert_answered(&mut server, &control, "Cargo.toml");
 
-    home.write("Cargo.toml", DIRECT);
-    for (root, cargo_home) in [(&home, None), (&elsewhere, Some("relative/cargo"))] {
+    for (root, cargo_home) in [(&repository, None), (&elsewhere, Some("relative/cargo"))] {
         let mock = index_mock();
         let mut server = with_home(&mock, root, &home, cargo_home);
         let kind = server
