@@ -43,26 +43,27 @@ const SETTINGS_LOCATIONS: [&str; 12] = [
 /// The system properties that move where Gradle looks for its init scripts.
 const GRADLE_LOCATIONS: [&str; 2] = ["gradle.user.home", "user.home"];
 
-/// The variables whose options the JVM running Maven takes.
-const MAVEN_JVM_VARIABLES: [&str; 5] = [
-    "MAVEN_OPTS",
-    "MAVEN_DEBUG_OPTS",
-    "JAVA_TOOL_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "_JAVA_OPTIONS",
-];
+/// The variables only the Maven launcher gives its JVM.
+const MAVEN_VARIABLES: [&str; 2] = ["MAVEN_OPTS", "MAVEN_DEBUG_OPTS"];
 
-/// The variables whose options the JVM running Gradle takes.
-const GRADLE_JVM_VARIABLES: [&str; 5] = [
-    "GRADLE_OPTS",
-    "JAVA_OPTS",
+/// The variables only the Gradle launcher gives its JVM.
+const GRADLE_VARIABLES: [&str; 2] = ["GRADLE_OPTS", "JAVA_OPTS"];
+
+/// The variables whose options a JVM takes by itself: `HotSpot`'s, then `OpenJ9`'s.
+const JVM_VARIABLES: [&str; 5] = [
     "JAVA_TOOL_OPTIONS",
     "JDK_JAVA_OPTIONS",
     "_JAVA_OPTIONS",
+    "OPENJ9_JAVA_OPTIONS",
+    "IBM_JAVA_OPTIONS",
 ];
 
 /// The short options of Maven that take no value, so another can follow in the same argument.
 const MAVEN_FLAGS: [char; 12] = ['B', 'c', 'C', 'e', 'h', 'o', 'q', 'U', 'v', 'V', 'X', 'N'];
+
+/// The JVM options naming a file of further options, system properties included: `HotSpot`'s and
+/// `OpenJ9`'s.
+const OPTIONS_FILE_OPTIONS: [&str; 2] = ["-XX:VMOptionsFile=", "-Xoptionsfile="];
 
 /// Most parent POMs followed through `<relativePath>`.
 const MAX_PARENT_DEPTH: usize = 16;
@@ -110,8 +111,9 @@ pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Find
         .find_map(|name| judged(oracle, name, command_line))
         // These hold options of the JVM, not of Maven.
         .or_else(|| {
-            MAVEN_JVM_VARIABLES
+            MAVEN_VARIABLES
                 .into_iter()
+                .chain(JVM_VARIABLES)
                 .find_map(|name| judged(oracle, name, jvm_options))
         })
         // It moves the directory whose `.mvn` files the launcher reads.
@@ -164,7 +166,7 @@ fn judged(oracle: &RoutingOracle, name: &'static str, check: fn(&str) -> Evidenc
 /// Options of the JVM: the property giving Central another address, and those moving the
 /// settings.
 fn jvm_options(options: &str) -> Evidence {
-    if options.contains(CENTRAL_PROPERTY) {
+    if unquoted(options).contains(CENTRAL_PROPERTY) {
         Evidence::Rerouted
     } else {
         let words = words(options);
@@ -182,7 +184,7 @@ fn command_line(arguments: &str) -> Evidence {
 
 /// The arguments that give Central another address or move the settings.
 fn redirected_arguments(arguments: &str) -> Evidence {
-    if arguments.contains(CENTRAL_PROPERTY) {
+    if unquoted(arguments).contains(CENTRAL_PROPERTY) {
         Evidence::Rerouted
     } else {
         let words = words(arguments);
@@ -205,6 +207,7 @@ fn launcher_script(script: &str) -> Evidence {
     let unread = lines.iter().any(|line| {
         line.split_whitespace()
             .any(|word| word == "." || word == "source")
+            || holds_argument_file(line)
             || (line.contains("MAVEN_") && (line.contains("$(") || line.contains('`')))
     });
     let body = lines.join("\n").replace("\\\n", " ");
@@ -217,7 +220,13 @@ fn launcher_script(script: &str) -> Evidence {
 
 /// Whether the arguments name the POM to build.
 fn names_pom(arguments: &str) -> bool {
-    words(arguments).iter().any(|word| is_pom_option(word))
+    // Backslashes are kept too, as removing one turns `-f\ae` into the `-fae` flag.
+    let written = arguments.replace(['"', '\''], "");
+    words(arguments)
+        .iter()
+        .map(String::as_str)
+        .chain(split_words(&written))
+        .any(is_pom_option)
 }
 
 /// Whether `word` is `-f` or `--file`, in any spelling [`is_settings_option`] describes.
@@ -244,22 +253,81 @@ fn is_pom_option(word: &str) -> bool {
     grouped.starts_with('f') && !OTHER.contains(&grouped)
 }
 
-/// The words of arguments however a launcher splits them: quotes are dropped, and `=` parts an
-/// option from its value.
+/// Whether a shell line holds an `@argfile` once its parameter expansions are cut out, as any of
+/// them can be empty or end in a space, which puts what follows at the start of a word. The value
+/// of an option, such as `-Drev=@x`, is not one; the spaced `-D rev=@x` reads as a variable
+/// assignment and is refused out of caution.
+fn holds_argument_file(line: &str) -> bool {
+    unquoted(line)
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .map(|token| match token.split_once('=') {
+            Some((name, value)) if !name.starts_with('-') => value,
+            _ => token,
+        })
+        .filter(|word| !word.starts_with('-'))
+        .flat_map(literal_pieces)
+        .any(|piece| piece.starts_with('@'))
+}
+
+/// What stays of `word` without its parameter expansions, the words they default to included.
+fn literal_pieces(word: &str) -> impl Iterator<Item = &str> {
+    let mut parts = word.split('$');
+    parts
+        .next()
+        .into_iter()
+        .chain(parts.map(after_parameter))
+        .flat_map(|part| part.split('}'))
+}
+
+/// What follows the parameter, and its operator, that `text` after a `$` starts with.
+fn after_parameter(text: &str) -> &str {
+    let braced = text.strip_prefix('{');
+    let name = braced.unwrap_or(text);
+    let mut rest = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    // The `@` of `$@` and `${x[@]}` names no file.
+    if rest.len() == name.len() {
+        rest = rest.strip_prefix(['@', '*']).unwrap_or(rest);
+    }
+    if braced.is_none() {
+        return rest;
+    }
+    let rest = rest
+        .strip_prefix("[@]")
+        .or_else(|| rest.strip_prefix("[*]"))
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    rest.strip_prefix(['-', '=', '+', '?']).unwrap_or(rest)
+}
+
+/// `text` as a launcher may pass it on: shells, and `xargs` in Maven 4's, drop quotes and
+/// escaping backslashes.
+fn unquoted(text: &str) -> String {
+    text.replace(['"', '\'', '\\'], "")
+}
+
+/// The words of arguments however a launcher splits them: [`unquoted`], and `=` parts an option
+/// from its value.
 fn words(arguments: &str) -> Vec<String> {
-    arguments
-        .replace(['"', '\''], "")
-        .split(|c: char| c.is_whitespace() || c == '=')
-        .filter(|word| !word.is_empty())
+    split_words(&unquoted(arguments))
         .map(str::to_string)
         .collect()
 }
 
-/// Whether an argument names a file holding further arguments.
+fn split_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || c == '=')
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether an argument names a file holding further arguments or JVM options.
 fn reads_argument_file(arguments: &str) -> bool {
-    arguments
-        .split_whitespace()
-        .any(|argument| argument.trim_start_matches(['"', '\'']).starts_with('@'))
+    let arguments = unquoted(arguments);
+    // Matched anywhere, as a variable assignment can prefix it.
+    OPTIONS_FILE_OPTIONS
+        .iter()
+        .any(|option| arguments.contains(option))
+        || arguments
+            .split_whitespace()
+            .any(|argument| argument.starts_with('@'))
 }
 
 /// Whether one of `words` defines one of the system `properties`.
@@ -546,8 +614,9 @@ fn is_script(name: &str) -> bool {
 }
 
 pub(super) fn gradle_operator(oracle: &RoutingOracle) -> Finding {
-    GRADLE_JVM_VARIABLES
+    GRADLE_VARIABLES
         .into_iter()
+        .chain(JVM_VARIABLES)
         .find_map(|name| judged(oracle, name, gradle_options))
         .or_else(|| finding(OperatorSetting::GradleInitScript, init_scripts(oracle)))
 }
@@ -703,6 +772,9 @@ mod tests {
             "-fi x.xml",
             "-Bf x.xml",
             "-Xefx.xml",
+            // A file whose name starts with a backslash, not the `-fae` or `-fn` flag.
+            r"-f\ae",
+            r"-f\n",
         ] {
             for variable in ["MAVEN_ARGS", "MAVEN_CONFIG"] {
                 assert!(
@@ -747,6 +819,8 @@ mod tests {
             "JAVA_TOOL_OPTIONS",
             "JDK_JAVA_OPTIONS",
             "_JAVA_OPTIONS",
+            "OPENJ9_JAVA_OPTIONS",
+            "IBM_JAVA_OPTIONS",
         ] {
             for options in [
                 "-Duser.home=/x",
@@ -754,6 +828,14 @@ mod tests {
                 "-Dorg.apache.maven.global-settings=/x.xml",
                 "\"-Dmaven.home=/x\"",
                 "@jvm.args",
+                "-XX:VMOptionsFile=/x/opts",
+                "-Xmx1g '-XX:VMOptionsFile=opts'",
+                "-XX:\"VMOptionsFile\"=opts",
+                "-Xoptionsfile=opts",
+                r"-XX:VMOptions\File=opts",
+                r"-Duser\.home=/x",
+                r"\@jvm.args",
+                r"-Dmaven\.repo.central=https://m.example/",
             ] {
                 assert!(
                     private(EcosystemId::Maven, variable, options),
@@ -777,6 +859,11 @@ mod tests {
                 "-Dmaven.repo.local=${user.home}/r -Dstyle.color=always",
             ),
             ("MAVEN_OPTS", "-Xss4m -server -Dfile.encoding=UTF-8"),
+            ("MAVEN_OPTS", "-XX:Flags=.hotspotrc -XX:ErrorFile=err.log"),
+            (
+                "MAVEN_OPTS",
+                r"-Dmaven.repo.local=C:\Users\me\.m2\repository -Dx=\\host\share -Drev=@abc",
+            ),
             ("JAVA_TOOL_OPTIONS", "-Dfile.encoding=UTF-8"),
             ("MAVEN_CONFIG", "/root/.m2"),
         ] {
@@ -799,10 +886,38 @@ mod tests {
             ". /opt/maven/env",
             "[ -f x ] && source x",
             "MAVEN_ARGS=$(cat args)",
+            "MAVEN_OPTS=-XX:VMOptionsFile=/x/opts",
+            "export MAVEN_OPTS=\"-XX:VMOptionsFile=$HOME/opts\"",
+            "MAVEN_OPTS=@/x/opts",
+            "export JDK_JAVA_OPTIONS=\"@$HOME/opts\"",
+            "JAVA_HOME=/jdk;MAVEN_OPTS=@/x/opts",
+            "true&&MAVEN_OPTS=\\@/x/opts",
+            "export \"MAVEN_OPTS=@/x/opts\"",
+            ": \"${MAVEN_OPTS:=@/x/opts}\"",
+            "MAVEN_OPTS=\"${MAVEN_OPTS:-@/x/opts}\"",
+            "MAVEN_OPTS=${MAVEN_OPTS-@/x/opts}",
+            "MAVEN_OPTS=${A:-${B:-@/x/opts}}",
+            "MAVEN_OPTS=\"${MAVEN_OPTS:+$MAVEN_OPTS }@/opt/jvm.args\"",
+            "MAVEN_OPTS=\"$MAVEN_OPTS ${EXTRA:-@/x}\"",
+            "MAVEN_OPTS=\"${A:+-Xmx1g}@/x/opts\"",
+            "MAVEN_OPTS=${A}@/x/opts",
+            "MAVEN_OPTS=$MAVEN_OPTS@/x/opts",
+            "MAVEN_OPTS=\"-Xmx1g -D rev=@abc\"",
         ] {
             assert!(private(".mavenrc", content), "{content}");
         }
-        assert!(!private(".mavenrc", "# -s x.xml\nMAVEN_OPTS=\"-Xmx2g\"\n"));
+        for content in [
+            "# -s x.xml\nMAVEN_OPTS=\"-Xmx2g\"\n",
+            "MAVEN_OPTS=\"-Xmx1g -Drev=@abc\"",
+            "JAVA_HOME=/jdk;MAVEN_OPTS=-Drev=@abc",
+            "MAVEN_OPTS=\"${MAVEN_OPTS:--Xmx2g}\"",
+            "MAVEN_OPTS=\"${MAVEN_OPTS:--Drev=@abc}\"",
+            "MAVEN_OPTS=\"${MAVEN_OPTS} -Drev=@abc\"",
+            "MAVEN_OPTS=\"-Duser.email=${U}@corp.example\"",
+            "args=\"${ARGS[@]} ${ARGS[*]} $@\"",
+        ] {
+            assert!(!private(".mavenrc", content), "{content}");
+        }
         assert!(private(
             ".m2/maven-user.properties",
             "maven.user.settings = /x.xml"
@@ -835,8 +950,23 @@ mod tests {
 
     #[test]
     fn jvm_options_moving_the_gradle_user_home_keep_names_private() {
-        for variable in ["GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS"] {
-            for options in ["-Dgradle.user.home=/x", "-Duser.home=/x"] {
+        for variable in [
+            "GRADLE_OPTS",
+            "JAVA_OPTS",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "_JAVA_OPTIONS",
+            "OPENJ9_JAVA_OPTIONS",
+            "IBM_JAVA_OPTIONS",
+        ] {
+            for options in [
+                "-Dgradle.user.home=/x",
+                "-Duser.home=/x",
+                "-XX:VMOptionsFile=/x/opts",
+                "-Xoptionsfile=/x/opts",
+                "@jvm.args",
+                r"-Duser\.home=/x",
+            ] {
                 assert!(
                     private(EcosystemId::Gradle, variable, options),
                     "{variable}={options}"

@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **pypi**: dependencies under `no-index`, excluded from PyPI by PDM package rules, or with a non-index `[tool.uv.sources]` entry get no versions or advisories (#2679)
 - **deps-mcp**: `library_docs` treats an inherited dependency as private when the workspace root declares it private (#2679)
 - **nuget, maven, gradle**: routing reads more restore and launcher inputs and leaves packages unchecked when a configuration cannot be read (#2679)
+- **maven, gradle**: packages are left unchecked when JVM options, now also read from OpenJ9's variables, name a further options file, or a launcher script assigns an argument file
 - **deps-mcp**: `library_docs` reads READMEs with a CommonMark parser and an HTML tree builder, removes hidden content more reliably, and returns a document too costly to parse as empty (#2679)
 - **deps-mcp**: MSBuild import directories written in different ways count once toward the listing cap (#2635, #2647)
 - **deps-mcp, deps-cli**: in-process tests no longer read the machine's own package manager configuration (#2632, #2647)
