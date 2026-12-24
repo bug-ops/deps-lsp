@@ -508,7 +508,7 @@ Non-blocking, deliberately deferred:
 These stay unresolved with the rerouting notice (#2641): `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `PIPENV_PYPI_MIRROR`, `PDM_PYPI_URL`, `*_NO_INDEX`, `*_FIND_LINKS`, rerouting requirement or constraint variables, `PIP_CONFIG_FILE`, `.venv/pip.conf`, `/etc` and `XDG_CONFIG_DIRS` files, every `uv.toml` and `pdm.toml`, and other `pip.conf` keys.
 
 > [!warning] Accepted limits
-> - Index options inside files included by `-r`/`-c`, and Hatch `env-vars` index settings, are not read as index declarations (#2644).
+> - With an operator index, index options in files included by `-r`/`-c`, the uv workspace root's index settings and Hatch `env-vars` index variables count as declarations; nothing is routed to the index they name. Included files are read with pip's quoting rules, up to 4 MiB in all; a set over that, or an include naming a network share, counts as unread. A uv index key of an unexpected type counts as a declaration, and a workspace glob using `[` or `{` may name the member. A `hatch.toml` is not read.
 > - A lookup abandoned on a path without a fetch deadline records no notice.
 
 ## 10. See Also

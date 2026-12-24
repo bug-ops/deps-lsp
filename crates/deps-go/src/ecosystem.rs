@@ -8,8 +8,9 @@ use deps_core::completion::Completions;
 use deps_core::lsp_helpers::{NormalizeName, ProbeEffect, ProbeReport, ProbeTargets, run_bounded};
 use deps_core::parser::DependencySource;
 use deps_core::{
-    ConfigReach, EcosystemBase, PackageName, ParsedView, RefreshEvents, RefreshSender, Registry,
-    RegistryLookup, Result, TypedEcosystem, TypedParseResult, WatchedConfig, WatchedConfigEffect,
+    ConcreteVersion, ConfigReach, EcosystemBase, PackageName, ParsedView, RefreshEvents,
+    RefreshSender, Registry, RegistryLookup, Result, TypedEcosystem, TypedParseResult,
+    WatchedConfig, WatchedConfigEffect,
 };
 use std::collections::HashSet;
 #[cfg(feature = "lsp-responses")]
@@ -86,6 +87,87 @@ impl GoEcosystem {
         _prefix: &str,
     ) -> impl Future<Output = Vec<CompletionItem>> {
         std::future::ready(vec![])
+    }
+}
+
+/// Which of the versions without a known module path a probe asks about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// All of them.
+    Unanswered,
+    /// Only those not asked about lately.
+    NotRecentlyAsked,
+}
+
+impl GoEcosystem {
+    /// Reads the `go.mod` of each target of a `require` and records the path it declares. Each
+    /// answer is stored as it arrives, so a dropped probe keeps what it already learned.
+    async fn probe_module_paths(
+        &self,
+        parsed: ParsedView<'_, crate::parser::GoParseResult>,
+        targets: &ProbeTargets,
+        ask: Ask,
+    ) -> ProbeReport {
+        let mut questions = HashSet::new();
+        for dep in parsed.own_dependencies() {
+            if dep.directive != GoDirective::Require {
+                continue;
+            }
+            let package = self.formatter.normalize_package_name(&dep.module_path);
+            questions.extend(
+                targets
+                    .for_dependency(&package, &dep.module_path_range)
+                    .filter(|version| !self.module_paths.is_known(&dep.module_path, version))
+                    .filter(|version| {
+                        ask == Ask::Unanswered
+                            || !self.module_paths.asked_recently(&dep.module_path, version)
+                    })
+                    .map(|version| (&dep.module_path, &dep.source, version)),
+            );
+        }
+        run_bounded(
+            questions
+                .into_iter()
+                .map(|(module, source, version)| self.probe_module_path(module, source, version))
+                .collect(),
+        )
+        .await
+        .into_iter()
+        .fold(ProbeReport::default(), ProbeReport::merge)
+    }
+
+    async fn probe_module_path(
+        &self,
+        module: &PackageName,
+        source: &DependencySource,
+        version: &ConcreteVersion,
+    ) -> ProbeReport {
+        self.module_paths.mark_asked(module, version);
+        let mut report = ProbeReport {
+            issued: 1,
+            ..ProbeReport::default()
+        };
+        match self
+            .registry
+            .declared_module_path(module.as_str(), source, version.as_str())
+            .await
+        {
+            Ok(Some(declared)) => {
+                self.module_paths
+                    .record(module.clone(), version.clone(), declared);
+                if self.module_paths.other_path(module, version).is_some() {
+                    self.refreshes
+                        .send_probe_evidence(self.formatter.normalize_package_name(module));
+                    report.effect = ProbeEffect::Republish;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, "module path probe inconclusive");
+                report.inconclusive = 1;
+            }
+        }
+        report
     }
 }
 
@@ -214,56 +296,17 @@ impl TypedEcosystem for GoEcosystem {
         parsed: ParsedView<'a, crate::parser::GoParseResult>,
         targets: &'a ProbeTargets,
     ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
-        Box::pin(async move {
-            let mut questions = HashSet::new();
-            for dep in parsed.own_dependencies() {
-                if dep.directive != GoDirective::Require {
-                    continue;
-                }
-                let package = self.formatter.normalize_package_name(&dep.module_path);
-                questions.extend(
-                    targets
-                        .for_dependency(&package, &dep.module_path_range)
-                        .filter(|version| !self.module_paths.is_known(&dep.module_path, version))
-                        .map(|version| (&dep.module_path, &dep.source, version)),
-                );
-            }
-            let answers = run_bounded(
-                questions
-                    .into_iter()
-                    .map(|(module, source, version)| async move {
-                        let declared = self
-                            .registry
-                            .declared_module_path(module.as_str(), source, version.as_str())
-                            .await;
-                        (module, version, declared)
-                    })
-                    .collect(),
-            )
-            .await;
+        Box::pin(self.probe_module_paths(parsed, targets, Ask::Unanswered))
+    }
 
-            let mut report = ProbeReport::default();
-            for (module, version, declared) in answers {
-                report.issued += 1;
-                match declared {
-                    Ok(Some(declared)) => {
-                        self.module_paths
-                            .record(module.clone(), version.clone(), declared);
-                        if self.module_paths.other_path(module, version).is_some() {
-                            self.refreshes
-                                .send_probe_evidence(self.formatter.normalize_package_name(module));
-                            report.effect = ProbeEffect::Republish;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::debug!(%error, "module path probe inconclusive");
-                        report.inconclusive += 1;
-                    }
-                }
-            }
-            report
-        })
+    /// The same question for the versions a code action offers, asked at most once per version
+    /// in a short while (#2630).
+    fn offered_target_probes<'a>(
+        &'a self,
+        parsed: ParsedView<'a, crate::parser::GoParseResult>,
+        targets: &'a ProbeTargets,
+    ) -> deps_core::ecosystem::BoxFuture<'a, ProbeReport> {
+        Box::pin(self.probe_module_paths(parsed, targets, Ask::NotRecentlyAsked))
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -1565,6 +1608,79 @@ mod declared_path_tests {
             .await;
         assert_eq!(again.issued, 0);
         assert!(events.try_recv().is_err());
+    }
+
+    /// #2630: a code action asks about a version once in a short while, an update always.
+    #[tokio::test]
+    async fn an_offered_version_is_not_asked_again_while_fresh() {
+        let mut proxy = mockito::Server::new_async().await;
+        let go_mod = proxy
+            .mock("GET", format!("/{OLD}/@v/v1.1.0.mod").as_str())
+            .with_status(500)
+            .expect(2)
+            .create_async()
+            .await;
+        let ecosystem = ecosystem(&proxy.url());
+        let content = format!("module example.com/m\n\nrequire {OLD} v1.0.0\n");
+        let parsed = parse(&ecosystem, &content).await;
+        let mut targets = ProbeTargets::default();
+        targets.insert(ProbeTarget {
+            package: GoFormatter.normalize_package_name(&PackageName::new(OLD)),
+            name_range: parsed.dependencies[0].module_path_range,
+            version: ConcreteVersion::new("v1.1.0"),
+        });
+        let offered = async || {
+            ecosystem
+                .offered_target_probes(ParsedView::new(&parsed), &targets)
+                .await
+        };
+
+        let first = offered().await;
+        assert_eq!((first.issued, first.inconclusive), (1, 1));
+        assert_eq!(offered().await.issued, 0);
+        let update = ecosystem
+            .target_probes(ParsedView::new(&parsed), &targets)
+            .await;
+        assert_eq!(update.issued, 1);
+        go_mod.assert_async().await;
+    }
+
+    /// #2630: only a code action asks about the older versions it offers, never a hover.
+    #[cfg(feature = "lsp-responses")]
+    #[tokio::test]
+    async fn a_hover_probes_no_offered_version() {
+        use deps_core::VersionData;
+        use std::collections::HashMap;
+
+        let mut proxy = mockito::Server::new_async().await;
+        proxy
+            .mock("GET", format!("/{OLD}/@v/list").as_str())
+            .with_body("v1.0.0\nv1.1.0\n")
+            .create_async()
+            .await;
+        let go_mods = proxy
+            .mock("GET", mockito::Matcher::Regex(r"\.mod$".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let ecosystem = ecosystem(&proxy.url());
+        let content = format!("module example.com/m\n\nrequire {OLD} v1.0.0\n");
+        let parsed = parse(&ecosystem, &content).await;
+        let position = parsed.dependencies[0].version_range.unwrap().start.into();
+        let (cached, resolved) = (HashMap::new(), HashMap::new());
+
+        let hover = deps_core::ecosystem::hover(
+            &ecosystem,
+            ParsedView::new(&parsed),
+            position,
+            VersionData::new(&cached, &resolved),
+            deps_core::FreshnessSettings::Disabled,
+        )
+        .await;
+
+        let hover = format!("{hover:?}");
+        assert!(hover.contains("Cmd+."), "control: actions offered: {hover}");
+        go_mods.assert_async().await;
     }
 
     #[cfg(feature = "lsp-responses")]

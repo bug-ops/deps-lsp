@@ -234,7 +234,8 @@ pub(crate) type VersionRange = deps_core::interval::VersionRange<ParsedVersion>;
 /// Parses a NuGet interval-notation `range` (spec §2), once per dependency.
 ///
 /// A bare version (no leading bracket) is a floor — an inclusive lower bound with no upper — under
-/// `PackageReference`/`PackageVersion` semantics. A bracketed range delegates to
+/// `PackageReference`/`PackageVersion` semantics, and so is `N*` (see [`major_star_floor`]). A
+/// bracketed range delegates to
 /// [`deps_core::interval::parse_interval`] under [`deps_core::interval::BracketStyle::Standard`]
 /// (NuGet has no reversed-bracket notation), which returns `None` for malformed syntax —
 /// nested/stray brackets, a third comma-separated component, a no-comma body that isn't the
@@ -251,8 +252,9 @@ pub(crate) fn parse_range(range: &str) -> Option<VersionRange> {
     let first = range.chars().next()?;
     if first != '[' && first != '(' {
         // Bare version is a floor (minimum, inclusive) under PackageReference.
+        let floor = major_star_floor(range);
         return deps_core::interval::range_from_edges(
-            Bound::Included(ParsedVersion::parse(range)),
+            Bound::Included(ParsedVersion::parse(floor.as_deref().unwrap_or(range))),
             Bound::Unbounded,
             compare_parsed,
         );
@@ -264,6 +266,25 @@ pub(crate) fn parse_range(range: &str) -> Option<VersionRange> {
         |b| Some(ParsedVersion::parse(b)),
         compare_parsed,
     )
+}
+
+/// The version a `N*` requirement stands for (`1*` is `10`).
+///
+/// NuGet.Client reads a lone star right after the major as a plain floor (`FloatRange.cs` lines
+/// 299-310, behaviour `None`), not as a float.
+pub(crate) fn major_star_floor(requirement: &str) -> Option<String> {
+    let major = requirement.trim().strip_suffix('*')?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let floor = format!("{major}0");
+    is_strict_version(&floor).then_some(floor)
+}
+
+/// Whether `requirement` is matched as a floating pattern (see [`parse_float`]) rather than as a
+/// range (see [`parse_range`]).
+pub(crate) fn is_floating(requirement: &str) -> bool {
+    requirement.contains('*') && major_star_floor(requirement).is_none()
 }
 
 /// Compares an "up to date" reference version against `range`'s floor, for range shapes
@@ -296,7 +317,7 @@ pub(crate) fn compare_minimum_floor(range: &str, other: &str) -> Option<Ordering
 /// without a manifest edit. Fail-safe: a version above the lower bound is never reported, even
 /// when the interval admits it. Returns `false` for unparseable input and floating patterns.
 pub(crate) fn inclusive_lower_bound_equals(range: &str, version: &str) -> bool {
-    if range.contains('*') {
+    if is_floating(range) {
         return false;
     }
     let wanted = ParsedVersion::parse(version);
@@ -366,7 +387,6 @@ impl FloatPattern {
 /// Parses a floating version, following `FloatRange.TryParse` in NuGet.Versioning
 /// (NuGet.Client `7a84dac`, `FloatRange.cs` lines 214-351). Returns `None` for text NuGet
 /// rejects and for text that does not float.
-// ASSUMPTION: `1*` (NuGet: a plain floor of `10`, behaviour `None`) stays unrecognised.
 pub(crate) fn parse_float(pattern: &str) -> Option<FloatPattern> {
     let pattern = pattern.trim();
     // FloatRange.cs:224-232.
@@ -570,6 +590,19 @@ mod tests {
         ] {
             assert!(parse_float(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn test_major_star_is_a_floor_and_not_a_float() {
+        assert_eq!(major_star_floor(" 1* ").as_deref(), Some("10"));
+        for floating in ["*", "1.*", "1.1*", "1*-*", "99999999999999999999*"] {
+            assert!(is_floating(floating), "{floating}");
+        }
+        assert!(!is_floating("1*"));
+        assert!(!satisfies("9.9.9", "1*"));
+        assert!(satisfies("10.0.0", "1*"));
+        assert!(!inclusive_lower_bound_equals("1*", "13.0.0"));
+        assert!(inclusive_lower_bound_equals("1*", "10.0.0"));
     }
 
     #[test]

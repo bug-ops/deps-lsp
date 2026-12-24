@@ -9,12 +9,13 @@ use crate::error::Result;
 use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
+use deps_core::operator_routing::INDEX_VARS;
 use deps_core::{
     BlockedRegistryOccurrence, InvalidDeclarationOccurrence, InvalidDeclarationReason,
     RejectedRegistryOccurrence, RewriteRestriction,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use toml_span::value::{Table, Value};
 use url::Url;
 
@@ -236,6 +237,7 @@ impl PypiParser {
             Some(t) => t,
             None => {
                 return Ok(ParseResult {
+                    dynamic_watches: Vec::new(),
                     dependencies,
                     workspace_root: None,
                     uri: uri.clone(),
@@ -261,14 +263,16 @@ impl PypiParser {
                 collect_poetry_sources(poetry, &mut config, policy);
             }
             if let Some(uv) = get_table(tool_table, "uv") {
-                collect_uv_index_url(uv, &mut config, policy);
-                collect_uv_index(uv, &mut config, policy);
-                collect_uv_extra_index_url(uv, &mut config, policy);
+                collect_uv_indexes(uv, &mut config, policy);
                 collect_uv_flat_sources(uv, &mut config);
+                collect_uv_mistyped_keys(uv, &mut config);
                 collect_uv_sources(uv, &mut uv_sources);
             }
             if let Some(pdm) = get_table(tool_table, "pdm") {
                 collect_pdm_sources(pdm, &mut config, policy);
+            }
+            if let Some(hatch) = get_table(tool_table, "hatch") {
+                collect_hatch_env_vars(hatch, &mut config);
             }
         }
         let ctx = IndexContext {
@@ -345,6 +349,7 @@ impl PypiParser {
         }
 
         Ok(ParseResult {
+            dynamic_watches: Vec::new(),
             dependencies,
             workspace_root: None,
             uri: uri.clone(),
@@ -998,16 +1003,61 @@ fn collect_poetry_sources(
     }
 }
 
-/// `[tool.uv] index-url` replaces the public index, as a `default = true` index does; it is set
-/// first, so a `default = true` entry of `[tool.uv.index]` wins.
-fn collect_uv_index_url(
-    uv: &Table<'_>,
-    config: &mut PypiIndexConfig,
-    policy: &RegistryAccessPolicy,
-) {
-    if let Some(url) = uv.get("index-url").and_then(Value::as_str) {
-        config.set_tail_hop_resolved(crate::config::resolve_entry(url, policy));
-    }
+/// What a `[tool.uv]` index URL is to the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UvIndexRole {
+    /// Replaces the public index.
+    Default,
+    /// Is asked besides it.
+    Extra,
+    /// Is asked only for the dependencies bound to it by name.
+    Explicit,
+}
+
+/// One index URL a `[tool.uv]` table names.
+struct UvIndex<'a> {
+    url: &'a str,
+    name: Option<&'a str>,
+    role: UvIndexRole,
+}
+
+/// The indexes of `[tool.uv]` in the order they join the chain: `index-url` first, so that a
+/// `default = true` entry of `[tool.uv.index]` wins, then the `[tool.uv.index]` entries, then
+/// `extra-index-url`. An entry without a `url` is skipped.
+fn uv_indexes<'a>(uv: &'a Table<'_>) -> impl Iterator<Item = UvIndex<'a>> {
+    let unnamed = |url, role| UvIndex {
+        url,
+        name: None,
+        role,
+    };
+    let primary = uv
+        .get("index-url")
+        .and_then(Value::as_str)
+        .map(move |url| unnamed(url, UvIndexRole::Default));
+    let entries = uv.get("index").and_then(Value::as_array);
+    let entries = entries.into_iter().flatten().filter_map(|entry| {
+        let table = entry.as_table()?;
+        let flag = |key| table.get(key).and_then(Value::as_bool) == Some(true);
+        let role = if flag("explicit") {
+            UvIndexRole::Explicit
+        } else if flag("default") {
+            UvIndexRole::Default
+        } else {
+            UvIndexRole::Extra
+        };
+        Some(UvIndex {
+            url: table.get("url").and_then(Value::as_str)?,
+            name: table.get("name").and_then(Value::as_str),
+            role,
+        })
+    });
+    let extras = uv.get("extra-index-url").and_then(Value::as_array);
+    let extras = extras
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(move |url| unnamed(url, UvIndexRole::Extra));
+    primary.into_iter().chain(entries).chain(extras)
 }
 
 /// `[tool.uv] no-index` and `find-links` take packages from elsewhere without naming an index,
@@ -1025,15 +1075,41 @@ fn collect_uv_flat_sources(uv: &Table<'_>, config: &mut PypiIndexConfig) {
     }
 }
 
-/// `[tool.uv] extra-index-url` entries join the chain after the `[tool.uv.index]` ones.
-fn collect_uv_extra_index_url(
-    uv: &Table<'_>,
-    config: &mut PypiIndexConfig,
-    policy: &RegistryAccessPolicy,
-) {
-    let entries = uv.get("extra-index-url").and_then(Value::as_array);
-    for url in entries.into_iter().flatten().filter_map(Value::as_str) {
-        config.add_extra(url, policy);
+/// An index key of another type than uv expects is a declaration: what it was meant to name is
+/// unknown.
+fn collect_uv_mistyped_keys(uv: &Table<'_>, config: &mut PypiIndexConfig) {
+    let string = |value: &Value<'_>| value.as_str().is_some();
+    let list_of = |value: &Value<'_>, entry: &dyn Fn(&Value<'_>) -> bool| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(entry))
+    };
+    let index_entry = |value: &Value<'_>| {
+        value
+            .as_table()
+            .is_some_and(|index| index.get("url").is_some_and(string))
+    };
+    let flag = |table: &Table<'_>| {
+        table
+            .get("no-index")
+            .is_none_or(|value| value.as_bool().is_some())
+    };
+    let well_typed = uv.get("index-url").is_none_or(string)
+        && uv
+            .get("extra-index-url")
+            .is_none_or(|value| list_of(value, &string))
+        && uv
+            .get("index")
+            .is_none_or(|value| list_of(value, &index_entry))
+        && uv
+            .get("sources")
+            .is_none_or(|value| value.as_table().is_some())
+        && uv
+            .get("pip")
+            .is_none_or(|value| value.as_table().is_some_and(flag))
+        && flag(uv);
+    if !well_typed {
+        config.declare_without_index();
     }
 }
 
@@ -1061,47 +1137,26 @@ fn collect_pdm_sources(
     }
 }
 
-/// Parses `[tool.uv.index]` entries (`name`, `url`, `default`, `explicit`) into `config`
-/// (spec FR-013). Every named entry is registered as a named source (reachable via
-/// `[tool.uv.sources] <dep> = { index = "<name>" }`, via [`collect_uv_sources`] — works for
-/// both `default`/`explicit` and plain entries per FR-013). Routing beyond that depends on
-/// the entry's own flags, verified live against `docs.astral.sh/uv/concepts/indexes/`:
-/// `explicit = true` -> named-source only, never auto-included; `default = true` (uv permits
-/// at most one) -> the chain's last-resort tail hop, **never** `config.primary` — a pure-uv
-/// config never populates that slot, always routing through the FR-005(b) shape instead;
-/// neither flag set -> an automatic chain hop (the `--extra-index-url` analogue). An entry
-/// without a `name` still joins the chain; one without a `url` is skipped.
-fn collect_uv_index(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &RegistryAccessPolicy) {
-    let Some(entries) = uv.get("index").and_then(Value::as_array) else {
-        return;
-    };
-
-    for entry in entries {
-        let Some(table) = entry.as_table() else {
-            continue;
-        };
-        let Some(url) = table.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        let is_default = table.get("default").and_then(Value::as_bool) == Some(true);
-        let is_explicit = table.get("explicit").and_then(Value::as_bool) == Some(true);
-
+/// Registers the indexes of `[tool.uv]` (spec FR-013). Every named entry is a named source,
+/// reachable via `[tool.uv.sources] <dep> = { index = "<name>" }` ([`collect_uv_sources`]),
+/// whatever its flags, verified live against `docs.astral.sh/uv/concepts/indexes/`. A default
+/// index is the chain's last-resort tail hop, **never** `config.primary`: a pure-uv config
+/// never populates that slot, always routing through the FR-005(b) shape instead.
+fn collect_uv_indexes(uv: &Table<'_>, config: &mut PypiIndexConfig, policy: &RegistryAccessPolicy) {
+    for UvIndex { url, name, role } in uv_indexes(uv) {
         let resolved = crate::config::resolve_entry(url, policy);
         // Validator finding S4: keyed by the PEP 503-normalized name, not the raw TOML
         // value — `[tool.uv.sources] { index = "<name>" }` bindings are matched against this
         // same normalized form in `collect_uv_sources` below, so a casing/separator
         // difference between the two declarations (`Flask-SQLAlchemy` vs `flask-sqlalchemy`)
         // no longer silently fails the binding.
-        if let Some(name) = table.get("name").and_then(Value::as_str) {
+        if let Some(name) = name {
             config.add_named_source_resolved(crate::name::normalize(name), resolved.clone());
         }
-
-        if is_explicit {
-            // Named-source only — never auto-included in the chain.
-        } else if is_default {
-            config.set_tail_hop_resolved(resolved);
-        } else {
-            config.add_extra_resolved(resolved);
+        match role {
+            UvIndexRole::Default => config.set_tail_hop_resolved(resolved),
+            UvIndexRole::Extra => config.add_extra_resolved(resolved),
+            UvIndexRole::Explicit => {}
         }
     }
 }
@@ -1118,7 +1173,7 @@ fn collect_uv_sources(uv: &Table<'_>, uv_sources: &mut HashMap<String, UvSource>
         // Validator finding S4: both sides normalized per PEP 503 — the dependency-name
         // key (so it matches `dep.name.as_str()`, itself already PEP 508-normalized —
         // see `PypiDependency::name`'s own doc) and the target index name (so it matches
-        // `collect_uv_index`'s normalized `named_sources` key above). Without this, a
+        // `collect_uv_indexes`'s normalized `named_sources` key above). Without this, a
         // casing/separator mismatch between `[tool.uv.sources]`'s own key and the actual
         // parsed dependency name would silently miss the binding, falling through to
         // `resolve_source_for(None)` — for a file with no other index declared, that
@@ -1140,6 +1195,38 @@ fn collect_uv_sources(uv: &Table<'_>, uv_sources: &mut HashMap<String, UvSource>
     }
 }
 
+/// An index variable a Hatch environment sets is a declaration, whatever it names.
+fn collect_hatch_env_vars(hatch: &Table<'_>, config: &mut PypiIndexConfig) {
+    let sets_index = |environment: &Value<'_>| {
+        environment
+            .as_table()
+            .and_then(|environment| get_table(environment, "env-vars"))
+            .is_some_and(|variables| {
+                variables
+                    .iter()
+                    .any(|(name, _)| INDEX_VARS.contains(&name.name.as_ref()))
+            })
+    };
+    if get_table(hatch, "envs").is_some_and(|envs| envs.iter().any(|(_, env)| sets_index(env))) {
+        config.declare_without_index();
+    }
+}
+
+/// Whether a `[tool.uv]` table declares an index for every dependency, and the normalized names
+/// its `sources` bind: what a workspace root says about its members.
+pub(crate) fn uv_index_declarations(uv: &Table<'_>) -> (bool, HashSet<String>) {
+    // The URLs are not resolved: what is declared does not depend on the policy, and the parse
+    // that queries an index reports what it refuses.
+    let mut config = PypiIndexConfig::new();
+    collect_uv_flat_sources(uv, &mut config);
+    collect_uv_mistyped_keys(uv, &mut config);
+    let mut sources = HashMap::new();
+    collect_uv_sources(uv, &mut sources);
+    let declares = uv_indexes(uv).any(|index| index.role != UvIndexRole::Explicit)
+        || config.declaration_for(None) == IndexDeclaration::Declared;
+    (declares, sources.into_keys().collect())
+}
+
 #[cfg(test)]
 // Fixtures are single-line ASCII literals with hand-computed byte offsets.
 #[expect(
@@ -1152,6 +1239,23 @@ mod tests {
     use crate::error::PypiError;
     use deps_core::position::{Position, Range};
     use std::assert_matches;
+
+    #[test]
+    fn workspace_declarations_resolve_no_url() {
+        let document = deps_core::parse_toml_checked(
+            "index-url = \"https://10.0.0.1/simple\"\nextra-index-url = [\"not a url\"]\n",
+        )
+        .unwrap();
+        let uv = document.as_table().unwrap();
+
+        let mut declares = false;
+        let log = deps_core::test_util::capture_tracing_output(|| {
+            declares = uv_index_declarations(uv).0;
+        });
+
+        assert!(declares);
+        assert_eq!(log, "");
+    }
 
     fn test_uri() -> Url {
         deps_core::test_util::test_uri("/test/pyproject.toml")

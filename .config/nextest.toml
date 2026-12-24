@@ -22,6 +22,16 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'package(deps-core) & test(/^redact::url::tests::.*_is_linear_time$/)'
 threads-required = "num-test-threads"
 
+# #2625: timing and deadline tests that fail on a loaded machine; each runs alone.
+[[profile.default.overrides]]
+filter = """
+(package(deps-gradle) & test(=parser::notation::tests::declarations_are_read_in_linear_time)) \
+| (package(deps-go) & test(=config::tests::test_glob_pattern_many_stars_no_exponential_blowup)) \
+| (package(deps-pypi) & test(=parser::pyproject::tests::test_pep621_oversized_extras_list_rejected_fast)) \
+| (package(deps-npm) & test(/_packument_above_32_mib_is_dated$/))
+"""
+threads-required = "num-test-threads"
+
 [profile.ci]
 retries = 2
 fail-fast = true

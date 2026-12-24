@@ -34,9 +34,16 @@ impl ManifestKind {
 }
 
 /// Whether a declared requirement carries a floating pattern (`2.*`), the only shape a lock-only
-/// pin can follow forward without an edit.
+/// pin can follow forward without an edit. A star alone does not tell: `1*` is the floor `10`.
 pub(super) fn declares_float_pattern(requirement: &str) -> bool {
-    requirement.contains('*')
+    #[cfg(feature = "nuget")]
+    {
+        deps_engine::setup::NuGetFormatter::is_floating(requirement)
+    }
+    #[cfg(not(feature = "nuget"))]
+    {
+        requirement.contains('*')
+    }
 }
 
 /// Whether restore may move a package of this requirement on its own: a floating `*` or a range
@@ -364,6 +371,12 @@ mod tests {
         assert!(!floats_besides(&project_on_pinned, "a"));
     }
 
+    #[cfg(feature = "nuget")]
+    #[test]
+    fn a_major_star_floor_stays_put() {
+        assert!(!requirement_floats("1*"));
+    }
+
     #[test]
     fn floating_and_bounded_requirements_float() {
         for requirement in [
@@ -373,6 +386,7 @@ mod tests {
             "[1.0,2.0)",
             "(1.0, 2.0]",
             "[1.0, 1.5]",
+            "[1.*, )",
         ] {
             assert!(requirement_floats(requirement), "{requirement}");
         }

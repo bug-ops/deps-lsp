@@ -1294,7 +1294,8 @@ impl RequirementResolution for ComposerFormatter {
     }
 
     /// An inline alias is compared by its installed side (#2460); it stays a placeholder, so it
-    /// is never rewritten.
+    /// is never rewritten. Recognition (#2643) is judged on that compared text, so a comparable
+    /// alias keeps its verdict.
     fn classify_requirement_status(
         &self,
         requirement: BoundedVersionReq<'_>,
@@ -1309,8 +1310,10 @@ impl RequirementResolution for ComposerFormatter {
             RequirementStatus::Unresolved
         } else if self.is_bounded_requirement_up_to_date(compared, latest) {
             RequirementStatus::UpToDate
-        } else {
+        } else if self.recognises_bounded_requirement(compared) {
             RequirementStatus::Outdated
+        } else {
+            RequirementStatus::Unresolved
         }
     }
 
@@ -4868,6 +4871,19 @@ mod tests {
         bounded("dev-main as 1.0.0", |r| {
             assert_eq!(
                 ComposerFormatter.classify_requirement_status(r, &ConcreteVersion::new("2.0.0")),
+                RequirementStatus::Unresolved
+            );
+        });
+    }
+
+    /// #2643: a reference is comparable yet unrecognised, so it gets no verdict.
+    #[test]
+    fn unrecognised_requirement_is_unresolved_not_outdated() {
+        bounded("1.0#abc123", |r| {
+            assert!(!ComposerFormatter.bounded_requirement_is_placeholder(r));
+            assert!(!ComposerFormatter.recognises_bounded_requirement(r));
+            assert_eq!(
+                ComposerFormatter.classify_requirement_status(r, &ConcreteVersion::new("9.0.0")),
                 RequirementStatus::Unresolved
             );
         });

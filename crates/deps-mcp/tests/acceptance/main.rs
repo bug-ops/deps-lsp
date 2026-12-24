@@ -15,6 +15,11 @@ mod explain_advisory;
 mod protocol;
 mod resolve_latest;
 
+#[cfg(all(
+    feature = "test-util",
+    any(feature = "npm", feature = "nuget", feature = "swift")
+))]
+mod batch;
 #[cfg(feature = "test-util")]
 mod github;
 #[cfg(all(feature = "go", feature = "test-util"))]

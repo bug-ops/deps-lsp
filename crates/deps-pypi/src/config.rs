@@ -32,7 +32,8 @@
 //! `specs/033-pypi-private-index-support/plan.md` §1/§3 for the design review this module
 //! implements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use crate::types::PypiIndexRoute;
 use deps_core::EcosystemId;
@@ -236,6 +237,25 @@ pub(crate) enum IndexDeclaration {
     Silent,
     /// The manifest does, and tools let it override the operator's settings.
     Declared,
+}
+
+/// Index declarations around a manifest that its parser does not read: included requirements
+/// files and uv workspace roots (#2644).
+#[derive(Debug, Default)]
+pub(crate) struct UnreadDeclarations {
+    /// Every dependency is declared.
+    pub(crate) everything: bool,
+    /// PEP 503-normalized names of the dependencies declared one by one.
+    pub(crate) names: HashSet<String>,
+    /// The files looked at, existing or not.
+    pub(crate) inputs: Vec<PathBuf>,
+}
+
+impl UnreadDeclarations {
+    /// Whether the dependency with this PEP 503-normalized name is declared.
+    pub(crate) fn covers(&self, name: &str) -> bool {
+        self.everything || self.names.contains(name)
+    }
 }
 
 /// Resolved index configuration for one `requirements.txt`/`pyproject.toml` file.

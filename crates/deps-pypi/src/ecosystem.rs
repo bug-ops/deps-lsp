@@ -20,11 +20,13 @@ use deps_core::{
     WatchedConfigEffect,
 };
 
+use deps_core::ecosystem::{DynamicWatch, DynamicWatchScope};
 use deps_core::operator_routing::OperatorRoute;
+use deps_core::operator_routing::pip_files::PipIncludes;
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
 
-use crate::config::IndexDeclaration;
+use crate::config::{IndexDeclaration, UnreadDeclarations};
 use crate::formatter::PypiFormatter;
 use crate::native::UvConfigCache;
 use crate::parser::PypiParser;
@@ -189,7 +191,13 @@ impl PypiEcosystem {
     /// other such dependency becomes unresolved (#2614, #2631). Plain means the manifest
     /// declares nothing about it: a declared chain reaching pypi.org, pypi.org itself and
     /// `--no-index` all stay where the manifest put them.
-    fn apply_operator_routing(&self, result: &mut crate::parser::ParseResult, uri: &Url) {
+    fn apply_operator_routing(
+        &self,
+        result: &mut crate::parser::ParseResult,
+        kind: PypiManifestKind,
+        content: &str,
+        uri: &Url,
+    ) {
         let public_chains: HashSet<&str> = result
             .resolved_chains
             .iter()
@@ -226,6 +234,15 @@ impl PypiEcosystem {
             ),
             OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
         };
+        let movable = |dep: &crate::types::PypiDependency| {
+            dep.source == DependencySource::Registry
+                && dep.index_declaration == IndexDeclaration::Silent
+        };
+        let unread = if operator_index.is_some() && result.dependencies.iter().any(movable) {
+            self.unread_declarations(kind, content, uri)
+        } else {
+            UnreadDeclarations::default()
+        };
         let mut unresolved = false;
         for dependency in &mut result.dependencies {
             if !reaches_public(&dependency.source) {
@@ -236,7 +253,9 @@ impl PypiEcosystem {
                 &dependency.source,
                 dependency.index_declaration,
             ) {
-                (Some(key), DependencySource::Registry, IndexDeclaration::Silent) => {
+                (Some(key), DependencySource::Registry, IndexDeclaration::Silent)
+                    if !unread.covers(&crate::name::normalize(dependency.name.as_str())) =>
+                {
                     dependency.source = DependencySource::AlternateRegistry {
                         index: key.clone(),
                         mirrors_public_registry: false,
@@ -251,6 +270,47 @@ impl PypiEcosystem {
         }
         if unresolved {
             self.operator_routes.note_rerouted(ecosystem, setting);
+        }
+        result.dynamic_watches = unread
+            .inputs
+            .into_iter()
+            .map(|path| {
+                DynamicWatch::new(
+                    path,
+                    DynamicWatchScope::ExactFile,
+                    WatchedConfigEffect::ChangesRouting,
+                )
+            })
+            .collect();
+    }
+
+    /// The index declarations for the manifest's dependencies that its parser does not read:
+    /// those of included requirements files, and of the uv workspace root (#2644).
+    fn unread_declarations(
+        &self,
+        kind: PypiManifestKind,
+        content: &str,
+        uri: &Url,
+    ) -> UnreadDeclarations {
+        let path = deps_core::lockfile::resolve_manifest_file_path(uri);
+        match kind {
+            PypiManifestKind::Requirements => {
+                let mut includes = PipIncludes::default();
+                let everything = includes
+                    .walk(path.as_deref(), content, &mut |_| Some(()))
+                    .is_some();
+                UnreadDeclarations {
+                    everything,
+                    inputs: includes.included().to_vec(),
+                    ..UnreadDeclarations::default()
+                }
+            }
+            PypiManifestKind::PyProject => path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(|dir| self.uv_config.workspace_declarations(dir, content))
+                .unwrap_or_default(),
+            PypiManifestKind::Pipfile => UnreadDeclarations::default(),
         }
     }
 
@@ -459,7 +519,7 @@ impl TypedEcosystem for PypiEcosystem {
             if matches!(kind, PypiManifestKind::PyProject) {
                 self.apply_uv_native_cooldown(&mut result, content, uri);
             }
-            self.apply_operator_routing(&mut result, uri);
+            self.apply_operator_routing(&mut result, kind, content, uri);
             Ok(result)
         })
     }
@@ -744,6 +804,7 @@ mod tests {
     };
     use std::assert_matches;
     use std::collections::HashMap;
+    use std::path::PathBuf;
 
     fn pkg(s: &str) -> deps_core::PackageName {
         deps_core::PackageName::new(s)
@@ -1633,6 +1694,185 @@ dependencies = []
         assert!(routes.take_notices().is_empty());
     }
 
+    /// Parses `files[0]`, written with the other `files` below a temporary directory, under an
+    /// operator index.
+    async fn parse_under_operator_index(files: &[(&str, &str)]) -> (Vec<bool>, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, content) in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
+            .with_index_queries();
+        let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+            .with_operator_routing(routes.clone());
+        let (file, content) = files[0];
+        let uri = Url::from_file_path(dir.path().join(file)).unwrap();
+
+        let parsed = ecosystem.parse(content, &uri).await.unwrap();
+
+        let moved: Vec<bool> = parsed
+            .dependencies
+            .iter()
+            .map(|dep| matches!(dep.source, DependencySource::AlternateRegistry { .. }))
+            .collect();
+        assert_eq!(
+            routes.take_notices().len(),
+            usize::from(moved.contains(&false))
+        );
+        let watched = deps_core::ParseResult::dynamic_watched_paths(&parsed)
+            .into_iter()
+            .map(|watch| {
+                watch
+                    .path
+                    .strip_prefix(dir.path())
+                    .unwrap_or(&watch.path)
+                    .into()
+            })
+            .collect();
+        (moved, watched)
+    }
+
+    #[tokio::test]
+    async fn an_index_option_in_an_included_file_is_a_declaration() {
+        const ROOT: (&str, &str) = ("requirements.txt", "-r base.txt\nrequests>=2\n");
+        let index = "--index-url https://other.corp.invalid/simple\n";
+        for (base, moved) in [(index, false), ("# nothing\n", true)] {
+            let (result, watched) = parse_under_operator_index(&[ROOT, ("base.txt", base)]).await;
+
+            assert_eq!(result, [moved], "{base:?}");
+            assert_eq!(watched, [PathBuf::from("base.txt")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relative_include_of_an_unsaved_document_is_a_declaration() {
+        let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
+            .with_index_queries();
+        let ecosystem =
+            PypiEcosystem::new(Arc::new(deps_core::HttpCache::new())).with_operator_routing(routes);
+        let uri = Url::parse("untitled:requirements.txt").unwrap();
+
+        let parsed = ecosystem
+            .parse("-r base.txt\nrequests>=2\n", &uri)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            parsed.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[tokio::test]
+    async fn the_uv_workspace_root_declares_for_its_members() {
+        const MEMBER: (&str, &str) = (
+            "pkg/pyproject.toml",
+            "[project]\ndependencies = [\"requests>=2\", \"flask>=2\"]\n",
+        );
+        const URL: &str = "https://other.corp.invalid/simple";
+        let workspace = "[tool.uv.workspace]\nmembers = [\"pkg\"]\n";
+        for (extra, moved) in [
+            (String::new(), [true, true]),
+            (
+                format!("[[tool.uv.index]]\nurl = \"{URL}\"\nexplicit = true\n"),
+                [true, true],
+            ),
+            (
+                format!("[[tool.uv.index]]\nurl = \"{URL}\"\n"),
+                [false, false],
+            ),
+            (
+                format!("[tool.uv]\nindex-url = \"{URL}\"\n"),
+                [false, false],
+            ),
+            (
+                format!("[tool.uv]\nextra-index-url = [\"{URL}\"]\n"),
+                [false, false],
+            ),
+            ("[tool.uv]\nno-index = true\n".to_string(), [false, false]),
+            (
+                format!("[tool.uv.pip]\nindex-url = \"{URL}\"\n"),
+                [false, false],
+            ),
+            (
+                "[tool.uv.sources]\nFlask = { git = \"https://host.invalid/f\" }\n".to_string(),
+                [true, false],
+            ),
+            ("[[tool.uv.index]\n".to_string(), [false, false]),
+            (
+                format!("[tool.uv]\nindex-url = [\"{URL}\"]\n"),
+                [false, false],
+            ),
+            (
+                format!("[tool.uv]\nextra-index-url = \"{URL}\"\n"),
+                [false, false],
+            ),
+            (
+                format!("[tool.uv.index]\nurl = \"{URL}\"\n"),
+                [false, false],
+            ),
+            (
+                "[tool.uv]\nno-index = \"true\"\n".to_string(),
+                [false, false],
+            ),
+            ("[tool.uv]\nsources = []\n".to_string(), [false, false]),
+            ("[tool.uv]\npip = 5\n".to_string(), [false, false]),
+        ] {
+            let root = format!("{workspace}{extra}");
+            let (result, watched) =
+                parse_under_operator_index(&[MEMBER, ("pyproject.toml", &root)]).await;
+
+            assert_eq!(result, moved, "{root}");
+            assert_eq!(watched.first(), Some(&PathBuf::from("pyproject.toml")));
+        }
+        for root in [
+            "tool = 1\n",
+            "[tool]\nuv = 1\n",
+            "[tool.uv]\nworkspace = 1\n",
+        ] {
+            let (result, _) = parse_under_operator_index(&[MEMBER, ("pyproject.toml", root)]).await;
+
+            assert_eq!(result, [false, false], "{root}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_glob_not_read_here_may_have_the_member() {
+        const MEMBER: (&str, &str) = (
+            "pkg/pyproject.toml",
+            "[project]\ndependencies = [\"requests>=2\"]\n",
+        );
+        const INDEX: &str = "[[tool.uv.index]]\nurl = \"https://other.corp.invalid/simple\"\n";
+        for (globs, moved) in [
+            ("members = [\"p[jk]g\"]", false),
+            ("members = [\"{pkg,lib}\"]", false),
+            ("members = [\"pkg\"]\nexclude = [\"p[jk]g\"]", false),
+            ("members = [\"p[jk]g\"]\nexclude = [\"pkg\"]", true),
+            ("members = [\"lib\"]", true),
+        ] {
+            let root = format!("[tool.uv.workspace]\n{globs}\n{INDEX}");
+            let (result, _) =
+                parse_under_operator_index(&[MEMBER, ("pyproject.toml", &root)]).await;
+
+            assert_eq!(result, [moved], "{globs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_variable_in_hatch_env_vars_is_a_declaration() {
+        for (variable, moved) in [("PIP_EXTRA_INDEX_URL", false), ("PIP_TIMEOUT", true)] {
+            let manifest = format!(
+                "[project]\ndependencies = [\"requests>=2\"]\n\n\
+                 [tool.hatch.envs.default.env-vars]\n{variable} = \"x\"\n"
+            );
+            let (result, _) = parse_under_operator_index(&[("pyproject.toml", &manifest)]).await;
+
+            assert_eq!(result, [moved], "{variable}");
+        }
+    }
+
     /// A file with no index declaration anywhere never constructs more than an empty
     /// `PypiIndexConfig` and never calls `register_alternate` (US-004).
     #[tokio::test]
@@ -2243,6 +2483,7 @@ dependencies = []
         ) -> crate::parser::ParseResult {
             use deps_core::position::{Position as DomainPosition, Range as DomainRange};
             crate::parser::ParseResult {
+                dynamic_watches: Vec::new(),
                 dependencies: Vec::new(),
                 workspace_root,
                 uri,
@@ -2815,6 +3056,7 @@ dependencies = []
         ) -> crate::parser::ParseResult {
             use deps_core::position::{Position as DomainPosition, Range};
             crate::parser::ParseResult {
+                dynamic_watches: Vec::new(),
                 dependencies: vec![crate::types::PypiDependency {
                     name: pkg(name),
                     name_range: Range::new(DomainPosition::new(0, 0), DomainPosition::new(0, 0)),
@@ -3073,6 +3315,7 @@ dependencies = []
             let alternate_position = alternate_dep.version_range.unwrap().start;
 
             let parse_result = crate::parser::ParseResult {
+                dynamic_watches: Vec::new(),
                 dependencies: vec![registry_dep, alternate_dep],
                 workspace_root: None,
                 uri: deps_core::test_util::test_uri("/test/requirements.txt"),

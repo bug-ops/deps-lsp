@@ -92,6 +92,7 @@ impl PypiParser {
         }
 
         Ok(ParseResult {
+            dynamic_watches: Vec::new(),
             dependencies,
             workspace_root: None,
             uri: uri.clone(),

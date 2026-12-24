@@ -12,8 +12,10 @@ use deps_core::config_trust::{OperatorEnvName, OperatorEnvValue};
 use deps_core::net_policy::{
     MapEnv, OperatorRegistries, RegistryAccessPolicy, RegistryTrust, WorkspaceRegistryAccess,
 };
+use deps_core::policy_config::FetchTimeout;
 use deps_core::{
-    DependencySource, FreshnessSettings, HttpCache, PackageName, PublishTimeDemand, Registry,
+    DependencySource, FetchDeadline, FreshnessSettings, HttpCache, PackageName, PublishTimeDemand,
+    Registry,
 };
 use deps_npm::NpmRegistry;
 use deps_npm::config::NpmRegistryIndexKind;
@@ -67,7 +69,8 @@ async fn declared_packument_is_dated(trust: RegistryTrust) -> bool {
             source: &DependencySource::Registry,
             freshness: FreshnessSettings::Disabled,
             demand: PublishTimeDemand::NativeWindow,
-            deadline: None,
+            // A loaded machine can take longer than the default wait to move 33 MiB.
+            deadline: Some(FetchDeadline::starting_now(FetchTimeout::constant::<60>())),
         },
     )
     .await

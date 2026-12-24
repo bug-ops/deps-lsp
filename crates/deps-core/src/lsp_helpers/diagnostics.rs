@@ -1513,7 +1513,8 @@ const fn should_notify_in_diagnostics(reason: SkipReason) -> bool {
         | SkipReason::CanonicalNameUnconfirmed
         | SkipReason::QueryFailed
         | SkipReason::Truncated
-        | SkipReason::UnevaluableAdvisoryRange => true,
+        | SkipReason::UnevaluableAdvisoryRange
+        | SkipReason::InvalidAdvisoryRecord => true,
         SkipReason::NonRegistrySource
         | SkipReason::UnverifiedRegistrySource
         | SkipReason::UnresolvedRepositorySource
@@ -6461,6 +6462,7 @@ mod tests {
         use crate::osv::SkipReason;
 
         assert!(skip_notice_present(SkipReason::UnevaluableAdvisoryRange));
+        assert!(skip_notice_present(SkipReason::InvalidAdvisoryRecord));
         assert!(!skip_notice_present(SkipReason::UnmatchableVersion));
         assert!(!skip_notice_present(SkipReason::SiblingTagsUnknown));
         assert!(!skip_notice_present(SkipReason::LockAlternativesUnchecked));
@@ -12139,6 +12141,10 @@ mod tests {
                 requirement: BoundedVersionReq<'_>,
             ) -> bool {
                 requirement.as_str() == "unresolved"
+            }
+
+            fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+                requirement.as_str() == "modelled"
             }
 
             fn compile_bounded_requirement(

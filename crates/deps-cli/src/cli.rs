@@ -55,10 +55,9 @@ pub enum Command {
 pub enum OutputFormat {
     /// Human-readable table, grouped by file then severity (the default).
     Table,
-    /// Versioned JSON document (see `crate::format::json`).
+    /// Versioned JSON document.
     Json,
-    /// SARIF 2.1.0 document (see `crate::format::sarif`), for GitHub code scanning and other
-    /// SARIF consumers.
+    /// SARIF 2.1.0 document, for GitHub code scanning and other SARIF consumers.
     Sarif,
 }
 
@@ -136,10 +135,9 @@ pub struct CheckArgs {
 
     /// Follow symlinks during the directory walk and resolve a symlinked manifest's target for
     /// scanning (issue #1112). A symlink whose resolved, canonicalized target falls outside the
-    /// walked root is never followed regardless of this flag — see [`crate::walk::walk`]'s doc.
-    /// When this flag is not passed (the default), a symlink to a manifest-shaped file is still
-    /// detected and reported via a warning (non-zero exit code), it is simply not resolved and
-    /// scanned.
+    /// walked root is never followed regardless of this flag. When this flag is not passed (the
+    /// default), a symlink to a manifest-shaped file is still detected and reported via a warning
+    /// (non-zero exit code), it is simply not resolved and scanned.
     #[arg(long)]
     pub follow_symlinks: bool,
 
@@ -242,7 +240,7 @@ impl From<CachePersistenceArg> for CachePersistence {
 pub enum UpdateOutputFormat {
     /// Human-readable table, one line per item (the default).
     Table,
-    /// Versioned JSON document (see `crate::format::json::render_update`).
+    /// Versioned JSON document.
     Json,
 }
 

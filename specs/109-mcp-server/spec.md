@@ -168,7 +168,7 @@ It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when
 - `{status: vulnerable, advisory_ids, total_advisories}`: `advisory_ids` may be shorter than `total_advisories`, or empty, because it omits advisories beyond the fetch cap and those whose record could not be fetched.
 - `{status: unchecked, reason}`: no verdict was obtained; `reason` is from the FR-013 set (such as `offline`, `scan_disabled` or `advisory_unavailable`). The call still succeeds.
 
-The verdict SHALL cover advisories recorded under sibling release tags of the version. Unknown sibling tags or an unconfirmed canonical repository name SHALL give `unchecked: advisory_unavailable`. Swift picks are always `unchecked: unsupported_ecosystem` (#2585).
+The verdict SHALL cover advisories recorded under sibling release tags of the version. Unknown sibling tags or an unconfirmed canonical repository name SHALL give `unchecked: advisory_unavailable`. A Swift `owner/repo` name is checked as that `github.com` repository, under the casing its tags response confirmed (#2585).
 
 **Priority**: must
 
@@ -344,15 +344,12 @@ None.
 |-------|------------|
 | #2573 | No Zed context server |
 | #2575 | `resolve_latest` cannot use private or alternate registries |
-| #2582 | Security mode reports a NuGet property declaration as `requires_lockfile_update` |
-| #2585 | `resolve_latest` gives no advisory verdict for Swift |
-| #2586 | The dependency-tree guards (NFR-SEC-002) resolve the host target only |
-| #2587 | A failed OSV query can be masked when several versions of a dependency are locked |
-| #2629 | The list of published Go module spellings is static |
 | #2640 | Operator-configured indexes are queried only for PyPI, not for the other ecosystems; `check_manifest` never queries them (#2631) |
 | #2641 | Only a PyPI setting that solely replaces the default index is queried; other PyPI operator settings stay unresolved |
 
 #2614, #2615, #2617 and #2620 are resolved by [[109-mcp-server/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
+
+#2582, #2585, #2586, #2587 and #2629 are resolved by the 21-issue batch (branch `2645-batch-21-issues`).
 
 ## 11. See Also
 

@@ -11,7 +11,7 @@
 //! `product-requirements.txt`) from producing spurious network requests and
 //! diagnostics.
 
-use super::{ParseResult, PypiParser, RequirementRef, Segment, SourceMap};
+use super::{ParseResult, PypiParser, RequirementRef, SourceMap};
 use crate::config::PypiIndexConfig;
 use crate::error::Result;
 use crate::types::{PypiDependencySection, PypiDependencySource};
@@ -19,6 +19,7 @@ use deps_core::RewriteRestriction;
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
 use deps_core::operator_routing::PIP_OPTIONS_NAMING_NO_SOURCE;
+use deps_core::operator_routing::pip_files::{logical_lines, strip_comment};
 use url::Url;
 
 /// Pip option tokens recognized on an option line (a line whose first
@@ -323,6 +324,7 @@ impl PypiParser {
             } else {
                 Vec::new()
             },
+            dynamic_watches: Vec::new(),
             dependency_truncation: if keep { budget.truncation() } else { None },
             invalid_declarations: if keep {
                 invalid_declarations
@@ -331,59 +333,6 @@ impl PypiParser {
             },
         })
     }
-}
-
-/// One requirement line as pip reads it: `\`-continued physical lines joined.
-struct LogicalLine {
-    text: String,
-    segments: Vec<Segment>,
-}
-
-/// Joins physical lines the way pip's `join_lines` does: a line ending in `\` continues on the
-/// next one, unless it is a comment line, which also ends a continuation.
-///
-/// A leading BOM is skipped rather than stripped from `content`, which would desync every later
-/// offset from the document the editor holds.
-fn logical_lines<'a>(
-    content: &'a str,
-    line_table: &'a LineOffsetTable,
-) -> impl Iterator<Item = LogicalLine> + 'a {
-    let mut lines = content.lines().enumerate();
-    std::iter::from_fn(move || {
-        let mut logical = LogicalLine {
-            text: String::new(),
-            segments: Vec::new(),
-        };
-        for (line_idx, raw_line) in lines.by_ref() {
-            let Some(mut physical) = line_table.line_start(line_idx) else {
-                continue;
-            };
-            let mut line = raw_line;
-            if line_idx == 0
-                && let Some(stripped) = line.strip_prefix('\u{feff}')
-            {
-                physical += line.len() - stripped.len();
-                line = stripped;
-            }
-            let is_comment = line.trim_start().starts_with('#');
-            // Keeps the comment whitespace-preceded once appended to a continuation.
-            if is_comment && !logical.segments.is_empty() {
-                logical.text.push(' ');
-            }
-            let continued = line.strip_suffix('\\').filter(|_| !is_comment);
-            logical.segments.push(Segment {
-                logical: logical.text.len(),
-                physical,
-            });
-            logical
-                .text
-                .push_str(continued.map_or(line, |l| l.trim_end_matches('\\')));
-            if continued.is_none() {
-                return Some(logical);
-            }
-        }
-        (!logical.segments.is_empty()).then_some(logical)
-    })
 }
 
 /// Pass 1 of the two-pass parse (fixes S2): scans every logical line of `content` and
@@ -499,27 +448,6 @@ fn extract_option_target<'a>(first_token: &str, text: &'a str) -> Option<(&'a st
     )]
     let target = &after_ws[..value_end];
     (!target.is_empty()).then_some((target, first_token.len() + leading_ws))
-}
-
-/// Cuts `line` at the first `#` that is at index 0 or preceded by ASCII
-/// whitespace, matching pip's `COMMENT_RE = r'(^|\s+)#.*$'`.
-// `i` is a byte index that holds ASCII `b'#'`, so it is always a char boundary.
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    // `i == 0` short-circuits before `bytes[i - 1]` is evaluated whenever `i == 0`.
-    for (i, &b) in bytes.iter().enumerate() {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "`i - 1` is evaluated only when `i > 0`"
-        )]
-        let starts_comment = b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace());
-        if starts_comment {
-            #[expect(clippy::string_slice, reason = "`i` is the offset of an ASCII `#`")]
-            let code = &line[..i];
-            return code;
-        }
-    }
-    line
 }
 
 /// Splits `text` at the first whitespace-delimited token starting with

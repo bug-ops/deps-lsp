@@ -194,13 +194,16 @@ deps_core::impl_metadata!(SwiftPackage {
 /// [`ProbeDependency`](deps_core::lsp_helpers::ProbeDependency).
 impl deps_core::lsp_helpers::ProbeDependency for SwiftDependency {
     fn probe(name: deps_core::PackageName, source: deps_core::parser::DependencySource) -> Self {
+        // The advisory name is built only for a GitHub URL, and a bare `owner/repo` means one.
+        let url = crate::formatter::is_valid_owner_repo(name.as_str())
+            .then(|| RepositoryUrl::from(format!("https://github.com/{}", name.as_str())));
         Self {
             name,
             name_range: Range::default(),
             version_req: None,
             version_range: None,
             version_literal: None,
-            url: None,
+            url,
             source,
             requirement_form: SwiftRequirementForm::Version,
             origin: SwiftOrigin::Declared,
@@ -218,6 +221,24 @@ mod tests {
     use deps_core::position::Position;
     use deps_core::{Dependency, Metadata, Version};
     use std::assert_matches;
+
+    #[test]
+    fn name_only_probe_points_at_github_for_owner_repo_alone() {
+        use deps_core::lsp_helpers::ProbeDependency;
+
+        let url_of = |name: &str| {
+            SwiftDependency::probe(name.into(), DependencySource::Registry)
+                .url
+                .map(|url| url.expose_secret().to_string())
+        };
+
+        assert_eq!(
+            url_of("Apple/Swift-NIO").as_deref(),
+            Some("https://github.com/Apple/Swift-NIO")
+        );
+        assert_eq!(url_of("mona.LinkedList"), None);
+        assert_eq!(url_of("https://gitlab.com/acme/widget"), None);
+    }
 
     #[test]
     fn repository_url_debug_hides_userinfo_query_and_fragment() {

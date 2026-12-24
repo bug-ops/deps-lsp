@@ -2281,6 +2281,10 @@ pub enum SkipReason {
     /// The declared version is not the version in use: a go.mod `exclude` or `replace` selects
     /// or overrides it (#2234).
     VersionSelector,
+    /// The ecosystem is matched locally and OSV.dev lists an advisory with an id that cannot be
+    /// fetched, so a clean answer is not possible. A retry does not clear it, unlike
+    /// [`Self::QueryFailed`].
+    InvalidAdvisoryRecord,
 }
 
 /// What a [`SkipReason`] means for someone asking whether to try again.
@@ -2333,6 +2337,7 @@ impl SkipReason {
             }
             Self::UnmatchableVersion
             | Self::UnevaluableAdvisoryRange
+            | Self::InvalidAdvisoryRecord
             | Self::LockAlternativesUnchecked => UnscannedClass::ScanIncomplete,
         }
     }
@@ -2436,7 +2441,8 @@ impl SkipReason {
             Self::Truncated
             | Self::CanonicalNameUnconfirmed
             | Self::SiblingTagsUnknown
-            | Self::UnevaluableAdvisoryRange => Some(CoverageGap::ScanIncomplete),
+            | Self::UnevaluableAdvisoryRange
+            | Self::InvalidAdvisoryRecord => Some(CoverageGap::ScanIncomplete),
             Self::NoConcreteVersion => match lock {
                 LockPresence::Found => Some(CoverageGap::ScanIncomplete),
                 LockPresence::Absent => None,
@@ -2470,6 +2476,7 @@ impl SkipReason {
             | Self::Truncated
             | Self::UnmatchableVersion
             | Self::UnevaluableAdvisoryRange
+            | Self::InvalidAdvisoryRecord
             | Self::SiblingTagsUnknown
             | Self::LockAlternativesUnchecked
             | Self::VersionSelector => false,
@@ -2493,6 +2500,7 @@ impl SkipReason {
             Self::Truncated => "truncated",
             Self::UnmatchableVersion => "unmatchable-version",
             Self::UnevaluableAdvisoryRange => "unevaluable-advisory-range",
+            Self::InvalidAdvisoryRecord => "invalid-advisory-record",
             Self::SiblingTagsUnknown => "sibling-tags-unknown",
             Self::LockAlternativesUnchecked => "lock-alternatives-unchecked",
             Self::VersionSelector => "version-selector",
@@ -2577,6 +2585,9 @@ impl SkipReason {
             Self::UnevaluableAdvisoryRange => Some(
                 "an advisory exists for this package but its affected range could not be evaluated",
             ),
+            Self::InvalidAdvisoryRecord => {
+                Some("OSV.dev lists an advisory for this package with an invalid id")
+            }
             Self::SiblingTagsUnknown => {
                 Some("the release tags sharing this version's commit could not be determined")
             }
@@ -2797,6 +2808,10 @@ mod skip_reason_unchecked_reason_tests {
                 ),
             ),
             (
+                SkipReason::InvalidAdvisoryRecord,
+                Some("OSV.dev lists an advisory for this package with an invalid id"),
+            ),
+            (
                 SkipReason::SiblingTagsUnknown,
                 Some("the release tags sharing this version's commit could not be determined"),
             ),
@@ -2828,6 +2843,21 @@ mod skip_reason_unchecked_reason_tests {
         let reason = SkipReason::SiblingTagsUnknown;
         assert!(!reason.is_structural());
         assert_eq!(reason.as_str(), "sibling-tags-unknown");
+    }
+
+    /// #2587: a data defect is not a failed query, yet still trips the strict gate.
+    #[test]
+    fn invalid_advisory_record_is_an_incomplete_scan_not_a_failed_query() {
+        use super::{CoverageGap, LockPresence, UnscannedClass};
+
+        let reason = SkipReason::InvalidAdvisoryRecord;
+        assert!(!reason.is_structural());
+        assert_eq!(reason.as_str(), "invalid-advisory-record");
+        assert_eq!(reason.unscanned_class(), UnscannedClass::ScanIncomplete);
+        assert_eq!(
+            reason.coverage_gap(LockPresence::Absent),
+            Some(CoverageGap::ScanIncomplete)
+        );
     }
 
     /// #1981: an unchecked lock alternative is transient and trips the strict gate.

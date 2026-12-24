@@ -14,6 +14,8 @@
 //! A notice names only which setting is responsible. The only value kept is the URL inside an
 //! [`OperatorIndex`], which no `Debug` or `Display` output shows.
 
+pub mod pip_files;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,6 +45,20 @@ pub const PIP_OPTIONS_NAMING_NO_SOURCE: [&str; 14] = [
     "--require-hashes",
     "--trusted-host",
     "--use-feature",
+];
+
+/// Environment variables holding one or more `PyPI` index URLs, space separated: each makes pip,
+/// uv, Pipenv or PDM take packages from another place.
+pub const INDEX_VARS: [&str; 9] = [
+    "PIP_INDEX_URL",
+    "PIP_PYPI_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "UV_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX",
+    "UV_EXTRA_INDEX_URL",
+    "PIPENV_PYPI_MIRROR",
+    "PDM_PYPI_URL",
 ];
 
 /// What an operator's settings say about the packages of one ecosystem in one project.

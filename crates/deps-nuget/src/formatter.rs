@@ -67,7 +67,7 @@ impl VersionGrammar for NuGetGrammar {
             return None;
         }
         let requirement = requirement.as_str();
-        if requirement.contains('*') {
+        if crate::version::is_floating(requirement) {
             crate::version::parse_float(requirement).map(NuGetRequirement::Float)
         } else {
             crate::version::parse_range(requirement).map(NuGetRequirement::Range)
@@ -110,6 +110,26 @@ fn rewrite_numeric_float(version: &ConcreteVersion, current: &str) -> Option<Str
 
 /// [`EcosystemFormatter`](deps_core::lsp_helpers::EcosystemFormatter) implementation for NuGet.
 pub struct NuGetFormatter;
+
+impl NuGetFormatter {
+    /// Whether `requirement` floats (`1.*`, `*-*`), so restore may move it without an edit.
+    ///
+    /// A star alone does not tell: NuGet reads `1*` as the plain floor `10`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_nuget::NuGetFormatter;
+    ///
+    /// assert!(NuGetFormatter::is_floating("1.*"));
+    /// assert!(!NuGetFormatter::is_floating("1*"));
+    /// assert!(!NuGetFormatter::is_floating("10"));
+    /// ```
+    #[must_use]
+    pub fn is_floating(requirement: &str) -> bool {
+        crate::version::is_floating(requirement)
+    }
+}
 
 impl PackageNaming for NuGetFormatter {
     /// Lints `name` against NuGet's own `PackageIdValidator` rule (see
@@ -181,7 +201,8 @@ impl PackageRendering for NuGetFormatter {
     ///
     /// A stable numeric floating pattern (`3.*`, `1.1.*`) is the one exception: it keeps its
     /// wildcard and its declared segment count (`5.*`, `1.2.*`), which admits the picked version
-    /// without dropping the float (#1939). A bounded interval is still left unchanged.
+    /// without dropping the float (#1939). A bounded interval is still left unchanged. `1*` is a
+    /// floor despite its star, so it is replaced by the bare version.
     fn format_version_replacing(
         &self,
         version: &ConcreteVersion,
@@ -190,6 +211,9 @@ impl PackageRendering for NuGetFormatter {
         let current = current.as_str();
         if let Some(floating) = rewrite_numeric_float(version, current) {
             return floating;
+        }
+        if crate::version::major_star_floor(current).is_some() {
+            return self.format_version_for_text_edit(version);
         }
         format_version_replacing_by_shape(
             version,
@@ -271,7 +295,7 @@ impl RequirementResolution for NuGetFormatter {
         }
         let version = version.as_str();
         let requirement = requirement.as_str();
-        if requirement.contains('*') {
+        if crate::version::is_floating(requirement) {
             let versions = [version.to_string()];
             return crate::version::resolve_float(&versions, requirement).is_some();
         }
@@ -302,7 +326,7 @@ impl RequirementResolution for NuGetFormatter {
         if self.bounded_requirement_is_unresolved(requirement) {
             return true;
         }
-        if requirement.as_str().contains('*') {
+        if crate::version::is_floating(requirement.as_str()) {
             return self.version_satisfies_bounded_requirement(latest, requirement);
         }
         match crate::version::compare_minimum_floor(requirement.as_str(), latest.as_str()) {
@@ -390,7 +414,7 @@ impl RequirementResolution for NuGetFormatter {
         target: &ConcreteVersion,
     ) -> bool {
         let requirement_str = requirement.as_str();
-        if requirement_str.contains('*') {
+        if crate::version::is_floating(requirement_str) {
             return self
                 .compile_bounded_requirement(requirement)
                 .is_some_and(|matcher| matcher.matches(target) == Some(true));
@@ -811,6 +835,15 @@ mod tests {
         let f = NuGetFormatter;
         assert_eq!(
             f.format_version_replacing(&ConcreteVersion::new("13.0.4"), recognised(&f, "12.0.1")),
+            "13.0.4"
+        );
+    }
+
+    #[test]
+    fn test_format_version_replacing_major_star_writes_a_bare_version() {
+        let f = NuGetFormatter;
+        assert_eq!(
+            f.format_version_replacing(&ConcreteVersion::new("13.0.4"), recognised(&f, "1*")),
             "13.0.4"
         );
     }

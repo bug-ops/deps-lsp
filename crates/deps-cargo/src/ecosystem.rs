@@ -696,7 +696,7 @@ mod tests {
             let cache = Arc::new(deps_core::HttpCache::new());
             let ecosystem = CargoEcosystem::new(cache);
 
-            // "^" alone, with no version number, must not panic and must still yield a hint.
+            // "^" alone must not panic; unrecognised text gets no verdict, so no hint (#2643).
             let dep = mock_dependency("serde", Some("^"), 5, 5);
 
             let parse_result = parse_result(vec![dep]);
@@ -718,7 +718,7 @@ mod tests {
                 &config,
             ));
 
-            assert_eq!(hints.len(), 1);
+            assert!(hints.is_empty());
         }
 
         #[tokio::test]

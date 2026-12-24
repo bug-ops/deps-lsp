@@ -80,6 +80,8 @@ pub use candidate_tags::{
 #[cfg(feature = "lsp-responses")]
 pub use code_actions::generate_code_actions;
 #[cfg(feature = "lsp-responses")]
+pub(crate) use code_actions::{OfferProbe, code_actions_with_probe};
+#[cfg(feature = "lsp-responses")]
 pub(crate) use code_lenses::count_update_all_scopes;
 #[cfg(feature = "lsp-responses")]
 pub use code_lenses::{

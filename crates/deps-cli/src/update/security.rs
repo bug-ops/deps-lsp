@@ -398,21 +398,25 @@ fn classify_vulnerable_dependency(
 
     // C1 (critic finding, FR-010): a `Vulnerable` dependency with no declared
     // `version_requirement()` at all (a Cargo workspace-inherited dependency, a git/path
-    // dependency whose manifest line carries no version) has nothing to rewrite — same
-    // treatment as the `version_range()` miss below, never a silent `continue` that would let
-    // the run exit 0 with a known-vulnerable dependency neither remediated nor reported.
-    let Some(version_req) = dep.version_requirement() else {
-        return requires_lockfile_update_item(
-            dep,
-            current,
-            deps_core::ConcreteVersion::new(version_native),
-            analysis.ecosystem_id,
-            &fix.advisory_ids,
-            ignore_rule_overridden,
-        );
-    };
-
-    let Some(version_range) = dep.version_range() else {
+    // dependency whose manifest line carries no version) or no `version_range()` has nothing to
+    // rewrite, never a silent `continue` that would let the run exit 0 with a known-vulnerable
+    // dependency neither remediated nor reported.
+    let Some((version_req, version_range)) = dep.version_requirement().zip(dep.version_range())
+    else {
+        // #2582: the value behind an unresolved property is unknown and usually a fixed version,
+        // so report the definition to edit.
+        if dep.indirect_version() == Some(IndirectVersion::Property) {
+            return declined_fix_item(
+                dep,
+                current,
+                crate::update::SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::Unplannable(UnplannableReason::NonLiteralSpan),
+                ),
+                &version_native,
+                fix.advisory_ids,
+                ignore_rule_overridden,
+            );
+        }
         return requires_lockfile_update_item(
             dep,
             current,
@@ -2596,6 +2600,91 @@ mod tests {
             ,
             "got {:?}",
             item.outcome
+        );
+    }
+
+    /// #2582: the value behind an unresolved property is unknown and usually a fixed version, so it
+    /// is a manual edit; a missing version or a non-property reference stays a lock-file update.
+    #[cfg(feature = "nuget")]
+    #[test]
+    fn test_classify_nuget_unresolved_property_is_skipped_as_not_literal() {
+        use deps_engine::setup::{NuGetFormatter, parse_project_file};
+
+        let outcome_of = |version: &str| {
+            let project = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Newtonsoft.Json\"{version} /></ItemGroup></Project>"
+            );
+            let uri = deps_core::test_util::test_uri("/test/App.csproj");
+            let document = stub_document_with(
+                parse_project_file(&project, &uri).expect("valid project"),
+                NuGetFormatter,
+                EcosystemId::NuGet,
+            );
+            classify_bound(
+                document.as_ref(),
+                &verified_dv("13.0.1"),
+                &test_analysis(cached_with("Newtonsoft.Json", "13.0.1"), HashSet::new()),
+                "Newtonsoft.Json",
+                EcosystemId::NuGet,
+            )
+            .outcome
+        };
+
+        assert_matches!(
+            outcome_of(" Version=\"$(V)\""),
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::Unplannable(UnplannableReason::NonLiteralSpan)
+                ),
+                ..
+            }
+        );
+        for version in ["", " Version=\"%(V)\"", " Version=\"@(V)\""] {
+            let outcome = outcome_of(version);
+            assert_matches!(outcome, Outcome::RequiresLockfileUpdate { .. }, "{version}");
+        }
+    }
+
+    /// #2566, #2582: a variable holding a float or a range that reaches the fix needs only a
+    /// lock-file update, while a fixed version below the fix is a manual edit.
+    #[cfg(feature = "gradle")]
+    #[test]
+    fn test_classify_gradle_variable_is_skipped_only_when_it_cannot_reach_the_fix() {
+        use deps_engine::setup::{GradleFormatter, parse_gradle};
+
+        let outcome_of = |value: &str| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join("gradle.properties"), format!("v={value}\n"))
+                .expect("write properties");
+            let script = "dependencies {\n    implementation \"com.acme:lib:$v\"\n}\n";
+            let uri = url::Url::from_file_path(dir.path().join("build.gradle")).expect("file URI");
+            let document = stub_document_with(
+                parse_gradle(script, &uri).expect("valid script"),
+                GradleFormatter,
+                EcosystemId::Gradle,
+            );
+            classify_bound(
+                document.as_ref(),
+                &verified_dv("1.5.0"),
+                &test_analysis(cached_with("com.acme:lib", "1.5.0"), HashSet::new()),
+                "com.acme:lib",
+                EcosystemId::Gradle,
+            )
+            .outcome
+        };
+
+        for value in ["1.+", "[1.0,2.0)"] {
+            let outcome = outcome_of(value);
+            assert_matches!(outcome, Outcome::RequiresLockfileUpdate { .. }, "{value}");
+        }
+        assert_matches!(
+            outcome_of("1.2.0"),
+            Outcome::Skipped {
+                reason: crate::update::SkipReason::NotSafelyEditable(
+                    crate::update::NotEditable::Unplannable(UnplannableReason::NonLiteralSpan)
+                ),
+                ..
+            }
         );
     }
 

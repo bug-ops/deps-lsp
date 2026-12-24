@@ -67,6 +67,9 @@ const ALTERNATE_SIMPLE_API_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, 
 /// Display name for PyPI used in not-found and API-response error messages.
 pub const REGISTRY: &str = "PyPI";
 
+/// The name errors give an index other than pypi.org: it does not say where that index is.
+const CONFIGURED_INDEX: &str = "the configured package index";
+
 /// The index the operator's settings put in the place of pypi.org (#2631).
 #[derive(Debug, Clone)]
 struct OperatorHop {
@@ -93,6 +96,15 @@ enum PypiRegistryTier {
 impl PypiRegistryTier {
     const fn is_public(&self) -> bool {
         matches!(self, Self::Public)
+    }
+
+    /// The registry errors name: [`REGISTRY`] only when pypi.org is the one asked.
+    const fn label(&self) -> &'static str {
+        if self.is_public() {
+            REGISTRY
+        } else {
+            CONFIGURED_INDEX
+        }
     }
 
     /// The egress of the transport this tier fetches through (the `get_cached*` family for
@@ -537,10 +549,17 @@ impl PypiRegistry {
         name: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<ParsedSimpleApi> {
+        let hops = || std::iter::once(self).chain(self.fallback_chain.iter().map(Arc::as_ref));
+        // A chain is pypi.org only when every hop of it is.
+        let label = if hops().all(|hop| hop.tier.is_public()) {
+            REGISTRY
+        } else {
+            CONFIGURED_INDEX
+        };
         let mut not_found = ChainNotFound::new();
-        let mut last_miss: Result<ParsedSimpleApi> = Err(not_found.error(name, REGISTRY));
+        let mut last_miss: Result<ParsedSimpleApi> = Err(not_found.error(name, label));
 
-        for hop in std::iter::once(self).chain(self.fallback_chain.iter().map(Arc::as_ref)) {
+        for hop in hops() {
             match hop.get_catalog(name, deadline).await {
                 Ok(catalog) if catalog.quarantine.is_some() || !catalog.versions.is_empty() => {
                     return Ok(catalog);
@@ -551,7 +570,7 @@ impl PypiRegistry {
                 }
                 Err(miss @ DepsError::PackageNotFound { .. }) => {
                     not_found.record(&miss);
-                    last_miss = Err(not_found.error(name, REGISTRY));
+                    last_miss = Err(not_found.error(name, label));
                 }
                 Err(other) => {
                     tracing::warn!(
@@ -577,12 +596,13 @@ impl PypiRegistry {
     /// rejecting the request must halt the chain, never leak the package name to the next hop
     /// (spec 033 FR-005(c)).
     fn not_found_or_miss(&self, err: DepsError, name: &str) -> DepsError {
+        let label = self.tier.label();
         match (&self.tier, err) {
             (
                 PypiRegistryTier::WorkspaceDeclared | PypiRegistryTier::OperatorDeclared(_),
                 err @ DepsError::ObjectStoreAccessDenied { .. },
-            ) => core_not_found_or(err, name, REGISTRY, &[403]),
-            (_, err) => not_found_or(err, name),
+            ) => core_not_found_or(err, name, label, &[403]),
+            (_, err) => core_not_found_or(err, name, label, &[]),
         }
     }
 
@@ -598,7 +618,7 @@ impl PypiRegistry {
                 "PyPI simple API request URL",
                 name,
             );
-            return Err(DepsError::not_found_locally(name, REGISTRY));
+            return Err(DepsError::not_found_locally(name, self.tier.label()));
         }
         let url = simple_api_url(&self.simple_base, &normalized);
         let PypiRegistryTier::OperatorDeclared(hop) = &self.tier else {
@@ -648,6 +668,12 @@ impl PypiRegistry {
                 .map_or_else(|| parse_simple_api_catalog(name, &data), Ok),
             _ => parse_simple_api_catalog(name, &data),
         }
+        .map_err(|mut error| {
+            if let DepsError::ApiResponse { registry, .. } = &mut error {
+                *registry = self.tier.label();
+            }
+            error
+        })
     }
 
     /// Fetches all versions for a package from PyPI's Simple API (PEP 691).
@@ -849,7 +875,7 @@ impl PypiRegistry {
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_package_metadata(&self, name: &str) -> Result<PypiPackage> {
         if !self.tier.is_public() {
-            return Err(DepsError::not_found_locally(name, REGISTRY));
+            return Err(DepsError::not_found_locally(name, self.tier.label()));
         }
         let normalized = crate::name::normalize(name);
         if normalized.is_empty() {
@@ -3264,6 +3290,33 @@ mod tests {
 
         hop0_mock.assert_async().await;
         hop1_mock.assert_async().await;
+    }
+
+    /// A chain's miss names no registry unless every hop is pypi.org, and an unreadable page
+    /// of another index is not blamed on PyPI either.
+    #[tokio::test]
+    async fn errors_of_another_index_do_not_name_pypi() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/simple/pkg/")
+            .with_status(404)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/simple/broken/")
+            .with_body("{")
+            .create_async()
+            .await;
+        let cache = Arc::new(HttpCache::new());
+        cache.set_registry_policy(deps_core::net_policy::WorkspaceRegistryAccess::All);
+        let url = index_url(&format!("{}/simple", server.url()));
+        let chain = PypiRegistry::with_base(Arc::clone(&cache), &url, Vec::new());
+
+        for name in ["pkg", "broken"] {
+            let error = chain.get_versions_chained(name).await.unwrap_err();
+
+            assert!(!error.to_string().contains(REGISTRY), "{error}");
+        }
     }
 
     /// #1854: a chain that every hop answered with a real 404 reports a not-found that vouches

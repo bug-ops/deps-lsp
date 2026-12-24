@@ -14,7 +14,7 @@ use deps_core::lsp_helpers::{
 };
 use deps_core::native_cooldown::native_cooldowns_by_name;
 use deps_core::osv::{
-    LatestStatusMap, LockPresence, ScanOutcome, SkipReason, UnscannedClass, VulnKey,
+    LatestStatusMap, LockPresence, ScanOutcome, SkipReason, UnscannedClass, VulnKey, VulnKeys,
     VulnerabilityMap,
 };
 use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
@@ -287,10 +287,7 @@ impl ManifestAnalysis {
         ignore_rules: &crate::update::ignore::IgnoreRules,
     ) -> bool {
         let formatter = self.parse_result.formatter();
-        let vuln_keys = self.parse_result.vulnerability_keys(
-            &self.resolved_versions,
-            Some(&self.resolved_version_candidates),
-        );
+        let vuln_keys = self.vulnerability_keys();
         let mut unverified = false;
         self.parse_result
             .for_each_formatted_dependency(&mut |bound| {
@@ -329,7 +326,8 @@ impl ManifestAnalysis {
     /// ```
     #[must_use]
     pub fn incomplete_advisory_scans(&self, package_filter: &[String]) -> Vec<String> {
-        self.requested_scans(package_filter, |_, outcome| match outcome {
+        let vuln_keys = self.vulnerability_keys();
+        self.requested_scans(package_filter, &vuln_keys, |_, outcome| match outcome {
             // Narrower than `UnscannedClass::Transient`: no retry clears its other skips here.
             ScanOutcome::Skipped(reason) => *reason == SkipReason::QueryFailed,
             // A hit does not excuse the part of the scan that failed: its fixes are unknown.
@@ -365,12 +363,9 @@ impl ManifestAnalysis {
         package_filter: &[String],
         lock: LockPresence,
     ) -> Vec<String> {
-        let vuln_keys = self.parse_result.vulnerability_keys(
-            &self.resolved_versions,
-            Some(&self.resolved_version_candidates),
-        );
+        let vuln_keys = self.vulnerability_keys();
         let unlocked = unlocked_keys(self.parse_result.as_ref(), &vuln_keys);
-        self.requested_scans(package_filter, |key, outcome| {
+        self.requested_scans(package_filter, &vuln_keys, |key, outcome| {
             outcome_gap(outcome, key, lock, &unlocked).is_some()
         })
     }
@@ -395,7 +390,8 @@ impl ManifestAnalysis {
     /// ```
     #[must_use]
     pub fn unversioned_advisory_scans(&self, package_filter: &[String]) -> Vec<String> {
-        self.requested_scans(package_filter, |_, outcome| {
+        let vuln_keys = self.vulnerability_keys();
+        self.requested_scans(package_filter, &vuln_keys, |_, outcome| {
             // A version selector (go.mod `exclude`) declares no version in use.
             matches!(outcome, ScanOutcome::Skipped(reason)
                 if *reason != SkipReason::VersionSelector
@@ -403,21 +399,25 @@ impl ManifestAnalysis {
         })
     }
 
+    fn vulnerability_keys(&self) -> VulnKeys {
+        self.parse_result.vulnerability_keys(
+            &self.resolved_versions,
+            Some(&self.resolved_version_candidates),
+        )
+    }
+
     /// Sorted, deduplicated names of the requested dependencies whose scan outcome `selected`
     /// accepts.
     fn requested_scans(
         &self,
         package_filter: &[String],
+        vuln_keys: &VulnKeys,
         selected: impl Fn(&VulnKey, &ScanOutcome) -> bool,
     ) -> Vec<String> {
         let Some(vulnerabilities) = self.vulnerabilities.as_ref() else {
             return Vec::new();
         };
         let formatter = self.parse_result.formatter();
-        let vuln_keys = self.parse_result.vulnerability_keys(
-            &self.resolved_versions,
-            Some(&self.resolved_version_candidates),
-        );
         let mut names = BTreeSet::new();
         self.parse_result
             .for_each_formatted_dependency(&mut |bound| {
@@ -426,8 +426,8 @@ impl ManifestAnalysis {
                 if !crate::update::is_requested(package_filter, key.normalized(), formatter) {
                     return;
                 }
-                let scan_key = deps_core::osv::vuln_key_for(dep, Some(&vuln_keys), formatter);
-                if resolve_scan_outcome(vulnerabilities, dep, Some(&vuln_keys), &key)
+                let scan_key = deps_core::osv::vuln_key_for(dep, Some(vuln_keys), formatter);
+                if resolve_scan_outcome(vulnerabilities, dep, Some(vuln_keys), &key)
                     .is_some_and(|outcome| selected(&scan_key, outcome))
                 {
                     names.insert(dep.name().as_str().to_string());
@@ -439,7 +439,7 @@ impl ManifestAnalysis {
     fn is_unverified_in_scope(
         &self,
         bound: &dyn FormattedDependency<'_>,
-        vuln_keys: &deps_core::osv::VulnKeys,
+        vuln_keys: &VulnKeys,
         formatter: &dyn deps_core::lsp_helpers::EcosystemFormatter,
         package_filter: &[String],
         ignore_rules: &crate::update::ignore::IgnoreRules,

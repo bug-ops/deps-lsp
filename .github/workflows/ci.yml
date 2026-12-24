@@ -129,9 +129,17 @@ jobs:
           workspaces: fuzz -> target
           shared-key: fuzz-check
 
+      - name: Check that fuzz/Cargo.lock is current
+        working-directory: fuzz
+        run: |
+          if ! cargo metadata --locked --format-version 1 > /dev/null; then
+            echo "::error::fuzz/Cargo.lock is out of date; regenerate it with: cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null"
+            exit 1
+          fi
+
       - name: Check fuzz workspace
         working-directory: fuzz
-        run: cargo check --workspace
+        run: cargo check --workspace --locked
 
   feature-matrix:
     name: Feature Matrix Check (${{ matrix.name }})
@@ -427,7 +435,8 @@ jobs:
         # `test-util` features (see crates/deps-core/Cargo.toml) relax HTTPS enforcement for
         # loopback hosts; no package's `test-util` (tokio's included) may ship. `-e no-dev`
         # mirrors a release build, and `-f '{p} {f}'` lists every enabled feature: `-e features`
-        # omits one enabled through `[features]` forwarding (#2570).
+        # omits one enabled through `[features]` forwarding (#2570). Every guard passes
+        # `--target all`, so an edge behind a `[target.'cfg(..)']` table is seen too (#2586).
         #
         # Each adapter carries a self-check that forwards test-util on the command line and
         # requires it to show up on deps-core, so a silently blind detection cannot pass.
@@ -440,8 +449,8 @@ jobs:
           for entry in deps-lsp:deps-engine/test-util deps-engine:test-util deps-cli:test-util deps-mcp:test-util; do
             adapter=${entry%%:*}
             forwarded=${entry#*:}
-            tree=$(cargo tree -p "$adapter" -e no-dev --prefix none -f '{p} {f}')
-            ctl=$(cargo tree -p "$adapter" -e no-dev --prefix none -f '{p} {f}' --features "$forwarded")
+            tree=$(cargo tree --target all -p "$adapter" -e no-dev --prefix none -f '{p} {f}')
+            ctl=$(cargo tree --target all -p "$adapter" -e no-dev --prefix none -f '{p} {f}' --features "$forwarded")
             if ! has_test_util deps-core "$ctl"; then
               echo "::error::guard self-check failed for $adapter: forwarded test-util not detected on deps-core"
               exit 1
@@ -465,10 +474,10 @@ jobs:
         # the lens oracle test, #2192). The positive control uses deps-lsp, which always
         # links it, so `cargo tree` output drift or failure cannot silently pass the grep.
         run: |
-          lsp_ctl=$(cargo tree -p deps-lsp -e features,no-dev)
+          lsp_ctl=$(cargo tree --target all -p deps-lsp -e features,no-dev)
           grep -q 'tower-lsp-server' <<<"$lsp_ctl" || { echo "::error::guard self-check failed: tower-lsp-server not found in deps-lsp's own dependency tree"; exit 1; }
 
-          cli_tree=$(cargo tree -p deps-cli -e features,no-dev)
+          cli_tree=$(cargo tree --target all -p deps-cli -e features,no-dev)
           grep -q 'tower-lsp-server' <<<"$cli_tree" && { echo "::error::tower-lsp-server is reachable from deps-cli's non-dev dependency tree"; exit 1; }
 
           exit 0
@@ -495,7 +504,7 @@ jobs:
         # test-util guard above it was fixed, since a step failure skips the rest of the job).
         run: |
           adapters=(deps-cli deps-mcp)
-          tree=$(cargo tree -p deps-lsp -e no-dev)
+          tree=$(cargo tree --target all -p deps-lsp -e no-dev)
 
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$tree"; then
             echo "::error::guard self-check failed: deps-core not found in deps-lsp's own tree"
@@ -509,7 +518,7 @@ jobs:
             fi
           done
 
-          cli_tree=$(cargo tree -p deps-cli -e no-dev)
+          cli_tree=$(cargo tree --target all -p deps-cli -e no-dev)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$cli_tree"; then
             echo "::error::guard self-check failed: deps-core not found in deps-cli's own tree"
             exit 1
@@ -519,7 +528,7 @@ jobs:
             exit 1
           fi
 
-          mcp_tree=$(cargo tree -p deps-mcp -e no-dev)
+          mcp_tree=$(cargo tree --target all -p deps-mcp -e no-dev)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$mcp_tree"; then
             echo "::error::guard self-check failed: deps-core not found in deps-mcp's own tree"
             exit 1
@@ -553,7 +562,7 @@ jobs:
         # turning every iteration below into a no-op.
         run: |
           mapfile -t ecosystems < <(
-            cargo tree -p deps-engine -e no-dev --all-features --depth 1 \
+            cargo tree --target all -p deps-engine -e no-dev --all-features --depth 1 \
               | grep -oE '(^|[^A-Za-z0-9._-])deps-[a-z-]+ v[0-9]' \
               | grep -oE 'deps-[a-z-]+' \
               | grep -vE '^(deps-core|deps-engine)$' \
@@ -565,7 +574,7 @@ jobs:
             exit 1
           fi
 
-          lsp_tree=$(cargo tree -p deps-lsp -e no-dev --all-features --depth 1)
+          lsp_tree=$(cargo tree --target all -p deps-lsp -e no-dev --all-features --depth 1)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$lsp_tree"; then
             echo "::error::guard self-check failed: deps-core not found among deps-lsp's direct dependencies"
             exit 1
@@ -577,7 +586,7 @@ jobs:
             fi
           done
 
-          cli_tree=$(cargo tree -p deps-cli -e no-dev --all-features --depth 1)
+          cli_tree=$(cargo tree --target all -p deps-cli -e no-dev --all-features --depth 1)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$cli_tree"; then
             echo "::error::guard self-check failed: deps-core not found among deps-cli's direct dependencies"
             exit 1
@@ -589,7 +598,7 @@ jobs:
             fi
           done
 
-          mcp_tree=$(cargo tree -p deps-mcp -e no-dev --all-features --depth 1)
+          mcp_tree=$(cargo tree --target all -p deps-mcp -e no-dev --all-features --depth 1)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$mcp_tree"; then
             echo "::error::guard self-check failed: deps-core not found among deps-mcp's direct dependencies"
             exit 1
@@ -617,7 +626,7 @@ jobs:
         # this into a transitive check. Same boundary-anchored grep technique as the
         # other dependency-tree guards above.
         run: |
-          tree=$(cargo tree -p deps-engine -e no-dev --all-features --depth 1)
+          tree=$(cargo tree --target all -p deps-engine -e no-dev --all-features --depth 1)
           if ! grep -qE '(^|[^A-Za-z0-9._-])deps-core v[0-9]' <<<"$tree"; then
             echo "::error::guard self-check failed: deps-core not found among deps-engine's direct dependencies — cargo tree output format may have changed"
             exit 1
@@ -839,17 +848,42 @@ jobs:
           exclude: ${{ steps.baseline.outputs.exclude }}
           release-type: ${{ steps.baseline.outputs.release_type }}
 
+      # A crate added since the last release has no registry baseline, and one such crate fails
+      # the whole run (#2611). Only the index's 404 means "unpublished".
+      - name: Select unpublished crates
+        id: unpublished
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        run: |
+          meta=$(cargo metadata --no-deps --format-version 1)
+          names=$(jq -r '.packages[].name' <<< "$meta")
+          exclude=""
+          while IFS= read -r name; do
+            # Sparse index layout for names of four or more characters.
+            status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/${name}")
+            case "$status" in
+              200) ;;
+              404) exclude="${exclude:+${exclude},}${name}" ;;
+              *)
+                echo "::error::crates.io index answered ${status} for ${name}"
+                exit 1
+                ;;
+            esac
+          done <<< "$names"
+          echo "Excluded (not on crates.io): ${exclude:-none}"
+          echo "exclude=${exclude}" >> "$GITHUB_OUTPUT"
+
       # Build health only: `release-type: major` allows every break, so this fails solely when
       # the workspace no longer builds its rustdoc against the published release line.
       # `.cargo/config.toml` sets `global-min-publish-age`, which rejects a just-published
       # `=X.Y.Z` baseline; the baseline is a fixed release, so the age gate is lifted (#2123).
       - name: Check the published crates still build as a baseline
-        if: ${{ !cancelled() && github.event_name == 'schedule' }}
+        if: ${{ !cancelled() && steps.unpublished.outcome == 'success' }}
         env:
           CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239  # v2.9
         with:
           feature-group: all-features
+          exclude: ${{ steps.unpublished.outputs.exclude }}
           release-type: major
 
       - name: File or update tracking issue on scheduled failure

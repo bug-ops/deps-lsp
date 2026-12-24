@@ -1845,7 +1845,7 @@ fn pick_latest_matching(versions: Vec<NuGetVersion>, req: &str) -> Option<NuGetV
 
     let req = if req.is_empty() { "*" } else { req };
 
-    let matched = if req.contains('*') {
+    let matched = if crate::version::is_floating(req) {
         let strings: Vec<String> = versions.iter().map(|v| v.version.to_string()).collect();
         crate::version::resolve_float(&strings, req).map(|v| NuGetVersion {
             version: v.into(),
@@ -1897,7 +1897,7 @@ fn select_among<'a>(
             .enumerate()
     };
 
-    let matched = if req_str.contains('*') {
+    let matched = if crate::version::is_floating(req_str) {
         crate::version::parse_float(req_str).and_then(|float| {
             let candidates = strings().map(|(i, version)| (version, parsed_at(i, version)));
             crate::version::highest_float_match(candidates, &float)
@@ -2739,6 +2739,13 @@ mod tests {
     fn test_pick_latest_matching_exact_pin_not_rescued() {
         let versions = vec![v("2.0.0-beta2"), v("2.0.0-beta1")];
         assert!(pick_latest_matching(versions, "[9.9.9]").is_none());
+    }
+
+    #[test]
+    fn test_pick_latest_matching_major_star_is_a_floor() {
+        let versions = vec![v("13.0.3"), v("9.0.1")];
+        let matched = pick_latest_matching(versions, "1*");
+        assert_eq!(matched.unwrap().version, "13.0.3");
     }
 
     /// #365 end-to-end coverage (critic S2): exercises the real production
