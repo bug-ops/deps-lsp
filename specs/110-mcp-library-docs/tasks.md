@@ -40,7 +40,7 @@ related:
 
 ### Issue #2648
 
-- [ ] T013: the #2648 acceptance tests (`acceptance_library_docs_blocks*.rs`) pass as regression coverage of the sanitizer from PR #2679 (NFR-SEC-002)
+- [x] T013: the #2648 tests (`acceptance_library_docs_blocks*.rs`, unit tests in `sanitize.rs`) pass as regression coverage of the sanitizer from PR #2679 (NFR-SEC-002)
 
 Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
 
