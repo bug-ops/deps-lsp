@@ -1,6 +1,6 @@
 //! Protocol-agnostic hover type (issue #1277).
 //!
-//! [`Hover`](crate::hover::Hover) is the domain-level replacement for
+//! [`Hover`] is the domain-level replacement for
 //! `tower_lsp_server::ls_types::Hover` in [`crate::lsp_helpers::generate_hover`]'s and
 //! [`crate::ecosystem::ParsedManifest::generate_hover`]'s return value: `deps-lsp` only ever
 //! produces `HoverContents::Markup(MarkupKind::Markdown)`, so this type collapses that

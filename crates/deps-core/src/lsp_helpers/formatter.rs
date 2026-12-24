@@ -1685,13 +1685,10 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
             BoundedVersionReq::new(&relaxed)
                 .and_then(|bounded| formatter.compile_bounded_requirement(bounded))
         });
-    if admits(&*matcher) || relaxed.as_deref().is_some_and(admits) {
-        true
-    } else if matcher.matches(latest).is_none() {
-        formatter.version_satisfies_bounded_requirement(latest, requirement)
-    } else {
-        false
-    }
+    admits(&*matcher)
+        || relaxed.as_deref().is_some_and(admits)
+        || (matcher.matches(latest).is_none()
+            && formatter.version_satisfies_bounded_requirement(latest, requirement))
 }
 
 /// Requirement parsing, matching, and up-to-date status.
