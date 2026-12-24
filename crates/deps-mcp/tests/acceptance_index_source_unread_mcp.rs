@@ -133,3 +133,48 @@ fn check_manifest_lists_twenty_unread_sources_and_counts_the_rest() {
         "{found:?}"
     );
 }
+
+#[test]
+fn check_manifest_hides_an_include_written_outside_the_workspace() {
+    let (mock, tree) = (Mock::new(), Tree::new());
+    tree.write(
+        "ws/requirements.txt",
+        "-r ../outside/base.txt\nzzcorp==1.0.0\n",
+    );
+    tree.write(
+        "outside/base.txt",
+        "-r https://pins.internal.example/t0ken/pins.txt?sig=x\n",
+    );
+    let mut server = start(&mock, &tree.path.join("ws"), &[]);
+
+    let body = server.check_path("requirements.txt").ok();
+
+    assert_eq!(
+        body["coverage_notices"],
+        json!([unread("<outside workspace>")]),
+        "{body:#}"
+    );
+    for leak in ["pins.internal", "t0ken", "pins.txt", "sig=x"] {
+        assert!(!body.to_string().contains(leak), "{leak}: {body:#}");
+    }
+}
+
+/// An ancestor's Hatch configuration applies to `pyproject.toml` manifests.
+#[test]
+fn check_manifest_names_an_unparseable_ancestor_above_the_root() {
+    let (mock, tree) = (Mock::new(), Tree::new());
+    tree.write("pyproject.toml", "[[[\n");
+    tree.write(
+        "ws/pyproject.toml",
+        "[project]\nname = \"p\"\nversion = \"1\"\ndependencies = [\"zzcorp==1.0.0\"]\n",
+    );
+    let mut server = start(&mock, &tree.path.join("ws"), &[]);
+
+    let body = server.check_path("pyproject.toml").ok();
+
+    assert_eq!(
+        body["coverage_notices"],
+        json!([unread("<outside workspace>/pyproject.toml")]),
+        "{body:#}"
+    );
+}
