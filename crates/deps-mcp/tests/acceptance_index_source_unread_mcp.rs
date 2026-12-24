@@ -82,24 +82,29 @@ fn check_manifest_hides_credentials_of_an_include_url() {
 #[test]
 fn check_manifest_contains_the_paths_it_names() {
     let (mock, tree) = (Mock::new(), Tree::new());
-    let outside = tree.path.join("outside/missing.txt");
+    let outside = tree.path.join("outside/unreadable-outside.txt");
     tree.write(
         "ws/requirements.txt",
         &format!(
-            "-r missing-inside.txt\n-r {}\nzzcorp==1.0.0\n",
+            "-r unreadable-inside.txt\n-r {}\n-r missing.txt\nzzcorp==1.0.0\n",
             outside.display()
         ),
     );
+    // A directory exists but cannot be read as a requirements file.
+    for target in [tree.path.join("ws/unreadable-inside.txt"), outside] {
+        std::fs::create_dir_all(target).expect("directory target");
+    }
     let mut server = start(&mock, &tree.path.join("ws"), &[]);
 
     let body = server.check_path("requirements.txt").ok();
     let found = body["coverage_notices"].to_string();
 
-    assert!(found.contains("missing-inside.txt"), "{body:#}");
+    assert!(found.contains("unreadable-inside.txt"), "{body:#}");
     assert!(
-        found.contains("<outside workspace>/missing.txt"),
+        found.contains("<outside workspace>/unreadable-outside.txt"),
         "{body:#}"
     );
+    assert!(!found.contains("missing.txt"), "{body:#}");
     assert!(!found.contains(&*tree.path.to_string_lossy()), "{found}");
 }
 
