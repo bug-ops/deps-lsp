@@ -1,14 +1,13 @@
 //! The verdicts of [`RoutingOracle`](super::RoutingOracle) against fixture projects, homes and
 //! environments. Nothing of the machine running them is read.
 
-#[cfg(unix)]
 use std::assert_matches;
 use std::path::Path;
 use std::sync::Arc;
 
 use deps_core::config_trust::OperatorPath;
 use deps_core::net_policy::MapEnv;
-use deps_core::operator_routing::{OperatorRoute, OperatorRouting};
+use deps_core::operator_routing::{IndexReach, OperatorRoute, OperatorRouting};
 use deps_core::{EcosystemId, PackageName};
 use tempfile::TempDir;
 
@@ -43,6 +42,19 @@ impl Fixture {
         let path = self.home.path().join(relative);
         let value = path.to_str().unwrap().to_string();
         self.var(name, &value)
+    }
+
+    /// Sets `name` to the path of `relative` in the workspace.
+    fn var_at_workspace(self, name: &str, relative: &str) -> Self {
+        let path = self.workspace.path().join(relative);
+        let value = path.to_str().unwrap().to_string();
+        self.var(name, &value)
+    }
+
+    /// Writes `relative` in the workspace and sets `name` to its path.
+    fn var_in_workspace(self, name: &str, relative: &str, content: &str) -> Self {
+        self.file(relative, content)
+            .var_at_workspace(name, relative)
     }
 
     fn file(self, relative: &str, content: &str) -> Self {
@@ -311,7 +323,11 @@ fn user_configuration_routes_names_away() {
         ),
     ];
     for (ecosystem, name, file, content) in cases {
-        let fixture = Fixture::new().home_file(file, content);
+        let mut fixture = Fixture::new().home_file(file, content);
+        // Composer looks there only on a system that uses XDG.
+        if file.starts_with(".config/composer") {
+            fixture = fixture.var("XDG_SESSION_TYPE", "tty");
+        }
         assert!(fixture.private(ecosystem, name), "{ecosystem:?} {file}");
     }
 }
@@ -1696,6 +1712,103 @@ fn assert_index_unused(fixture: &Fixture) {
     );
 }
 
+fn uv_index(url: &str) -> String {
+    format!("index-url = \"{url}\"\n")
+}
+
+fn pdm_index(url: &str) -> String {
+    format!("[pypi]\nurl = \"{url}\"\n")
+}
+
+fn reaches_of(fixture: &Fixture) -> Vec<IndexReach> {
+    match operator_verdict(fixture, EcosystemId::Pypi, true) {
+        OperatorRoute::Index(index) => index.reaches().collect(),
+        OperatorRoute::Default | OperatorRoute::NotPublic(_) => Vec::new(),
+    }
+}
+
+/// #2641: the other tools' settings, the machine's files and those a variable names outside the
+/// project replace the index too, each for the manifests its tool reads.
+#[test]
+fn more_settings_replace_the_index() {
+    let pip_conf = user_index(MIRROR);
+    let uv = uv_index(MIRROR);
+    let uv_table = format!("[[index]]\nname = \"corp\"\nurl = \"{MIRROR}\"\ndefault = true\n");
+    let pdm = pdm_index(MIRROR);
+    let cases = [
+        (
+            Fixture::new().system_file("etc/pip.conf", &pip_conf),
+            IndexReach::Every,
+        ),
+        (
+            Fixture::new().system_file("etc/xdg/pip/pip.conf", &pip_conf),
+            IndexReach::Every,
+        ),
+        (
+            Fixture::new()
+                .home_file("custom/pip.conf", &pip_conf)
+                .var_in_home("PIP_CONFIG_FILE", "custom/pip.conf"),
+            IndexReach::Every,
+        ),
+        (
+            Fixture::new().system_file("etc/uv/uv.toml", &uv),
+            IndexReach::UvConfig,
+        ),
+        (
+            Fixture::new().home_file(".config/uv/uv.toml", &uv_table),
+            IndexReach::UvConfig,
+        ),
+        (
+            Fixture::new()
+                .home_file("custom/uv.toml", &uv)
+                .var_in_home("UV_CONFIG_FILE", "custom/uv.toml"),
+            IndexReach::UvConfig,
+        ),
+        (Fixture::new().var("PDM_PYPI_URL", MIRROR), IndexReach::Pdm),
+        (
+            Fixture::new().home_file(".config/pdm/config.toml", &pdm),
+            IndexReach::Pdm,
+        ),
+        (
+            Fixture::new().var("PIPENV_PYPI_MIRROR", MIRROR),
+            IndexReach::Pipenv,
+        ),
+    ];
+    for (fixture, reach) in cases {
+        assert_eq!(reaches_of(&fixture), [reach], "{:?}", fixture.env);
+    }
+
+    let agreeing = Fixture::new()
+        .var("PDM_PYPI_URL", MIRROR)
+        .var("PIPENV_PYPI_MIRROR", MIRROR);
+    assert_eq!(reaches_of(&agreeing), [IndexReach::Pdm, IndexReach::Pipenv]);
+}
+
+/// A file a variable names, reached through a symlink in the project, is the project's.
+#[cfg(unix)]
+#[test]
+fn a_named_file_behind_a_project_symlink_is_not_used() {
+    let fixture = Fixture::new().home_file("named.conf", &user_index(MIRROR));
+    let link = fixture.workspace.path().join("pip.conf");
+    std::os::unix::fs::symlink(fixture.home.path().join("named.conf"), &link).unwrap();
+    let fixture = fixture.var("PIP_CONFIG_FILE", link.to_str().unwrap());
+
+    assert_index_unused(&fixture);
+}
+
+/// Without a project directory a file a variable names cannot be told from a project's.
+#[test]
+fn a_named_file_is_not_used_for_unsaved_text() {
+    let fixture = Fixture::new()
+        .home_file("named.conf", &user_index(MIRROR))
+        .var_in_home("PIP_CONFIG_FILE", "named.conf");
+
+    assert_matches!(
+        operator_verdict(&fixture, EcosystemId::Pypi, false),
+        OperatorRoute::NotPublic(_)
+    );
+}
+
 /// #2631: anything beside one agreed replacement leaves the packages unresolved.
 #[test]
 fn any_other_setting_keeps_the_index_unused() {
@@ -1709,7 +1822,7 @@ fn any_other_setting_keeps_the_index_unused() {
         ),
         env().var("PIP_EXTRA_INDEX_URL", MIRROR),
         env().var("UV_INDEX", MIRROR),
-        env().var("PDM_PYPI_URL", MIRROR),
+        env().var("PDM_PYPI_URL", "https://other.corp.invalid/simple"),
         env().var("PIP_NO_INDEX", "1"),
         env().var("UV_FIND_LINKS", "/srv/wheels"),
         env().var("PIP_CONSTRAINT", "nowhere.txt"),
@@ -1718,7 +1831,20 @@ fn any_other_setting_keeps_the_index_unused() {
             "index-url = \"https://mirror.corp.invalid/simple\"",
         ),
         env().file(".venv/pip.conf", &conf),
-        env().system_file("etc/pip.conf", &conf),
+        env().system_file("ProgramData/pip/pip.ini", &conf),
+        env().system_file("etc/xdg/pdm/config.toml", &pdm_index(MIRROR)),
+        env().home_file(
+            ".config/pdm/config.toml",
+            "[pypi.corp]\nurl = \"https://mirror.corp.invalid/simple\"",
+        ),
+        env().home_file(
+            ".config/uv/uv.toml",
+            "index-url = \"https://mirror.corp.invalid/simple\"\nextra-index-url = []",
+        ),
+        env().home_file(
+            ".config/uv/uv.toml",
+            "[[index]]\nurl = \"https://mirror.corp.invalid/simple\"",
+        ),
         env().home_file(
             USER_PIP_CONF,
             "[install]\nindex-url = https://mirror.corp.invalid/simple",
@@ -1727,12 +1853,11 @@ fn any_other_setting_keeps_the_index_unused() {
             USER_PIP_CONF,
             "[global]\nextra-index-url = https://mirror.corp.invalid/simple",
         ),
+        Fixture::new().var_in_workspace("PIP_CONFIG_FILE", "ci/pip.conf", &conf),
+        Fixture::new().var_in_workspace("UV_CONFIG_FILE", "ci/uv.toml", &uv_index(MIRROR)),
         Fixture::new()
-            .home_file("named.conf", &conf)
-            .var_in_home("PIP_CONFIG_FILE", "named.conf"),
-        Fixture::new()
-            .home_file(USER_PIP_CONF, &conf)
-            .var_in_home("PIP_CONFIG_FILE", USER_PIP_CONF),
+            .file("ci/xdg/pip/pip.conf", &conf)
+            .var_at_workspace("XDG_CONFIG_HOME", "ci/xdg"),
         Fixture::new().var("PIP_PYPI_URL", MIRROR),
     ];
     for fixture in cases {
@@ -2791,4 +2916,287 @@ fn a_shared_manifest_elsewhere_takes_the_directory_of_each_project() {
     assert_eq!(private_by(packages, &pointed), (true, false));
     let public = [(app, PLAIN_PROPS), (packages, &*guarded)];
     assert_eq!(private_by(packages, &public), (false, false));
+}
+
+const GEMS: &str = "https://gems.corp.invalid";
+
+fn composer_config(repositories: &str) -> Fixture {
+    Fixture::new().home_file(
+        ".composer/config.json",
+        &format!("{{\"repositories\":{repositories}}}"),
+    )
+}
+
+fn maven_settings(mirrors: &str) -> Fixture {
+    Fixture::new().home_file(
+        ".m2/settings.xml",
+        &format!("<settings><mirrors>{mirrors}</mirrors></settings>"),
+    )
+}
+
+fn maven_mirror(of: &str, url: &str) -> String {
+    format!("<mirror><id>corp</id><mirrorOf>{of}</mirrorOf><url>{url}</url></mirror>")
+}
+
+/// #2640: one mirror or repository in the place of the default registry is queried.
+#[test]
+fn a_sole_replacement_is_the_index_of_its_ecosystem() {
+    let repository = format!("{{\"type\":\"composer\",\"url\":\"{GEMS}\"}}");
+    let redefined = format!("{{\"packagist.org\":{repository}}}");
+    let switched = format!("[{{\"packagist\":false}},{repository}]");
+    let bundle = format!("---\nBUNDLE_MIRROR__ALL: \"{GEMS}/\"\n");
+    let cases = [
+        (EcosystemId::Composer, composer_config(&redefined)),
+        (EcosystemId::Composer, composer_config(&switched)),
+        (
+            EcosystemId::Bundler,
+            Fixture::new().var("BUNDLE_MIRROR__ALL", GEMS),
+        ),
+        (
+            EcosystemId::Bundler,
+            Fixture::new().home_file(".bundle/config", &bundle),
+        ),
+        (EcosystemId::Maven, maven_settings(&maven_mirror("*", GEMS))),
+        (
+            EcosystemId::Maven,
+            Fixture::new().var("MAVEN_REPO_CENTRAL", GEMS),
+        ),
+    ];
+    for (ecosystem, fixture) in cases {
+        let route = operator_verdict(&fixture, ecosystem, true);
+        let OperatorRoute::Index(index) = route else {
+            panic!("{ecosystem:?} {:?}: {route:?}", fixture.env);
+        };
+        assert_eq!(index.expose_url(), GEMS, "{ecosystem:?}");
+    }
+}
+
+/// A mirror of Central alone moves only what Central serves.
+#[test]
+fn a_maven_mirror_says_how_much_it_stands_in_for() {
+    use deps_core::operator_routing::IndexReach;
+
+    let cases = [
+        (maven_settings(&maven_mirror("*", GEMS)), IndexReach::Every),
+        (
+            maven_settings(&maven_mirror("external:*", GEMS)),
+            IndexReach::Every,
+        ),
+        (
+            maven_settings(&maven_mirror("central", GEMS)),
+            IndexReach::CentralRepository,
+        ),
+        (
+            Fixture::new().var("MAVEN_REPO_CENTRAL", GEMS),
+            IndexReach::CentralRepository,
+        ),
+    ];
+    for (fixture, reach) in cases {
+        let route = operator_verdict(&fixture, EcosystemId::Maven, true);
+        let OperatorRoute::Index(index) = route else {
+            panic!("{:?}: {route:?}", fixture.env);
+        };
+        assert_eq!(index.reaches().collect::<Vec<_>>(), [reach]);
+    }
+}
+
+/// A `MAVEN_REPO_CENTRAL` that is not text may name any address, so no other mirror is used.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_central_variable_leaves_no_mirror() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut fixture = maven_settings(&maven_mirror("*", GEMS));
+    fixture.env = fixture.env.with_os_var(
+        "MAVEN_REPO_CENTRAL",
+        std::ffi::OsString::from_vec(vec![0xff]),
+    );
+
+    let route = operator_verdict(&fixture, EcosystemId::Maven, true);
+
+    assert_matches!(route, OperatorRoute::NotPublic(_));
+}
+
+/// A machine-wide file found through a relative path counts, but its index is not used.
+#[test]
+fn a_machine_file_at_a_relative_path_names_no_usable_index() {
+    let relative = tempfile::tempdir_in(".").unwrap();
+    let name = std::path::PathBuf::from(relative.path().file_name().unwrap());
+    write(
+        &relative.path().join("etc/pip.conf"),
+        &user_index("https://mirror.corp.invalid/simple"),
+    );
+    let fixture = Fixture::new();
+    let config = OperatorConfig::new(None, Arc::new(fixture.env)).with_system_root(name);
+
+    let route = config.judge(EcosystemId::Pypi, None);
+
+    assert_matches!(route, OperatorRoute::NotPublic(_));
+}
+
+/// A machine-wide default index does not stand where pip or uv never uses it.
+#[test]
+fn a_public_default_of_higher_precedence_cancels_the_machine_index() {
+    const MIRROR: &str = "https://mirror.corp.invalid/simple";
+    const PUBLIC: &str = "https://pypi.org/simple";
+    let user_pip = if cfg!(windows) {
+        "pip/pip.ini"
+    } else {
+        ".pip/pip.conf"
+    };
+    let uv_default = format!("[[index]]\nurl = \"{MIRROR}\"\ndefault = true\n");
+    let pip_machine = || Fixture::new().system_file("etc/pip.conf", &user_index(MIRROR));
+    let uv_machine = || Fixture::new().system_file("etc/uv/uv.toml", &uv_default);
+    let public = [
+        pip_machine().var("PIP_INDEX_URL", PUBLIC),
+        pip_machine().home_file(user_pip, &user_index(PUBLIC)),
+        Fixture::new()
+            .home_file(user_pip, &user_index(MIRROR))
+            .var("PIP_INDEX_URL", PUBLIC),
+        uv_machine().var("UV_DEFAULT_INDEX", PUBLIC),
+        uv_machine().var("UV_INDEX_URL", PUBLIC),
+    ];
+    for fixture in public {
+        let route = operator_verdict(&fixture, EcosystemId::Pypi, true);
+        assert_eq!(route, OperatorRoute::Default, "{:?}", fixture.env);
+    }
+
+    let beside = format!("{}extra-index-url = {MIRROR}\n", user_index(MIRROR));
+    let command = format!("{}[install]\nindex-url = {MIRROR}\n", user_index(MIRROR));
+    let still_moved = [
+        Fixture::new()
+            .system_file("etc/pip.conf", &beside)
+            .var("PIP_INDEX_URL", PUBLIC),
+        Fixture::new()
+            .system_file("etc/pip.conf", &command)
+            .home_file(user_pip, &user_index(PUBLIC)),
+        pip_machine().file(".venv/pip.conf", &user_index(PUBLIC)),
+        uv_machine().file("uv.toml", &format!("index-url = \"{PUBLIC}\"\n")),
+        pip_machine().var("UV_DEFAULT_INDEX", PUBLIC),
+    ];
+    for fixture in still_moved {
+        let route = operator_verdict(&fixture, EcosystemId::Pypi, true);
+        assert_ne!(route, OperatorRoute::Default, "{:?}", fixture.env);
+    }
+}
+
+/// Composer reads one global home only, so settings in another directory move nothing.
+#[test]
+fn composer_settings_count_only_in_the_home_composer_takes() {
+    let settings = format!(
+        "{{\"repositories\":{{\"packagist.org\":{{\"type\":\"composer\",\"url\":\"{GEMS}\"}}}}}}"
+    );
+    let dot = ".composer/config.json";
+    let xdg = ".config/composer/config.json";
+    let verdict = |fixture: &Fixture| operator_verdict(fixture, EcosystemId::Composer, true);
+    let with_xdg = |fixture: Fixture| fixture.var("XDG_SESSION_TYPE", "tty");
+
+    let ignored = [
+        Fixture::new().home_file(xdg, &settings),
+        Fixture::new()
+            .home_file(xdg, &settings)
+            .home_file(dot, "{}"),
+        with_xdg(
+            Fixture::new()
+                .home_file(dot, &settings)
+                .home_file(xdg, "{}"),
+        ),
+        // `COMPOSER_HOME` replaces the defaults.
+        Fixture::new()
+            .home_file(dot, &settings)
+            .var_in_home("COMPOSER_HOME", "composer-home"),
+    ];
+    for fixture in ignored {
+        assert_eq!(
+            verdict(&fixture),
+            OperatorRoute::Default,
+            "{:?}",
+            fixture.env
+        );
+    }
+
+    let taken = [
+        with_xdg(Fixture::new().home_file(xdg, &settings)),
+        with_xdg(Fixture::new().home_file(dot, &settings)),
+        Fixture::new()
+            .system_file("etc/xdg/unused", "")
+            .home_file(xdg, &settings)
+            .home_file(dot, "{}"),
+    ];
+    for fixture in taken {
+        let route = verdict(&fixture);
+        assert_matches!(route, OperatorRoute::Index(_), "{:?}", fixture.env);
+    }
+}
+
+/// Anything short of one agreed replacement leaves the packages unresolved.
+#[test]
+fn anything_but_a_sole_replacement_keeps_packages_unresolved() {
+    let repository = format!("{{\"type\":\"composer\",\"url\":\"{GEMS}\"}}");
+    let other = "https://other.corp.invalid";
+    let mirrored = || Fixture::new().var("BUNDLE_MIRROR__ALL", GEMS);
+    let central = maven_mirror("central", GEMS);
+    let cases = [
+        // Packagist is still asked.
+        (
+            EcosystemId::Composer,
+            composer_config(&format!("[{repository}]")),
+        ),
+        (
+            EcosystemId::Composer,
+            composer_config("{\"packagist.org\":false}"),
+        ),
+        (
+            EcosystemId::Bundler,
+            mirrored().var("BUNDLE_MIRROR__ALL__FALLBACK_TIMEOUT", "3"),
+        ),
+        (
+            EcosystemId::Bundler,
+            mirrored().var("BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/", other),
+        ),
+        (
+            EcosystemId::Bundler,
+            Fixture::new().file(
+                ".bundle/config",
+                &format!("BUNDLE_MIRROR__ALL: \"{GEMS}\"\n"),
+            ),
+        ),
+        (
+            EcosystemId::Bundler,
+            Fixture::new().var_in_workspace(
+                "BUNDLE_USER_CONFIG",
+                "bundle",
+                &format!("BUNDLE_MIRROR__ALL: \"{GEMS}\"\n"),
+            ),
+        ),
+        (
+            EcosystemId::Maven,
+            maven_settings(&maven_mirror("*,!corp", GEMS)),
+        ),
+        (
+            EcosystemId::Maven,
+            maven_settings(&format!("{central}{}", maven_mirror("*", other))),
+        ),
+        (
+            EcosystemId::Maven,
+            maven_settings(&central).var("MAVEN_REPO_CENTRAL", other),
+        ),
+        (
+            EcosystemId::Maven,
+            maven_settings(&central).file(".mvn/maven.config", "-s ci.xml"),
+        ),
+        (
+            EcosystemId::Maven,
+            Fixture::new().var("MAVEN_REPO_CENTRAL", "http://mirror.corp.invalid"),
+        ),
+    ];
+    for (ecosystem, fixture) in cases {
+        let route = operator_verdict(&fixture, ecosystem, true);
+        assert_matches!(
+            route,
+            OperatorRoute::NotPublic(_),
+            "{ecosystem:?} {:?}",
+            fixture.env
+        );
+    }
 }

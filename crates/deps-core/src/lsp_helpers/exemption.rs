@@ -228,6 +228,43 @@ impl WorkspaceRoots {
         Self { roots: kept }
     }
 
+    /// Whether no root is left to judge containment by.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// Whether `path` belongs to a root: its target does, or it is reached through an entry
+    /// that sits in one. `false` when there is no root, so check [`Self::is_empty`] first where
+    /// that must not read as "outside".
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::exemption::WorkspaceRoots;
+    ///
+    /// let workspace = tempfile::tempdir().unwrap();
+    /// let elsewhere = tempfile::tempdir().unwrap();
+    /// let roots = WorkspaceRoots::new([workspace.path().to_path_buf()], None);
+    /// assert!(roots.contains(&workspace.path().join("pip.conf")));
+    /// assert!(!roots.contains(&elsewhere.path().join("pip.conf")));
+    /// ```
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        self.containing(path).is_some()
+    }
+
+    /// The canonical target of `path`, and every entry it is reached through: a symlink
+    /// committed at any level lives in the workspace but resolves outside it.
+    fn containing(&self, path: &Path) -> Option<&Path> {
+        let target = std::fs::canonicalize(path).ok();
+        let entries = path.ancestors().filter_map(|entry| {
+            let parent = std::fs::canonicalize(entry.parent()?).ok()?;
+            Some(parent.join(entry.file_name()?))
+        });
+        self.containing_any(&target.into_iter().chain(entries).collect::<Vec<_>>())
+    }
+
     fn containing_any(&self, paths: &[PathBuf]) -> Option<&Path> {
         self.roots
             .iter()
@@ -264,17 +301,7 @@ impl ExemptionFile {
                 });
             }
         };
-        // The canonical file alone is not enough: a committed symlink at the file or at
-        // `deps-lsp/` lives in the workspace but resolves outside it, so the canonical config
-        // directory and the canonical parent plus the file name are checked as well.
-        let mut checked = vec![resolved.clone()];
-        checked.extend(std::fs::canonicalize(config_dir.as_path()).ok());
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-            && let Ok(parent) = std::fs::canonicalize(parent)
-        {
-            checked.push(parent.join(name));
-        }
-        match roots.containing_any(&checked) {
+        match roots.containing(&path) {
             Some(root) => UserConfigLookup::InsideWorkspace {
                 root: root.to_path_buf(),
             },

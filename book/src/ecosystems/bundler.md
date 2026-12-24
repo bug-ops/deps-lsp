@@ -85,6 +85,26 @@ dependencies instead of silently querying the wrong ones. `suppress_package_url`
 non-`Registry` source, since rendering it would falsely imply the gem is
 published there.
 
+## Your Own Mirror
+
+If Bundler is configured to use a mirror for rubygems.org, `deps-cli` and `deps-lsp` ask the mirror:
+
+```bash
+BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/=https://gems.corp.example deps-cli check Gemfile
+```
+
+The mirror may be for `https://rubygems.org` or `all`, set by a `BUNDLE_MIRROR__*` variable or your
+own Bundler configuration (`~/.bundle/config`, or the one `BUNDLE_USER_HOME` or
+`BUNDLE_USER_CONFIG` names outside the project). It is queried anonymously over `https`, under the
+[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+
+- A `FALLBACK_TIMEOUT` also lets Bundler use rubygems.org, so the packages stay unchecked.
+- The mirror is asked through the compact index (`/info/<gem>`). A gem it answers 404 for is
+  reported as not checked (`the configured index has no entry for this package, so it was not
+  checked`), not as unknown.
+- A mirror that redirects to rubygems.org gives no data.
+- A mirror set in the project's `.bundle/config` is not queried.
+
 ## Legacy Hash-Rocket Option Syntax (issues #987, #988, #990)
 
 Ruby's older `:key => value` option syntax is now recognized everywhere the

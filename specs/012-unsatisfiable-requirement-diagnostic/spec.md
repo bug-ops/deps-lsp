@@ -141,6 +141,7 @@ THEN the diagnostic SHALL be present for all, with equivalent severity and messa
 | FR-007 | THE SYSTEM SHALL produce equivalent unsatisfiable-requirement detection across all 11 supported ecosystem crates (`deps-cargo`, `deps-npm`, `deps-pypi`, `deps-go`, `deps-bundler`, `deps-dart`, `deps-maven`, `deps-composer`, `deps-gradle`, `deps-swift`, `deps-nuget`), per the cross-ecosystem-consistency rule | must |
 | FR-008 | WHEN a manifest is edited (requirement text changes) the next textDocument/diagnostic request SHALL reflect the new unsatisfiable state — no stale caching of "this requirement is unsatisfiable" across requirement changes | must |
 | FR-009 | [NEEDS CLARIFICATION: prerelease handling] WHEN a requirement matches zero stable versions but does match one or more pre-release versions, THE SYSTEM SHALL either: (A) emit an unsatisfiable diagnostic anyway (pre-releases don't count as satisfying), or (B) emit a distinct diagnostic ("matches only pre-release versions; latest stable is X"), or (C) suppress the diagnostic and rely on a separate prerelease-awareness feature. The choice determines whether prerelease-only matches are treated as unsatisfiable or a separate state. | depends-on-design |
+| FR-010 | THE SYSTEM SHALL NOT report as unsatisfiable a requirement whose syntax the ecosystem does not positively recognise, nor offer a quickfix that would write such text (#2656) | must |
 
 ## 4. Non-Functional Requirements
 

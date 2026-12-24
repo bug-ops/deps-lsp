@@ -114,6 +114,7 @@ pub mod ecosystem;
 pub mod error;
 /// Version formatting and comparison for PyPI (PEP 440 specifiers).
 pub mod formatter;
+mod hatch;
 pub mod lockfile;
 pub mod name;
 mod native;

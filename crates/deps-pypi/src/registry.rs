@@ -14,11 +14,10 @@ use crate::requirement::parse_requirement;
 use crate::simple_html::{self, SimpleFormat};
 use crate::types::{Pep792Status, PypiPackage, PypiVersion};
 use dashmap::DashMap;
-use deps_core::cache::RequestAuth;
-use deps_core::net_policy::{RegistryAccessPolicy, RegistryTrust, TrustedPrefix};
+use deps_core::net_policy::{RegistryAccessPolicy, RegistryTrust};
+use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorEndpoint};
 use deps_core::operator_routing::{IndexReporter, OperatorIndex};
 use deps_core::parser::DependencySource;
-use deps_core::redact::with_hidden_url_paths;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
 use deps_core::{
@@ -67,17 +66,6 @@ const ALTERNATE_SIMPLE_API_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, 
 /// Display name for PyPI used in not-found and API-response error messages.
 pub const REGISTRY: &str = "PyPI";
 
-/// The name errors give an index other than pypi.org: it does not say where that index is.
-const CONFIGURED_INDEX: &str = "the configured package index";
-
-/// The index the operator's settings put in the place of pypi.org (#2631).
-#[derive(Debug, Clone)]
-struct OperatorHop {
-    /// The index's origin: no redirect leaves it.
-    origin: TrustedPrefix,
-    reporter: IndexReporter,
-}
-
 /// Which transport a [`PypiRegistry`] instance fetches through (spec FR-008).
 #[derive(Debug, Clone)]
 enum PypiRegistryTier {
@@ -90,7 +78,7 @@ enum PypiRegistryTier {
     /// `deps-npm`'s identical `WorkspaceDeclared` routing).
     WorkspaceDeclared,
     /// The operator's own index: baseline egress, confined to its origin, anonymous.
-    OperatorDeclared(OperatorHop),
+    OperatorDeclared(OperatorEndpoint),
 }
 
 impl PypiRegistryTier {
@@ -454,8 +442,7 @@ impl PypiRegistry {
             .classify::<PypiIndexKind>(index.expose_url(), &setting, policy)
             .ok()
             .filter(|declared| declared.trust() == RegistryTrust::Trusted)?;
-        // ASSUMPTION: "origin-confined" lets a mirror redirect anywhere on its own origin.
-        let origin = url::Url::parse(declared.as_str()).ok()?.join("/").ok()?;
+        let endpoint = OperatorEndpoint::new(index, reporter)?;
         let key = deps_core::hash_routing_key(
             "pypi-operator",
             [setting.as_str(), declared.as_str()].into_iter(),
@@ -468,10 +455,7 @@ impl PypiRegistry {
             || {
                 let mut client =
                     Self::with_base(Arc::clone(&root.cache), declared.url(), Vec::new());
-                client.tier = PypiRegistryTier::OperatorDeclared(OperatorHop {
-                    origin: TrustedPrefix::from_url(origin),
-                    reporter,
-                });
+                client.tier = PypiRegistryTier::OperatorDeclared(endpoint);
                 Arc::new(client)
             },
         );
@@ -621,20 +605,17 @@ impl PypiRegistry {
             return Err(DepsError::not_found_locally(name, self.tier.label()));
         }
         let url = simple_api_url(&self.simple_base, &normalized);
-        let PypiRegistryTier::OperatorDeclared(hop) = &self.tier else {
+        let PypiRegistryTier::OperatorDeclared(endpoint) = &self.tier else {
             return self.fetch_catalog(name, &url).await;
         };
-        let lookup = hop.reporter.lookup(deadline);
-        // The operator's URL path may hold a token, so no log or error names more than its origin.
-        let catalog = with_hidden_url_paths(async { self.fetch_catalog(name, &url).await }).await;
-        match &catalog {
-            Ok(found) if !found.versions.is_empty() || found.quarantine.is_some() => {
-                lookup.answered();
-            }
-            Ok(_) => lookup.empty(),
-            Err(error) => lookup.failed(error),
-        }
-        catalog
+        endpoint
+            .observe(
+                deadline,
+                |found: &ParsedSimpleApi| !found.versions.is_empty() || found.quarantine.is_some(),
+                // Boxed: `observe` would otherwise hold the large future twice.
+                Box::pin(self.fetch_catalog(name, &url)),
+            )
+            .await
     }
 
     /// Fetches and parses the project page at `url` through this tier's transport.
@@ -650,14 +631,9 @@ impl PypiRegistry {
                     .get_cached_workspace_with_headers(url, &headers)
                     .await
             }
-            PypiRegistryTier::OperatorDeclared(hop) => {
-                self.cache
-                    .get_cached_trusted_origin(
-                        url,
-                        &hop.origin,
-                        RequestAuth::ANONYMOUS,
-                        Some(ALTERNATE_SIMPLE_API_ACCEPT),
-                    )
+            PypiRegistryTier::OperatorDeclared(endpoint) => {
+                endpoint
+                    .get(&self.cache, url, Some(ALTERNATE_SIMPLE_API_ACCEPT))
                     .await
             }
         }

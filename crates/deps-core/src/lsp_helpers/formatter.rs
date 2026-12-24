@@ -2972,6 +2972,23 @@ pub trait OsvNaming: SourcePolicy + Send + Sync {
         ConcreteVersion::new(version.as_str())
     }
 
+    /// The release to write instead of the advisory's fix `target`, for an ecosystem that
+    /// publishes several builds of one version (Maven's `-jre` and `-android`).
+    ///
+    /// `declared` is the requirement the dependency declares. A returned release comes from
+    /// `candidates`, and is verified against the advisories like any other fix target.
+    ///
+    /// Default: `None`, which keeps `target`.
+    fn preferred_fix_build<'v>(
+        &self,
+        target: &str,
+        declared: Option<&VersionReq>,
+        candidates: &crate::edit::FixCandidates<'v>,
+    ) -> Option<&'v ConcreteVersion> {
+        let _ = (target, declared, candidates);
+        None
+    }
+
     /// Rewrites a native-ecosystem version string into the spelling OSV.dev's
     /// SEMVER range matching expects.
     ///

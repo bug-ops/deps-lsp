@@ -352,12 +352,17 @@ pub fn detect_completion_context(
         // The name range of a version-elsewhere declaration may only anchor findings, so it is
         // completed only where it holds the name itself.
         if crate::lsp_helpers::position_in_range(position.into(), dep.name_range())
-            && (dep.rewrite_restriction() != Some(crate::RewriteRestriction::VersionElsewhere)
-                || crate::lsp_helpers::slice_for_range(
-                    content,
-                    &crate::lsp_helpers::LineOffsetTable::new(content),
-                    dep.name_range(),
-                ) == dep.name().as_str())
+            && (!matches!(
+                dep.rewrite_restriction(),
+                Some(
+                    crate::RewriteRestriction::VersionElsewhere
+                        | crate::RewriteRestriction::CentralVersion
+                )
+            ) || crate::lsp_helpers::slice_for_range(
+                content,
+                &crate::lsp_helpers::LineOffsetTable::new(content),
+                dep.name_range(),
+            ) == dep.name().as_str())
         {
             let prefix = extract_prefix(content, position, name_range);
             return CompletionContext::PackageName {

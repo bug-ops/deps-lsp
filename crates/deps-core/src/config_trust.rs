@@ -83,6 +83,18 @@ pub enum OperatorEnvVar {
     NpmConfigPrefix,
     /// `PREFIX`: the default global prefix npm reads, in exactly this spelling.
     Prefix,
+    /// `PIP_CONFIG_FILE`: one more configuration file pip reads.
+    PipConfigFile,
+    /// `UV_CONFIG_FILE`: the configuration file uv reads.
+    UvConfigFile,
+    /// `LOCALAPPDATA`: the local profile directory on Windows.
+    LocalAppData,
+    /// `COMPOSER_HOME`: the directory holding Composer's global `config.json`.
+    ComposerHome,
+    /// `BUNDLE_USER_HOME`: the directory holding Bundler's user configuration.
+    BundleUserHome,
+    /// `BUNDLE_USER_CONFIG`: Bundler's user configuration file.
+    BundleUserConfig,
 }
 
 impl OperatorEnvVar {
@@ -105,6 +117,77 @@ impl OperatorEnvVar {
             Self::NpmConfigGlobalconfig => "NPM_CONFIG_GLOBALCONFIG",
             Self::NpmConfigPrefix => "NPM_CONFIG_PREFIX",
             Self::Prefix => "PREFIX",
+            Self::PipConfigFile => "PIP_CONFIG_FILE",
+            Self::UvConfigFile => "UV_CONFIG_FILE",
+            Self::LocalAppData => "LOCALAPPDATA",
+            Self::ComposerHome => "COMPOSER_HOME",
+            Self::BundleUserHome => "BUNDLE_USER_HOME",
+            Self::BundleUserConfig => "BUNDLE_USER_CONFIG",
+        }
+    }
+}
+
+/// The root the machine-wide configuration files sit under: `/`, or a fixture directory in
+/// tests. It cannot be built from any other path.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::config_trust::{MachineFile, OperatorPath, SystemRoot};
+/// use std::path::Path;
+///
+/// let file = OperatorPath::machine(&SystemRoot::host(), MachineFile::PipConf);
+/// assert_eq!(file.as_path(), Path::new("/etc/pip.conf"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemRoot(PathBuf);
+
+impl SystemRoot {
+    /// The root of the machine the process runs on.
+    #[must_use]
+    pub fn host() -> Self {
+        Self(PathBuf::from("/"))
+    }
+
+    /// `relative` under this root, for files that are read but never trusted with an index.
+    #[must_use]
+    pub fn join(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+
+    /// A fixture directory in the place of `/`, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+    #[must_use]
+    pub fn for_test(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+}
+
+/// The machine-wide configuration files whose content is the operator's: a closed set of fixed
+/// places only an administrator writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MachineFile {
+    /// `/etc/pip.conf`.
+    PipConf,
+    /// `/etc/xdg/pip/pip.conf`.
+    XdgPipConf,
+    /// `/Library/Application Support/pip/pip.conf`.
+    LibraryPipConf,
+    /// `/etc/uv/uv.toml`.
+    UvToml,
+    /// `/etc/maven/settings.xml`.
+    MavenSettings,
+}
+
+impl MachineFile {
+    const fn relative(self) -> &'static str {
+        match self {
+            Self::PipConf => "etc/pip.conf",
+            Self::XdgPipConf => "etc/xdg/pip/pip.conf",
+            Self::LibraryPipConf => "Library/Application Support/pip/pip.conf",
+            Self::UvToml => "etc/uv/uv.toml",
+            Self::MavenSettings => "etc/maven/settings.xml",
         }
     }
 }
@@ -151,6 +234,12 @@ impl OperatorPath {
     #[must_use]
     pub fn home() -> Option<Self> {
         crate::UserHome::current().map(|home| Self(home.path().to_path_buf()))
+    }
+
+    /// The machine-wide `file` under `root`.
+    #[must_use]
+    pub fn machine(root: &SystemRoot, file: MachineFile) -> Self {
+        Self(root.join(file.relative()))
     }
 
     /// The path named by `var` in `source`; see [`EnvPath`].

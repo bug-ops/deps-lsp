@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#MISE description="Fetch the lean-verify gate scripts of bug-ops/pjs into .local/formal-gate"
+set -euo pipefail
+# Commit of bug-ops/pjs (must be on its main) that provides the gate scripts.
+rev=85e7fd7373eea1893a5b9c1e973178058af06782
+
+dir="$MISE_PROJECT_ROOT/.local/formal-gate"
+rm -rf "$dir"
+mkdir -p "$dir"
+cd "$dir"
+git init -q
+git remote add origin https://github.com/bug-ops/pjs
+git fetch -q --filter=blob:none origin main
+if ! git merge-base --is-ancestor "$rev" FETCH_HEAD; then
+  echo "gate rev $rev is not on bug-ops/pjs main" >&2
+  exit 1
+fi
+git fetch -q --depth 1 origin "$rev"
+git checkout -q FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$rev"

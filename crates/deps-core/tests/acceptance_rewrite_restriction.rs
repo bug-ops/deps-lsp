@@ -20,6 +20,7 @@ fn rewrite_restriction_predicates_for_every_variant() {
         (RewriteRestriction::HashPinned, (true, true, true)),
         (RewriteRestriction::InlineAlias, (true, true, true)),
         (RewriteRestriction::VersionElsewhere, (true, true, true)),
+        (RewriteRestriction::CentralVersion, (true, true, false)),
     ] {
         assert_eq!(
             (

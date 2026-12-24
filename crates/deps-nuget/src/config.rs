@@ -1281,13 +1281,12 @@ struct RawNuGetConfigFile {
     /// `<clear/>` of the same file drops.
     fallback_folders: Vec<String>,
     sources_cleared: bool,
+    /// `<packageSources><add .../></packageSources>` entries that no later `<clear/>` of the
+    /// same file drops.
     sources: Vec<RawSourceAdd>,
     /// Raw keys named by `<packageSources><remove key="..."/></packageSources>` (S4,
-    /// impl-critic) — applied after this file's own `<add>`s during accumulation, per-file,
-    /// the same "clear/add/remove processed as one file-level batch, not in strict document
-    /// order" approximation `sources_cleared` already makes for `<clear/>` (real configs
-    /// overwhelmingly put `<clear/>` first and `<remove>` after any local `<add>`, so this
-    /// matches the common case exactly).
+    /// impl-critic) that no later `<clear/>` of the same file drops. Applied after all of
+    /// `sources` during accumulation, so a `<remove>` also wins over a later `<add>` of its key.
     removed: Vec<String>,
     /// `(key, value)` from `<disabledPackageSources><add key=".." value=".."/></...>`.
     disabled: Vec<(String, String)>,
@@ -1382,7 +1381,11 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                 }
 
                 match (section, local.as_str()) {
-                    (Some(ConfigSection::Sources), "clear") => out.sources_cleared = true,
+                    (Some(ConfigSection::Sources), "clear") => {
+                        out.sources_cleared = true;
+                        out.sources.clear();
+                        out.removed.clear();
+                    }
                     (Some(ConfigSection::FallbackFolders), "clear") => {
                         out.fallback_cleared = true;
                         out.fallback_folders.clear();
@@ -4796,6 +4799,59 @@ mod tests {
             "matching-URL repo entry must receive the user-profile credential"
         );
         assert_eq!(chains[0].hops[0].slot.as_deref(), Some("corpfeed"));
+    }
+
+    /// #2659: `<clear/>` drops what the same file declared above it, not what follows.
+    #[test]
+    fn clear_drops_the_adds_and_removes_above_it() {
+        let raw = parse_nuget_config_raw(
+            r#"<configuration><packageSources>
+                <add key="a" value="https://a.example/v3/index.json" />
+                <remove key="b" />
+                <clear />
+                <add key="c" value="https://c.example/v3/index.json" />
+                <remove key="d" />
+            </packageSources></configuration>"#,
+        );
+        assert!(raw.sources_cleared);
+        assert_eq!(
+            raw.sources.iter().map(|add| &add.key).collect::<Vec<_>>(),
+            ["c"]
+        );
+        assert_eq!(raw.removed, ["d"]);
+    }
+
+    /// #2659: a user-profile source cleared by its own file no longer anchors a credential.
+    #[test]
+    fn clear_drops_the_user_profile_source_a_credential_binds_to() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let user_profile = write_user_profile(
+            root.path(),
+            &CORP_CRED_USER_PROFILE.replace("</packageSources>", "<clear /></packageSources>"),
+        );
+        write_config(
+            &repo,
+            r#"<configuration><packageSources>
+                <add key="CorpFeed" value="https://corp.example/v3/index.json" />
+            </packageSources></configuration>"#,
+        );
+        let config = resolve_ctx(
+            &repo,
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            Some(&user_profile),
+            UserProfileSources::Disabled,
+        );
+
+        assert!(
+            config
+                .resolved_chains()
+                .iter()
+                .flat_map(|chain| &chain.hops)
+                .all(|hop| hop.auth.is_none())
+        );
     }
 
     /// #2475: a user-profile file that the ancestor walk also reaches stays in the user tier,

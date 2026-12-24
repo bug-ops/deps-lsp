@@ -44,7 +44,8 @@ impl BundlerEcosystem {
     }
 
     /// Keeps packages the operator's settings reroute away from the public registry: parsed
-    /// registry dependencies become unresolved when `routes` says so (#2614).
+    /// registry dependencies move to the mirror of rubygems.org, or become unresolved, when
+    /// `routes` says so (#2614, #2640).
     #[must_use]
     pub fn with_operator_routing(
         mut self,
@@ -118,10 +119,11 @@ impl TypedEcosystem for BundlerEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<BundlerParseResult>> {
         Box::pin(async move {
             let mut result = crate::parser::parse_gemfile(content, uri)?;
-            self.operator_routes.apply(
+            self.operator_routes.apply_with_index(
                 deps_core::EcosystemId::Bundler,
                 uri,
                 result.dependencies.iter_mut().map(|dep| &mut dep.source),
+                |index, reporter| self.registry.register_operator_index(index, reporter),
             );
             Ok(result)
         })

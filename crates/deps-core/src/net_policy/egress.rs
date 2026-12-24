@@ -273,6 +273,13 @@ impl MapEnv {
         self
     }
 
+    /// Sets variable `name` to a value that need not be Unicode.
+    #[must_use]
+    pub fn with_os_var(mut self, name: &str, value: OsString) -> Self {
+        self.vars.insert(name.to_string(), value);
+        self
+    }
+
     /// Sets the system proxy.
     #[must_use]
     pub fn with_proxy(mut self, proxy: SystemProxy) -> Self {

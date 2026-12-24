@@ -478,7 +478,11 @@ impl DiagnosticMessages for BundlerFormatter {}
 
 impl DiagnosticPolicy for BundlerFormatter {}
 
-impl SourcePolicy for BundlerFormatter {}
+impl SourcePolicy for BundlerFormatter {
+    fn resolves_alternate_registry(&self) -> bool {
+        true
+    }
+}
 
 impl OsvNaming for BundlerFormatter {}
 

@@ -33,9 +33,13 @@ use std::collections::HashMap;
 /// assert!(FixTargetRegistry::default().get(&vuln_key("pkg")).is_none());
 /// ```
 #[derive(Debug, Clone, Default)]
-pub struct FixTargetRegistry(
-    HashMap<deps_core::osv::VulnKey, deps_core::lsp_helpers::PackageVersions>,
-);
+pub struct FixTargetRegistry(HashMap<deps_core::osv::VulnKey, FixTargetEntry>);
+
+#[derive(Debug, Clone)]
+struct FixTargetEntry {
+    versions: deps_core::lsp_helpers::PackageVersions,
+    declared: Option<deps_core::VersionReq>,
+}
 
 impl FixTargetRegistry {
     /// The registry version data snapshotted for `key`, if any.
@@ -44,7 +48,12 @@ impl FixTargetRegistry {
         &self,
         key: &deps_core::osv::VulnKey,
     ) -> Option<&deps_core::lsp_helpers::PackageVersions> {
-        self.0.get(key)
+        self.0.get(key).map(|entry| &entry.versions)
+    }
+
+    /// The requirement the dependency filed under `key` declares.
+    fn declared(&self, key: &deps_core::osv::VulnKey) -> Option<&deps_core::VersionReq> {
+        self.0.get(key)?.declared.as_ref()
     }
 
     /// Whether no dependency has registry data in this snapshot.
@@ -88,7 +97,11 @@ pub fn fix_target_registry(
             deps_core::lsp_helpers::cached_package_versions(cached_versions, dep, formatter)
         {
             let key = deps_core::osv::vuln_key_for(dep, Some(vuln_keys), formatter);
-            snapshot.insert(key, versions.clone());
+            let entry = FixTargetEntry {
+                versions: versions.clone(),
+                declared: dep.version_requirement().cloned(),
+            };
+            snapshot.insert(key, entry);
         }
     });
     FixTargetRegistry(snapshot)
@@ -749,7 +762,9 @@ fn resolve_fix_target(
     // has not computed yet.
     let (_, version_native) = match resolve_recommended_fix(
         dv,
-        FixTargetContext::new(latest).with_registry(registry.get(key)),
+        FixTargetContext::new(latest)
+            .with_registry(registry.get(key))
+            .with_declared(registry.declared(key)),
         formatter,
     ) {
         Ok(pair) => pair,
@@ -787,6 +802,7 @@ fn resolve_fix_target(
             | VulnFixSkip::HashPinned
             | VulnFixSkip::InlineAlias
             | VulnFixSkip::VersionElsewhere
+            | VulnFixSkip::CentralVersion
             | VulnFixSkip::CalledPathMissing
             | VulnFixSkip::UnrecognisedRequirement,
         ) => return FixTargetResolution::Skip,
@@ -3867,11 +3883,78 @@ mod tests {
                 ConcreteVersion::new("4.18.0"),
                 RemovalStatus::AdvisoryDeprecated,
             )]);
+            let entry = FixTargetEntry {
+                versions: PackageVersions::new(ConcreteVersion::new("4.18.1"), available)
+                    .with_yanked(flagged),
+                declared: None,
+            };
             FixTargetRegistry(HashMap::from([(
                 deps_core::test_util::vuln_key(key),
-                PackageVersions::new(ConcreteVersion::new("4.18.1"), available)
-                    .with_yanked(flagged),
+                entry,
             )]))
+        }
+
+        /// #2657: phase B reads the declared flavour off the document, so it verifies the target
+        /// the code action and the CLI planner pick from the dependency itself.
+        #[cfg(feature = "maven")]
+        #[test]
+        fn resolve_fix_target_keeps_the_declared_maven_flavour() {
+            use deps_core::Ecosystem;
+            use deps_core::edit::{FixTargetContext, resolve_recommended_fix};
+            use deps_core::lsp_helpers::PackageVersions;
+
+            let ecosystem: Arc<dyn Ecosystem> = Arc::new(deps_maven::MavenEcosystem::new(
+                Arc::new(deps_core::HttpCache::new()),
+            ));
+            let pom = "<project><dependencies><dependency><groupId>com.google.guava</groupId>\
+                       <artifactId>guava</artifactId><version>31.0-android</version>\
+                       </dependency></dependencies></project>";
+            let parsed = ecosystem
+                .parse_manifest_sync(pom, &deps_core::test_util::test_uri("/project/pom.xml"))
+                .expect("fixture parses");
+            let releases: Arc<[ConcreteVersion]> = Arc::from(vec![
+                ConcreteVersion::new("32.0.0-jre"),
+                ConcreteVersion::new("32.0.0-android"),
+            ]);
+            let versions = PackageVersions::new(ConcreteVersion::new("32.0.0-jre"), releases);
+            let vuln_keys = parsed.vulnerability_keys(&HashMap::new(), None);
+            let dv = dv(vec![advisory("A1", &["32.0.0-jre"])]);
+
+            let mut checked = 0;
+            parsed.for_each_formatted_dependency(&mut |bound| {
+                let (dep, formatter) = (bound.dependency(), bound.formatter());
+                let package = deps_core::PackageKey::new(dep.name(), formatter);
+                let cached = HashMap::from([(package.normalized().clone(), versions.clone())]);
+                let registry = fix_target_registry(parsed.as_ref(), &vuln_keys, &cached);
+                let key = deps_core::osv::vuln_key_for(dep, Some(&vuln_keys), formatter);
+                let names = HashMap::from([(
+                    key.clone(),
+                    deps_core::osv::OsvQueryName::Confirmed(
+                        deps_core::osv::OsvPackageName::new("com.google.guava:guava").unwrap(),
+                    ),
+                )]);
+
+                let direct = FixTargetContext::default()
+                    .with_registry(Some(&versions))
+                    .with_declared(dep.version_requirement());
+                let (_, planned) = resolve_recommended_fix(&dv, direct, formatter).expect("a fix");
+                let FixTargetResolution::NeedsLiveCheck(target) = resolve_fix_target(
+                    &dv,
+                    &key,
+                    &HashMap::new(),
+                    &names,
+                    &no_tags(),
+                    formatter,
+                    &registry,
+                ) else {
+                    panic!("the target needs a live check");
+                };
+
+                assert_eq!(planned, "32.0.0-android");
+                assert_eq!(target.version.as_str(), planned);
+                checked += 1;
+            });
+            assert_eq!(checked, 1);
         }
 
         /// #1832: phase B verifies the steered target, not the deprecated fix version, so the

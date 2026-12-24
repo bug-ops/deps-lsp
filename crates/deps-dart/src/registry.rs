@@ -2,7 +2,9 @@
 
 use crate::types::{DartVersion, PackageInfo};
 use crate::version::compare_versions;
-use deps_core::{HttpCache, Result, SafePathSegment};
+use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex};
+use deps_core::{EcosystemId, FetchDeadline, HttpCache, Result, SafePathSegment, not_found_or};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -59,6 +61,10 @@ pub struct PubDevRegistry {
     /// `NpmRegistry::with_public_base_for_test`).
     base: String,
     endpoint: deps_core::CachedEndpoint,
+    /// The clients of the indexes the operator's settings name.
+    indexes: OperatorClients<Self>,
+    /// How this client's index is asked, `None` for pub.dev.
+    operator: Option<OperatorEndpoint>,
 }
 
 impl PubDevRegistry {
@@ -68,7 +74,47 @@ impl PubDevRegistry {
             cache,
             base: PUB_DEV_API_BASE.to_string(),
             endpoint: deps_core::CachedEndpoint::new(),
+            indexes: OperatorClients::default(),
+            operator: None,
         }
+    }
+
+    /// Registers the operator's `index`, a pub repository such as `PUB_HOSTED_URL` names, and
+    /// returns the key a source names it by. `reporter` hears of every lookup that gives no
+    /// data.
+    ///
+    /// `None` when the table of clients is full.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_core::{EcosystemId, HttpCache};
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{IndexVariable, OperatorIndex, OperatorRoutes};
+    /// use deps_dart::PubDevRegistry;
+    ///
+    /// let env = MapEnv::new().with_var("PUB_HOSTED_URL", "https://pub.corp.example");
+    /// let index = OperatorIndex::from_env(&env, IndexVariable::PubHostedUrl).unwrap();
+    /// let reporter = OperatorRoutes::default().index_reporter(EcosystemId::Dart, &index);
+    /// let registry = PubDevRegistry::new(Arc::new(HttpCache::new()));
+    ///
+    /// assert!(registry.register_operator_index(&index, reporter).is_some());
+    /// ```
+    #[must_use]
+    pub fn register_operator_index(
+        &self,
+        index: &OperatorIndex,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        self.indexes
+            .register(EcosystemId::Dart, index, reporter, |url, access| Self {
+                cache: Arc::clone(&self.cache),
+                base: format!("{url}/api"),
+                endpoint: deps_core::CachedEndpoint::new(),
+                indexes: OperatorClients::default(),
+                operator: Some(access),
+            })
     }
 
     /// Creates a registry client pointed at a custom API base URL, for pointing at a
@@ -79,6 +125,8 @@ impl PubDevRegistry {
             cache,
             base,
             endpoint: deps_core::CachedEndpoint::new(),
+            indexes: OperatorClients::default(),
+            operator: None,
         }
     }
 
@@ -90,9 +138,38 @@ impl PubDevRegistry {
     /// response body fails to parse.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_versions(&self, name: &str) -> Result<Vec<DartVersion>> {
+        self.versions_before(name, None).await
+    }
+
+    /// [`Self::get_versions`] for a caller that gives up at `deadline`.
+    async fn versions_before(
+        &self,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<Vec<DartVersion>> {
         let url = package_metadata_url(&self.base, safe_name(name)?);
-        let data = self.cache.get_cached(&url).await?;
-        parse_versions_response(&data)
+        let Some(operator) = &self.operator else {
+            return parse_versions_response(&self.cache.get_cached(&url).await?);
+        };
+        operator
+            .observe(
+                deadline,
+                |versions: &Vec<DartVersion>| !versions.is_empty(),
+                async {
+                    let data = operator
+                        .get(&self.cache, &url, None)
+                        .await
+                        .map_err(|e| not_found_or(e, name, CONFIGURED_INDEX, &[]))?;
+                    parse_versions_response(&data)
+                },
+            )
+            .await
+    }
+
+    fn own_endpoint(&self, _name: &deps_core::PackageName) -> deps_core::RegistryEndpoint {
+        self.endpoint.get_or_compute(|| {
+            deps_core::RegistryEndpoint::from_base_str(&self.base, deps_core::EgressTier::Baseline)
+        })
     }
 
     /// Returns the newest non-retracted version of `name` matching `req_str`, if any.
@@ -435,15 +512,7 @@ impl deps_core::Metadata for PackageInfo {
 impl deps_core::Registry for PubDevRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
 
-    fn endpoint_for(
-        &self,
-        _name: &deps_core::PackageName,
-        _source: &deps_core::DependencySource,
-    ) -> deps_core::RegistryEndpoint {
-        self.endpoint.get_or_compute(|| {
-            deps_core::RegistryEndpoint::from_base_str(&self.base, deps_core::EgressTier::Baseline)
-        })
-    }
+    deps_core::impl_operator_index_methods!();
 
     fn get_latest_matching<'a>(
         &'a self,

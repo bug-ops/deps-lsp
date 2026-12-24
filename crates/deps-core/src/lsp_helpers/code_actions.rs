@@ -21,11 +21,11 @@ use super::{
     BoundedVersionReq, CooldownDisposition, DEPRECATED_DIAGNOSTIC_CODE, DependencyFormatter,
     EcosystemFormatter, FetchContext, FixTargetAge, InteractiveFetch, InteractiveFetchRequest,
     LatestVerdict, LineOffsetTable, NoLiveList, NormalizeName, ProbeReport, ProbeTarget,
-    ProbeTargets, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData, await_interactive_versions,
-    candidate_verdict, cooldown_disposition, fix_target_age, freshness_blocker,
-    is_safe_version_string, latest_verdict, literal_span_matches, requirement_is_unsatisfiable,
-    resolve_latest_status, resolve_scan_outcome, single_file_edit, slice_for_range,
-    strip_whitespace, warn_rejected_value,
+    ProbeTargets, RecognisedRequirement, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData,
+    await_interactive_versions, candidate_verdict, cooldown_disposition, fix_target_age,
+    freshness_blocker, is_safe_version_string, latest_verdict, literal_span_matches,
+    requirement_is_unsatisfiable, resolve_latest_status, resolve_scan_outcome, single_file_edit,
+    slice_for_range, strip_whitespace, warn_rejected_value,
 };
 
 /// How long a code action request waits for the versions it offers to be checked.
@@ -125,7 +125,9 @@ where
         version_range.into(),
         version_req,
         dv,
-        FixTargetContext::new(latest).with_registry(versions.cached_for(&key)),
+        FixTargetContext::new(latest)
+            .with_registry(versions.cached_for(&key))
+            .with_declared(dep.version_requirement()),
         formatter,
     )
     .ok()?;
@@ -351,7 +353,10 @@ fn build_unsatisfiable_fix_action<F: DependencyFormatter>(
     }
 
     let verification_req = VersionReq::new(new_text.clone());
-    if requirement_is_unsatisfiable(formatter, &verification_req, &package_versions.available) {
+    // Unrecognised text is never called unsatisfiable (#2656), so it is ruled out by itself.
+    if RecognisedRequirement::is_refused(formatter, &verification_req)
+        || requirement_is_unsatisfiable(formatter, &verification_req, &package_versions.available)
+    {
         return None;
     }
 
@@ -4784,11 +4789,11 @@ mod tests {
         use std::collections::HashMap;
 
         /// Same exact-match `compile_bounded_requirement` as [`ExactMatchFormatter`], but
-        /// `format_version_replacing` always returns a fixed text that stays
+        /// `format_version_replacing` always returns its fixed text, which stays
         /// unsatisfiable against any `available` list not literally containing it —
         /// simulating a pypi/gradle-style override that preserves operator style
         /// into a still-broken range (plan §1.2.5 / critic M4).
-        struct NonFixingFormatter;
+        struct NonFixingFormatter(&'static str);
 
         impl PackageNaming for NonFixingFormatter {}
 
@@ -4806,7 +4811,7 @@ mod tests {
                 _version: &ConcreteVersion,
                 _current: RecognisedRequirement<'_>,
             ) -> String {
-                "still-bad".to_string()
+                self.0.to_string()
             }
         }
 
@@ -5125,11 +5130,8 @@ mod tests {
             assert!(quickfix_titles(&actions).is_empty());
         }
 
-        #[tokio::test]
-        async fn test_unsat_fix_verification_guard_rejects_rewrite_that_stays_unsatisfiable() {
-            // Critic M4: `format_version_replacing` can preserve operator style into
-            // a rewrite that is itself still unsatisfiable (pypi/gradle-style). The
-            // action must not be offered in that case.
+        /// The quick-fix titles offered when the formatter rewrites the requirement to `rewrite`.
+        async fn titles_for_rewrite(rewrite: &'static str) -> Vec<String> {
             let (dep, version_range, content) = vulnerable_dep("1.0.0");
             let parse_result = MockParseResult {
                 deps: vec![dep],
@@ -5148,11 +5150,28 @@ mod tests {
                 crate::FreshnessSettings::Disabled,
                 &content,
                 &MockRegistry,
-                &NonFixingFormatter,
+                &NonFixingFormatter(rewrite),
             )
             .await;
 
-            assert!(quickfix_titles(&actions).is_empty());
+            quickfix_titles(&actions)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_unsat_fix_verification_guard_rejects_rewrite_that_stays_unsatisfiable() {
+            // Critic M4: `format_version_replacing` can preserve operator style into
+            // a rewrite that is itself still unsatisfiable (pypi/gradle-style). The
+            // action must not be offered in that case.
+            assert!(titles_for_rewrite("8.8.8").await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_unsat_fix_verification_guard_rejects_unrecognised_rewrite() {
+            // #2656: unrecognised text is not reported as unsatisfiable, yet must not be written.
+            assert!(titles_for_rewrite("still-bad").await.is_empty());
         }
 
         #[tokio::test]

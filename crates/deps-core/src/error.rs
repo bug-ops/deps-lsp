@@ -434,6 +434,16 @@ pub enum DepsError {
         origin: ErrorOrigin,
     },
 
+    /// A configured index that stands in for a public registry has no entry for a package,
+    /// which does not say the package does not exist.
+    #[error("{registry} has no entry for {package}")]
+    IndexEntryMissing {
+        /// Name of the package that was looked up, stored redacted.
+        package: RedactedName,
+        /// Name of the index asked.
+        registry: &'static str,
+    },
+
     /// A registry HTTP request returned a non-success status code.
     #[error("{}", http_status_message(*status, url))]
     HttpStatus {
@@ -747,6 +757,11 @@ impl std::fmt::Debug for DepsError {
                 .field("package", package)
                 .field("registry", registry)
                 .field("origin", origin)
+                .finish(),
+            Self::IndexEntryMissing { package, registry } => f
+                .debug_struct("IndexEntryMissing")
+                .field("package", package)
+                .field("registry", registry)
                 .finish(),
             Self::HttpStatus { url, status } => f
                 .debug_struct("HttpStatus")
@@ -1072,6 +1087,10 @@ impl DepsError {
             Self::InsecureScheme { .. } => {
                 FetchFailure::Actionable("registry URL must use https".to_string())
             }
+            Self::IndexEntryMissing { .. } => FetchFailure::Actionable(
+                "the configured index has no entry for this package, so it was not checked"
+                    .to_string(),
+            ),
             // A configuration fault that no retry resolves, so it must not read as a transient
             // lookup failure (and must not let a last-good fallback paper over it). The
             // message is fixed: the request URL is never interpolated (#1841).
@@ -1158,6 +1177,7 @@ impl DepsError {
             | Self::RecentlyFailed
             | Self::RateLimited { .. }
             | Self::PackageNotFound { .. }
+            | Self::IndexEntryMissing { .. }
             | Self::HttpStatus { .. }
             | Self::ObjectStoreAccessDenied { .. }
             | Self::ApiResponse { .. }
@@ -1219,6 +1239,7 @@ impl DepsError {
             } => (None, "rate-limited-unverified"),
             Self::ApiResponse { .. } => (None, "api-response"),
             Self::PackageNotFound { .. } => (None, "not-found"),
+            Self::IndexEntryMissing { .. } => (None, "index-entry-missing"),
             Self::ParseError { .. } => (None, "parse-error"),
             Self::InvalidVersionReq(_) => (None, "invalid-version-req"),
             Self::InvalidPackageName(_) => (None, "invalid-package-name"),
@@ -1261,6 +1282,7 @@ impl DepsError {
             | Self::ObjectStoreAccessDenied { .. }
             | Self::ApiResponse { .. }
             | Self::ResponseTooLarge { .. }
+            | Self::IndexEntryMissing { .. }
             | Self::ChainResolutionHalted
             | Self::RateLimited {
                 source_status: Some(_),

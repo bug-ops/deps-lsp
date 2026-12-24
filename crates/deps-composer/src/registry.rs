@@ -8,10 +8,14 @@
 //! is complete. Subsequent entries contain only changed fields and must be expanded
 //! by inheriting from the previous complete entry.
 
+use crate::formatter::compare_versions;
 use crate::types::{ComposerPackage, ComposerVersion};
+use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex};
 use deps_core::packagist::{Abandonment, ExpandedRelease, MinifiedEntry};
 use deps_core::{
-    Deprecation, HttpCache, Result, SafePathSegment, SegmentedPathName, StabilityFloor,
+    Deprecation, EcosystemId, FetchDeadline, HttpCache, Result, SafePathSegment, SegmentedPathName,
+    StabilityFloor, not_found_or,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -61,16 +65,40 @@ pub const REGISTRY: &str = "Packagist";
 /// prefix (#365) — cannot reach this builder unchecked: [`safe_name_segments`] is the only
 /// way to construct the argument.
 fn p2_url(base: &str, segments: SegmentedPathName<'_>) -> String {
+    format!("{base}/p2/{}.json", encoded_name(segments))
+}
+
+/// `segments` as the path of a metadata URL.
+fn encoded_name(segments: SegmentedPathName<'_>) -> String {
     match segments {
         SegmentedPathName::Prefixed(vendor, package) => format!(
-            "{base}/p2/{}/{}.json",
+            "{}/{}",
             urlencoding::encode(vendor.as_str()),
             urlencoding::encode(package.as_str())
         ),
-        SegmentedPathName::Single(name) => {
-            format!("{base}/p2/{}.json", urlencoding::encode(name.as_str()))
-        }
+        SegmentedPathName::Single(name) => urlencoding::encode(name.as_str()).into_owned(),
     }
+}
+
+/// The URL of the metadata of `name` that the repository at `base` declares in its
+/// `packages.json`, `root`: `None` unless it stays on the repository's origin.
+fn metadata_url(base: &str, root: &[u8], name: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Root {
+        #[serde(rename = "metadata-url")]
+        metadata_url: String,
+    }
+    let template = deps_core::parse_json_checked::<Root>(root)
+        .ok()?
+        .metadata_url;
+    let origin = url::Url::parse(base).ok()?.origin();
+    let url = if template.starts_with('/') {
+        format!("{}{template}", origin.ascii_serialization())
+    } else {
+        template
+    };
+    let url = url.replace("%package%", name);
+    (url::Url::parse(&url).ok()?.origin() == origin).then_some(url)
 }
 
 /// Splits `name` (a bare package name, or `vendor/package` form) into validated
@@ -231,6 +259,10 @@ pub struct PackagistRegistry {
     cache: Arc<HttpCache>,
     base: String,
     endpoint: deps_core::CachedEndpoint,
+    /// The clients of the repositories the operator's settings name.
+    indexes: OperatorClients<Self>,
+    /// How this client's repository is asked, `None` for Packagist.
+    operator: Option<OperatorEndpoint>,
 }
 
 impl PackagistRegistry {
@@ -251,7 +283,46 @@ impl PackagistRegistry {
             cache,
             base,
             endpoint: deps_core::CachedEndpoint::new(),
+            indexes: OperatorClients::default(),
+            operator: None,
         }
+    }
+
+    /// Registers the operator's `index`, a Composer repository that replaces Packagist, and
+    /// returns the key a source names it by. `reporter` hears of every lookup that gives no
+    /// data.
+    ///
+    /// `None` when the table of clients is full.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_composer::PackagistRegistry;
+    /// use deps_core::config_trust::OperatorPath;
+    /// use deps_core::operator_routing::{IndexFile, OperatorIndex, OperatorRoutes};
+    /// use deps_core::{EcosystemId, HttpCache};
+    ///
+    /// let config = OperatorPath::home().unwrap().join(".composer/config.json");
+    /// let index =
+    ///     OperatorIndex::from_file(&config, IndexFile::ComposerConfig, "https://composer.corp.example")
+    ///         .unwrap();
+    /// let reporter = OperatorRoutes::default().index_reporter(EcosystemId::Composer, &index);
+    /// let registry = PackagistRegistry::new(Arc::new(HttpCache::new()));
+    ///
+    /// assert!(registry.register_operator_index(&index, reporter).is_some());
+    /// ```
+    #[must_use]
+    pub fn register_operator_index(
+        &self,
+        index: &OperatorIndex,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        self.indexes
+            .register(EcosystemId::Composer, index, reporter, |url, access| Self {
+                operator: Some(access),
+                ..Self::with_base(Arc::clone(&self.cache), url.to_string())
+            })
     }
 
     /// Fetches all versions for a package from the Packagist v2 API.
@@ -264,10 +335,50 @@ impl PackagistRegistry {
     /// Returns an error if the HTTP request or JSON parsing fails.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_versions(&self, name: &str) -> Result<Vec<ComposerVersion>> {
+        self.versions_before(name, None).await
+    }
+
+    /// [`Self::get_versions`] for a caller that gives up at `deadline`.
+    async fn versions_before(
+        &self,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<Vec<ComposerVersion>> {
         let segments = safe_name_segments(name)?;
-        let url = p2_url(&self.base, segments);
-        let data = self.cache.get_cached(&url).await?;
-        parse_package_metadata(name, &data)
+        let Some(operator) = &self.operator else {
+            let url = p2_url(&self.base, segments);
+            return parse_package_metadata(name, &self.cache.get_cached(&url).await?);
+        };
+        let get = async |url: &str| {
+            operator
+                .get(&self.cache, url, None)
+                .await
+                .map_err(|e| not_found_or(e, name, CONFIGURED_INDEX, &[]))
+        };
+        operator
+            .observe(
+                deadline,
+                |versions: &Vec<ComposerVersion>| !versions.is_empty(),
+                async {
+                    let root = get(&format!("{}/packages.json", self.base)).await?;
+                    let Some(url) = metadata_url(&self.base, &root, &encoded_name(segments)) else {
+                        return Ok(Vec::new());
+                    };
+                    let mut versions = parse_package_metadata(name, &get(&url).await?)?;
+                    // Only Packagist promises the newest first.
+                    versions.sort_by(|a, b| {
+                        compare_versions(&b.version_normalized, &a.version_normalized)
+                    });
+                    Ok(versions)
+                },
+            )
+            .await
+    }
+
+    fn own_endpoint(&self, _name: &deps_core::PackageName) -> deps_core::RegistryEndpoint {
+        self.endpoint.get_or_compute(|| {
+            deps_core::RegistryEndpoint::from_base_str(&self.base, deps_core::EgressTier::Baseline)
+        })
     }
 
     /// Finds the latest non-abandoned version satisfying the given requirement.
@@ -500,15 +611,7 @@ fn parse_search_response(data: &[u8]) -> Result<Vec<ComposerPackage>> {
 impl deps_core::Registry for PackagistRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
 
-    fn endpoint_for(
-        &self,
-        _name: &deps_core::PackageName,
-        _source: &deps_core::DependencySource,
-    ) -> deps_core::RegistryEndpoint {
-        self.endpoint.get_or_compute(|| {
-            deps_core::RegistryEndpoint::from_base_str(&self.base, deps_core::EgressTier::Baseline)
-        })
-    }
+    deps_core::impl_operator_index_methods!();
 
     /// Routes to [`PackagistRegistry::get_latest_matching`]'s inherent counterpart — see that
     /// method for the full priority order. This is the trait-level hook a generic LSP fetch

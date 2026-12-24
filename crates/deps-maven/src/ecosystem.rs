@@ -2,6 +2,7 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
+use deps_core::operator_routing::IndexReach;
 use deps_core::{
     EcosystemBase, Registry, Result, TypedEcosystem, is_safe_maven_coordinate_segment,
     lsp_helpers::warn_rejected_value,
@@ -15,7 +16,7 @@ use url::Url;
 
 use crate::formatter::MavenFormatter;
 use crate::parser::MavenParseResult;
-use crate::registry::MavenCentralRegistry;
+use crate::registry::{MavenCentralRegistry, is_google_group};
 
 #[cfg(feature = "lsp-responses")]
 mod lsp;
@@ -415,10 +416,28 @@ impl TypedEcosystem for MavenEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<MavenParseResult>> {
         Box::pin(async move {
             let mut result = crate::parser::parse_pom_xml(content, uri)?;
-            self.operator_routes.apply(
+            let (google, central): (Vec<_>, Vec<_>) = result
+                .dependencies
+                .iter_mut()
+                .partition(|dep| is_google_group(&dep.group_id));
+            self.operator_routes.apply_with_index(
                 deps_core::EcosystemId::Maven,
                 uri,
-                result.dependencies.iter_mut().map(|dep| &mut dep.source),
+                central.into_iter().map(|dep| &mut dep.source),
+                |index, reporter| self.registry.register_operator_index(index, reporter),
+            );
+            // A mirror of Central alone does not serve what Google's repository does.
+            self.operator_routes.apply_with_index(
+                deps_core::EcosystemId::Maven,
+                uri,
+                google.into_iter().map(|dep| &mut dep.source),
+                |index, reporter| {
+                    index
+                        .reaches()
+                        .any(|reach| reach == IndexReach::Every)
+                        .then(|| self.registry.register_operator_index(index, reporter))
+                        .flatten()
+                },
             );
             Ok(result)
         })

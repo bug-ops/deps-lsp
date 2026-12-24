@@ -100,6 +100,7 @@ impl RateLimitRevocation {
             | DepsError::BudgetExceeded(_)
             | DepsError::RecentlyFailed
             | DepsError::PackageNotFound { .. }
+            | DepsError::IndexEntryMissing { .. }
             | DepsError::ApiResponse { .. }
             | DepsError::ResponseTooLarge { .. }
             | DepsError::InvalidVersionReq(_)

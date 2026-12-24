@@ -28,8 +28,8 @@ use crate::{
 use super::{
     CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, DiagnosticMessages,
     EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding,
-    NewestEligible, PackageVersions, RequirementMatcher, RequirementStatus, SuppressedKinds,
-    VersionData, cooldown_disposition, judge_held_latest, resolve_scan_outcome,
+    NewestEligible, PackageVersions, RecognisedRequirement, RequirementMatcher, RequirementStatus,
+    SuppressedKinds, VersionData, cooldown_disposition, judge_held_latest, resolve_scan_outcome,
     version_range_is_synthetic_empty,
 };
 
@@ -771,14 +771,16 @@ impl<'a> BoundedVersionReq<'a> {
 ///    oversized requirement is treated the same as "unmodellable" (suppressed, not warned).
 /// 4. `!formatter.bounded_requirement_is_unresolved(requirement)` (FR-005) — an unresolved
 ///    placeholder requirement was never actually checked against anything.
-/// 5. `!formatter.bounded_requirement_is_undecidable_given_available(requirement, available)` — this
+/// 5. `formatter.recognise_requirement(requirement)` is `Some` (#2656) — text in no syntax the
+///    ecosystem recognises was not understood, so nothing is claimed about it.
+/// 6. `!formatter.bounded_requirement_is_undecidable_given_available(requirement, available)` — this
 ///    ecosystem's registry can hide a published version that would have decided the match.
-/// 6. `formatter.compile_bounded_requirement(requirement)` returns `Some(matcher)` — this
+/// 7. `formatter.compile_bounded_requirement(requirement)` returns `Some(matcher)` — this
 ///    ecosystem opted in and the requirement string itself parses.
-/// 7. Scanning `available` with `matcher.matches`: **at least one** candidate returned
+/// 8. Scanning `available` with `matcher.matches`: **at least one** candidate returned
 ///    `Some(false)`, and **none** returned `Some(true)`. Candidates returning `None`
 ///    (unparseable candidate strings) are skipped and count toward neither side —
-///    condition 7's "at least one `Some(false)`" is load-bearing: if every candidate is
+///    condition 8's "at least one `Some(false)`" is load-bearing: if every candidate is
 ///    unparseable, nothing was decided, so the verdict is `false` (no diagnostic) rather
 ///    than a vacuous `true`.
 ///
@@ -873,6 +875,9 @@ fn unsatisfiable_matcher(
     if formatter.bounded_requirement_is_unresolved(bounded)
         || formatter.bounded_requirement_is_placeholder(bounded)
     {
+        return None;
+    }
+    if RecognisedRequirement::is_refused(formatter, requirement) {
         return None;
     }
     if formatter.bounded_requirement_is_undecidable_given_available(bounded, available) {
@@ -1013,7 +1018,7 @@ fn status_for_version(
 /// `requirement_is_unsatisfiable` has returned `false` for the same `requirement`/`available`
 /// pair, so a match is already known to exist.
 ///
-/// Shares `requirement_is_unsatisfiable`'s guard cascade (empty `available`/`requirement`,
+/// Shares these guards with `requirement_is_unsatisfiable` (empty `available`/`requirement`,
 /// oversized `requirement`, unresolved placeholder `requirement`, uncompilable `requirement`)
 /// — each returns `None` here for the identical reason it does there.
 ///
@@ -5745,6 +5750,11 @@ mod tests {
             }
         }
         impl RequirementResolution for AlwaysUnsatisfiable {
+            // The requirement below carries an override character no real grammar accepts.
+            fn recognises_bounded_requirement(&self, _requirement: BoundedVersionReq<'_>) -> bool {
+                true
+            }
+
             fn compile_bounded_requirement(
                 &self,
                 _requirement: BoundedVersionReq<'_>,
@@ -11565,6 +11575,10 @@ mod tests {
         }
 
         impl RequirementResolution for TableFormatter {
+            fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
+                requirement.as_str() != "unrecognised"
+            }
+
             fn bounded_requirement_is_unresolved(
                 &self,
                 requirement: BoundedVersionReq<'_>,
@@ -11576,7 +11590,7 @@ mod tests {
                 &self,
                 requirement: BoundedVersionReq<'_>,
             ) -> Option<Box<dyn RequirementMatcher>> {
-                if requirement.as_str() != "modelled" {
+                if !matches!(requirement.as_str(), "modelled" | "unrecognised") {
                     return None;
                 }
                 Some(Box::new(ClosureMatcher(Arc::clone(&self.decide)))
@@ -11699,6 +11713,16 @@ mod tests {
             assert!(!requirement_is_unsatisfiable(
                 &formatter,
                 &VersionReq::new("not-modelled"),
+                &versions(&["1.0.0"]),
+            ));
+        }
+
+        #[test]
+        fn test_unrecognised_requirement_is_false_even_with_a_matcher() {
+            let formatter = TableFormatter::new(|_v| Some(false));
+            assert!(!requirement_is_unsatisfiable(
+                &formatter,
+                &VersionReq::new("unrecognised"),
                 &versions(&["1.0.0"]),
             ));
         }

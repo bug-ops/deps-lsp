@@ -172,11 +172,11 @@ A PyPI/pip dependency whose applicable index is overridden via `requirements.txt
 value a plain `pypi.org` dependency gets — instead of showing no version data, or
 (before this feature) silently checking the wrong (public) index.
 
-**`uv.toml` is different.** An index declared in `pyproject.toml` is queried. An index declared in a
-`uv.toml`, in the project or in your user configuration, is not: unless it is `explicit` or points at
-public PyPI, the PyPI packages are left unchecked and you see a warning naming
-[the setting](../cli.md#operator-registry-settings). The same holds for pip and PDM configuration
-files and index variables that leave public PyPI, except in the case described in
+**`uv.toml` is different.** An index declared in `pyproject.toml` is queried. An index declared in the
+project's `uv.toml` is not: unless it is `explicit` or points at public PyPI, the PyPI packages are
+left unchecked and you see a warning naming
+[the setting](../cli.md#operator-registry-settings). Your own `uv.toml`, pip and PDM files and index
+variables that leave public PyPI have the same effect, except in the case described in
 [Your own package index](#your-own-package-index).
 
 **Resolution order — the security-relevant rule**: whether an explicit
@@ -358,8 +358,8 @@ whether the file declares an explicit `--index-url` primary:
   [Your own package index](#your-own-package-index).
 - `-r`/`-c` include propagation is not implemented: a file included via `-r
   base.txt` does not inherit the includer's index declarations, and vice versa.
-  Included files are read only to decide whether
-  [your own package index](#your-own-package-index) applies.
+  An index declared in an included file is never queried (see
+  [Indexes declared in other files](#indexes-declared-in-other-files)).
 - Git, URL, path and workspace entries of `[tool.uv.sources]` are not read for their repository,
   revision or path; the dependency is only
   [left unchecked](#dependencies-that-are-not-looked-up).
@@ -368,6 +368,40 @@ whether the file declares an explicit `--index-url` primary:
   is actually known — if it ends up resolving via the implicit `pypi.org`
   fallback, its hover heading still omits the `pypi.org` project link (the same
   suppression a genuinely private dependency gets). No data-correctness impact.
+
+## Indexes Declared in Other Files
+
+Three kinds of file can declare an index without being the manifest you check:
+
+- a requirements file included with `-r` or `-c`;
+- the uv workspace root's `pyproject.toml`;
+- `hatch.toml`, beside `pyproject.toml` or above it (and `[tool.hatch]` environment variables).
+
+`deps-lsp` and `deps-cli` do not query an index declared there. They do stop asking public PyPI for
+the names it can cover:
+
+| The file declares | What happens to the manifest's dependencies |
+|---|---|
+| an extra index or `--find-links` | those with no declared source are not looked up |
+| a replacement index, or `--no-index` | the same, and a chain that would reach `pypi.org` only as the implicit last resort is dropped |
+| public PyPI only | nothing changes |
+
+A dependency that is not looked up is reported as bound to a repository that cannot be queried,
+including by `deps-cli check --fail-on unchecked`. So the members of a uv workspace whose root adds
+an extra index are not checked against `pypi.org`. Declare the index in the manifest itself to have
+it queried.
+
+**When a file cannot be read**, such as a URL or `${VAR}` include, an unreadable included file, one
+with an option that is not understood, or an unreadable or unparsable `hatch.toml` or `pyproject.toml`
+above the project, the packages are still looked up as if it were not
+there, and you get a note that names it:
+
+```text
+https://example.com/constraints.txt was not read, so an index it may name is ignored and PyPI packages were checked as without it
+```
+
+If your own settings already point away from public PyPI, the packages stay unchecked instead. An
+include that does not exist is ignored. `deps-mcp` shows no such note.
 
 ## Your Own Package Index
 
@@ -382,16 +416,29 @@ PIP_INDEX_URL=https://pypi.corp.example/simple deps-cli check requirements.txt
 
 The editor integration reads the environment of the `deps-lsp` process.
 
-**Settings that qualify:**
+**Settings that qualify**, and the manifests each one moves to your index:
 
-| Setting | Notes |
-|---|---|
-| `PIP_INDEX_URL` | environment variable |
-| `UV_INDEX_URL` | environment variable |
-| `UV_DEFAULT_INDEX` | environment variable, also written `name=url` |
-| `index-url` under `[global]` | your user `pip.conf`/`pip.ini` only |
+| Setting | `pyproject.toml` | requirements files | `Pipfile` |
+|---|---|---|---|
+| `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX` (also written `name=url`) | yes | yes | yes |
+| `index-url` under `[global]` in your user or machine-wide `pip.conf`, or the file `PIP_CONFIG_FILE` names | yes | yes | yes |
+| your user or `/etc` `uv.toml`, or the file `UV_CONFIG_FILE` names | yes | yes | no |
+| `PDM_PYPI_URL`, or `pypi.url` in your user PDM configuration | yes | no | no |
+| `PIPENV_PYPI_MIRROR` | no | no | yes |
+
+A `uv.toml` qualifies with `index-url`, or with a single `[[index]]` that has `default = true` and
+nothing beside `name` and `url`. The machine-wide `pip.conf` files are `/etc/pip.conf`,
+`/etc/xdg/pip/pip.conf` and `/Library/Application Support/pip/pip.conf`. On Windows the `/etc` files never
+name your index, although an index in them still keeps packages unchecked.
+
+As in pip and uv, a default index of higher precedence that is public PyPI cancels a lower one: a
+variable such as `PIP_INDEX_URL` or `UV_DEFAULT_INDEX` cancels the `index-url` of your user and
+machine-wide files, and your user file cancels the machine-wide one. Extra indexes, command sections
+such as `[install]` and project files cancel nothing.
 
 All of them that are set must name the same URL. A setting that holds the public PyPI URL is ignored.
+A variable that names a file must hold an absolute path to a file outside the project and its
+repository. `XDG_CONFIG_HOME` and `APPDATA` paths inside the repository are not used either.
 
 **The URL** must use `https` and must not contain a user name or password, a query, a fragment or
 `$`. Loopback, link-local and cloud-metadata addresses are refused.
@@ -400,27 +447,27 @@ All of them that are set must name the same URL. A setting that holds the public
 [notice](../cli.md#operator-registry-settings) naming a setting:
 
 - two different URLs, or a URL that breaks the rules above;
-- `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, `PIPENV_PYPI_MIRROR`,
-  `PDM_PYPI_URL`, the `*_NO_INDEX` and `*_FIND_LINKS` variables, or constraint and requirement
-  variables that reroute;
-- other source settings in any `pip.conf`, and an index in the machine-wide, virtual environment or
-  `PIP_CONFIG_FILE` ones;
-- a `pip.conf` that pip cannot parse;
-- index settings in any `uv.toml` or `pdm.toml`.
+- `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, the `*_NO_INDEX` and
+  `*_FIND_LINKS` variables, or constraint and requirement variables that reroute;
+- extra indexes or other source settings in any configuration file;
+- an index in a virtual environment's `pip.conf`, in `ProgramData`, or in a project's `uv.toml` or
+  `pdm.toml`;
+- a `pip.conf` that pip cannot parse.
 
 **Your index replaces only the default.** A dependency moves to it only when the manifest says
-nothing about where it comes from. It stays unchecked when:
+nothing about where it comes from. `PIPENV_PYPI_MIRROR` also replaces a `Pipfile` source that is
+public PyPI. A dependency stays unchecked when:
 
 - the file declares any index, public PyPI included, or `--no-index`, `--find-links` or a similar
-  option (a `Pipfile` with a `[[source]]` is such a file);
+  option (a `Pipfile` with a `[[source]]` is such a file, except as above);
 - `[tool.uv.sources]` has an entry for it, or `[tool.uv.pip]` sets sources;
 - a file included with `-r` or `-c` declares an index or a similar option, or is not read: included
   files are read up to 4 MiB in all, and a file on a network share is never opened;
 - the uv workspace root declares an index, sets sources under `[tool.uv.pip]` or binds the
   dependency in `[tool.uv.sources]`;
-- a Hatch `env-vars` table in `pyproject.toml` sets an index variable (`hatch.toml` is not read).
+- a Hatch `env-vars` table in `pyproject.toml` or `hatch.toml` sets an index variable.
 
-None of these makes `deps-lsp` or `deps-cli` query the index that is named there.
+Each of these also applies when the file cannot be read. None of them makes `deps-lsp` or `deps-cli` query the index that is named there.
 
 A dependency whose declared source never reaches public PyPI is looked up there, as before.
 

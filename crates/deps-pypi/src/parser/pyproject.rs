@@ -9,7 +9,6 @@ use crate::error::Result;
 use crate::types::{PypiDependency, PypiDependencySection, PypiDependencySource};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::net_policy::RegistryAccessPolicy;
-use deps_core::operator_routing::INDEX_VARS;
 use deps_core::{
     BlockedRegistryOccurrence, InvalidDeclarationOccurrence, InvalidDeclarationReason,
     RejectedRegistryOccurrence, RewriteRestriction,
@@ -161,7 +160,7 @@ impl IndexContext<'_> {
         let binding = match self.uv_sources.get(dep.name.as_str()) {
             Some(UvSource::Elsewhere) => {
                 dep.source = PypiDependencySource::UnresolvedRepository;
-                dep.index_declaration = IndexDeclaration::Declared;
+                dep.index_declaration = IndexDeclaration::Replaces;
                 return;
             }
             Some(UvSource::Index(index)) => Some(index.as_str()),
@@ -286,9 +285,6 @@ impl PypiParser {
             }
             if let Some(pdm) = get_table(tool_table, "pdm") {
                 collect_pdm_sources(pdm, &mut config, policy);
-            }
-            if let Some(hatch) = get_table(tool_table, "hatch") {
-                collect_hatch_env_vars(hatch, &mut config);
             }
         }
         let ctx = IndexContext {
@@ -998,7 +994,7 @@ fn collect_poetry_sources(
         let priority = table.get("priority").and_then(Value::as_str);
         // The built-in PyPI source carries no `url`, so it is noted before the entry is skipped.
         if priority != Some("explicit") {
-            config.declare_without_index();
+            config.declare_without_index(IndexDeclaration::Public);
         }
         let Some(name) = table.get("name").and_then(Value::as_str) else {
             continue;
@@ -1082,13 +1078,36 @@ fn collect_uv_flat_sources(uv: &Table<'_>, config: &mut PypiIndexConfig) {
     if no_index(uv) || get_table(uv, "pip").is_some_and(no_index) {
         config.disable_index();
     }
-    let flat = |table: &Table<'_>| no_index(table) || table.get("find-links").is_some();
-    let pip_names_source = get_table(uv, "pip").is_some_and(|pip| {
-        flat(pip) || pip.get("index-url").is_some() || pip.get("extra-index-url").is_some()
+    let flat = |table: &Table<'_>| {
+        if table.get("no-index").and_then(Value::as_bool) == Some(true) {
+            IndexDeclaration::Replaces
+        } else if table.get("find-links").is_some() {
+            IndexDeclaration::Adds
+        } else {
+            IndexDeclaration::Silent
+        }
+    };
+    let pip = get_table(uv, "pip").map_or(IndexDeclaration::Silent, |pip| {
+        let primary = pip.get("index-url").map(|url| {
+            url.as_str().map_or(
+                IndexDeclaration::Replaces,
+                IndexDeclaration::in_place_of_default,
+            )
+        });
+        let extras = pip.get("extra-index-url").map(|urls| {
+            urls.as_array().map_or(IndexDeclaration::Adds, |urls| {
+                urls.iter()
+                    .map(|url| {
+                        url.as_str()
+                            .map_or(IndexDeclaration::Adds, IndexDeclaration::beside_default)
+                    })
+                    .max()
+                    .unwrap_or_default()
+            })
+        });
+        primary.into_iter().chain(extras).fold(flat(pip), Ord::max)
     });
-    if flat(uv) || pip_names_source {
-        config.declare_without_index();
-    }
+    config.declare_without_index(flat(uv).max(pip));
 }
 
 /// An index key of another type than uv expects is a declaration: what it was meant to name is
@@ -1125,7 +1144,7 @@ fn collect_uv_mistyped_keys(uv: &Table<'_>, config: &mut PypiIndexConfig) {
             .is_none_or(|value| value.as_table().is_some_and(flag))
         && flag(uv);
     if !well_typed {
-        config.declare_without_index();
+        config.declare_without_index(IndexDeclaration::Replaces);
     }
 }
 
@@ -1141,7 +1160,7 @@ fn collect_pdm_sources(
     for table in sources.into_iter().flatten().filter_map(Value::as_table) {
         let name = table.get("name").and_then(Value::as_str);
         if table.get("type").and_then(Value::as_str) == Some("find_links") {
-            config.declare_without_index();
+            config.declare_without_index(IndexDeclaration::Adds);
             add_package_rule(table, config, RuleTarget::FindLinks);
             continue;
         }
@@ -1257,26 +1276,9 @@ fn collect_uv_sources(
     }
 }
 
-/// An index variable a Hatch environment sets is a declaration, whatever it names.
-fn collect_hatch_env_vars(hatch: &Table<'_>, config: &mut PypiIndexConfig) {
-    let sets_index = |environment: &Value<'_>| {
-        environment
-            .as_table()
-            .and_then(|environment| get_table(environment, "env-vars"))
-            .is_some_and(|variables| {
-                variables
-                    .iter()
-                    .any(|(name, _)| INDEX_VARS.contains(&name.name.as_ref()))
-            })
-    };
-    if get_table(hatch, "envs").is_some_and(|envs| envs.iter().any(|(_, env)| sets_index(env))) {
-        config.declare_without_index();
-    }
-}
-
-/// Whether a `[tool.uv]` table declares an index for every dependency, and the normalized names
-/// its `sources` bind: what a workspace root says about its members.
-pub(crate) fn uv_index_declarations(uv: &Table<'_>) -> (bool, HashSet<String>) {
+/// What a `[tool.uv]` table declares about every dependency, and the normalized names its
+/// `sources` bind: what a workspace root says about its members.
+pub(crate) fn uv_index_declarations(uv: &Table<'_>) -> (IndexDeclaration, HashSet<String>) {
     // The URLs are not resolved: what is declared does not depend on the policy, and the parse
     // that queries an index reports what it refuses.
     let mut config = PypiIndexConfig::new();
@@ -1284,9 +1286,14 @@ pub(crate) fn uv_index_declarations(uv: &Table<'_>) -> (bool, HashSet<String>) {
     collect_uv_mistyped_keys(uv, &mut config);
     let mut sources = HashMap::new();
     collect_uv_sources(uv, &config, &mut sources);
-    let declares = uv_indexes(uv).any(|index| index.role != UvIndexRole::Explicit)
-        || config.declaration_for(None) == IndexDeclaration::Declared;
-    (declares, sources.into_keys().collect())
+    let declared = uv_indexes(uv)
+        .filter_map(|index| match index.role {
+            UvIndexRole::Default => Some(IndexDeclaration::in_place_of_default(index.url)),
+            UvIndexRole::Extra => Some(IndexDeclaration::beside_default(index.url)),
+            UvIndexRole::Explicit => None,
+        })
+        .fold(config.declaration_for(None), Ord::max);
+    (declared, sources.into_keys().collect())
 }
 
 /// The normalized index name a `[tool.uv.sources]` entry binds to.
@@ -1325,12 +1332,12 @@ mod tests {
         .unwrap();
         let uv = document.as_table().unwrap();
 
-        let mut declares = false;
+        let mut declares = IndexDeclaration::Silent;
         let log = deps_core::test_util::capture_tracing_output(|| {
             declares = uv_index_declarations(uv).0;
         });
 
-        assert!(declares);
+        assert_eq!(declares, IndexDeclaration::Replaces);
         assert_eq!(log, "");
     }
 
@@ -3566,7 +3573,7 @@ dependencies = ["git-pkg>=1.0.0", "url-pkg>=1.0.0", "path-pkg>=1.0.0", "workspac
                 "{}",
                 dep.name.as_str()
             );
-            assert_eq!(dep.index_declaration, IndexDeclaration::Declared);
+            assert_eq!(dep.index_declaration, IndexDeclaration::Replaces);
         }
     }
 

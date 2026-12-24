@@ -129,6 +129,26 @@ gap, as does a lockless manifest (no `composer.lock` present) and the `artifact`
 type (Composer's lock records an `artifact`-sourced package under `dist`, not `source`, so
 this repository kind can never trigger the override).
 
+## Your Own Mirror
+
+Your global Composer `config.json` can replace Packagist. `deps-cli` and `deps-lsp` then
+ask that repository when the file either redefines `packagist.org` as one `composer` repository:
+
+```json
+{ "repositories": { "packagist.org": { "type": "composer", "url": "https://repo.corp.example" } } }
+```
+
+or turns it off and adds exactly one `composer` repository. It is queried anonymously over `https`, under the
+[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+
+The file is read from the home directory Composer itself uses: `COMPOSER_HOME` when set (it must lie
+outside the project). Otherwise it is the first that exists of `~/.config/composer` (or
+`$XDG_CONFIG_HOME/composer`, only when an `XDG_*` variable or `/etc/xdg` exists) and `~/.composer`.
+On Windows it is `%APPDATA%\Composer`.
+
+Its `packages.json` must give a `metadata-url` on the same origin, otherwise there is no data. Any
+other change to the repositories, or two files that disagree, leaves the packages unchecked.
+
 ## Deprecation & Abandoned Packages
 
 Composer's `abandoned` field powers two cross-ecosystem features rather than a

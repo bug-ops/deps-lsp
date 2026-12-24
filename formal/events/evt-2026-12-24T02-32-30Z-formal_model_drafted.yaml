@@ -1,0 +1,10 @@
+event: formal_model_drafted
+id: evt-2026-12-24T02-32-30Z-formal_model_drafted
+created: "2026-12-24T02:32:30Z"
+package: Deps
+commit: "8d7af741fb850b29421b3068010e744ebf22346d"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-001, VORD-002, VORD-003, VORD-004, VORD-005]
+oracle_ops: [compare, try_compare, range_compare, tag_compare, requirement, latest_satisfying, resolve_float]
+statements_sha256: "087b978f2521adb2c0d5c0646374b2458c2d010d799d9671916e70da840316bf"

@@ -1,0 +1,126 @@
+version: 1
+package: Deps
+# Documents the *Documented* statements follow, retrieved 2026-12-24. All other statements
+# follow the code; the model comments name the modelled files.
+#   Maven    https://maven.apache.org/pom.html#dependency-version-requirement-specification
+#   NuGet    https://learn.microsoft.com/en-us/nuget/concepts/package-versioning
+#   RubyGems https://docs.ruby-lang.org/en/master/Gem/Version.html
+#            https://docs.ruby-lang.org/en/master/Gem/Requirement.html
+requirements:
+  VORD-001:
+    source: specs/111-version-order-formal/spec.md
+    kind: invariant
+    target: L2
+    modules:
+      - crates/deps-maven/src/version.rs
+      - crates/deps-nuget/src/version.rs
+      - crates/deps-bundler/src/version.rs
+      - crates/deps-core/src/lsp_helpers/git_ref.rs
+    oracle_ops: [compare, tag_compare]
+    statements:
+      - prop: Deps.Spec.mavenTotalPreorder
+        theorem: Deps.Proofs.mavenTotalPreorder
+      - prop: Deps.Spec.nugetTotalPreorder
+        theorem: Deps.Proofs.nugetTotalPreorder
+      - prop: Deps.Spec.rubygemsTotalPreorder
+        theorem: Deps.Proofs.rubygemsTotalPreorder
+      - prop: Deps.Spec.tagTotalPreorder
+        theorem: Deps.Proofs.tagTotalPreorder
+    unconditional: true
+  VORD-002:
+    source: specs/111-version-order-formal/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-maven/src/version.rs
+      - crates/deps-maven/src/range.rs
+    oracle_ops: [try_compare, range_compare]
+    statements:
+      - prop: Deps.Spec.mavenRangeDropsExcessZeros
+        theorem: Deps.Proofs.mavenRangeDropsExcessZeros
+      - prop: Deps.Spec.mavenTryCompareAgreement
+        theorem: Deps.Proofs.mavenTryCompareAgreement
+      - prop: Deps.Spec.mavenRangeSymmetric
+        theorem: Deps.Proofs.mavenRangeSymmetric
+      - prop: Deps.Spec.mavenRangeNotTransitive
+        theorem: Deps.Proofs.mavenRangeNotTransitive
+    unconditional: true
+  VORD-003:
+    source: specs/111-version-order-formal/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-maven/src/range.rs
+      - crates/deps-maven/src/formatter.rs
+      - crates/deps-nuget/src/version.rs
+      - crates/deps-nuget/src/formatter.rs
+      - crates/deps-bundler/src/version.rs
+      - crates/deps-bundler/src/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+    oracle_ops: [requirement, explicitly_excluded]
+    statements:
+      - prop: Deps.Spec.mavenRangeDenotation
+        theorem: Deps.Proofs.mavenRangeDenotation
+      - prop: Deps.Spec.mavenBareDenotation
+        theorem: Deps.Proofs.mavenBareDenotation
+      - prop: Deps.Spec.nugetFloatDenotation
+        theorem: Deps.Proofs.nugetFloatDenotation
+      - prop: Deps.Spec.nugetRangeDenotation
+        theorem: Deps.Proofs.nugetRangeDenotation
+      - prop: Deps.Spec.rubygemsDenotation
+        theorem: Deps.Proofs.rubygemsDenotation
+      - prop: Deps.Spec.mavenDocumentedRanges
+        theorem: Deps.Proofs.mavenDocumentedRanges
+      - prop: Deps.Spec.nugetDocumentedRanges
+        theorem: Deps.Proofs.nugetDocumentedRanges
+      - prop: Deps.Spec.nugetDocumentedStar
+        theorem: Deps.Proofs.nugetDocumentedStar
+      - prop: Deps.Spec.rubygemsExclusion
+        theorem: Deps.Proofs.rubygemsExclusion
+      - prop: Deps.Spec.rubygemsDocumentedOperators
+        theorem: Deps.Proofs.rubygemsDocumentedOperators
+      - prop: Deps.Spec.rubygemsDocumentedPessimistic
+        theorem: Deps.Proofs.rubygemsDocumentedPessimistic
+    witnesses:
+      - Deps.Spec.mavenRange_witness
+      - Deps.Spec.mavenBare_witness
+      - Deps.Spec.nugetFloat_witness
+      - Deps.Spec.nugetRange_witness
+      - Deps.Spec.rubygems_witness
+      - Deps.Spec.mavenDocumented_witness
+      - Deps.Spec.nugetDocumented_witness
+      - Deps.Spec.rubygemsDocumented_witness
+      - Deps.Spec.rubygemsExclusion_witness
+  VORD-004:
+    source: specs/111-version-order-formal/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/prerelease.rs
+      - crates/deps-nuget/src/formatter.rs
+    oracle_ops: [latest_satisfying]
+    statements:
+      - prop: Deps.Spec.latestListedIsMax
+        theorem: Deps.Proofs.latestListedIsMax
+      - prop: Deps.Spec.latestNoneListedIff
+        theorem: Deps.Proofs.latestNoneListedIff
+      - prop: Deps.Spec.latestUnscanned
+        theorem: Deps.Proofs.latestUnscanned
+      - prop: Deps.Spec.latestNoDowngrade
+        theorem: Deps.Proofs.latestNoDowngrade
+      - prop: Deps.Spec.nugetOutdatedFloorBelowLatest
+        theorem: Deps.Proofs.nugetOutdatedFloorBelowLatest
+    witnesses: [Deps.Spec.latest_witness, Deps.Spec.nugetFloor_witness]
+  VORD-005:
+    source: specs/111-version-order-formal/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-nuget/src/version.rs
+    oracle_ops: [resolve_float]
+    statements:
+      - prop: Deps.Spec.nugetResolveFloatMax
+        theorem: Deps.Proofs.nugetResolveFloatMax
+    witnesses: [Deps.Spec.nugetResolveFloat_witness]

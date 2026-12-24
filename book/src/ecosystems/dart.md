@@ -56,6 +56,14 @@ lens, the same degraded-but-honest behavior a declared-but-unqueried registry ha
 had, just now applied to the correct dependencies instead of silently querying the wrong
 ones.
 
+## Your Own Mirror
+
+If `PUB_HOSTED_URL` points at your company's pub mirror, `deps-cli` and `deps-lsp` ask it, not
+pub.dev. It is queried anonymously over `https`, under the
+[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+
+A dependency with its own `hosted:` URL is not affected.
+
 ## Discontinued Packages
 
 A package its maintainers retired on pub.dev (`isDiscontinued: true`) gets the

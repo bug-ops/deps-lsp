@@ -1388,7 +1388,11 @@ impl DiagnosticPolicy for ComposerFormatter {
     }
 }
 
-impl SourcePolicy for ComposerFormatter {}
+impl SourcePolicy for ComposerFormatter {
+    fn resolves_alternate_registry(&self) -> bool {
+        true
+    }
+}
 
 impl OsvNaming for ComposerFormatter {}
 
@@ -1657,7 +1661,7 @@ fn split_composer_core_and_suffix(version: &str) -> (&str, Option<&str>) {
 /// [`qualifier_stability`]) — a qualified version always sorts below its unqualified
 /// counterpart, and two qualifiers of the same stability compare by their numeric suffix
 /// (e.g. `beta2` < `beta10`).
-fn compare_versions(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
     let (a_core, a_suffix) = split_composer_core_and_suffix(a);
     let (b_core, b_suffix) = split_composer_core_and_suffix(b);
 

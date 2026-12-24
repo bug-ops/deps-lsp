@@ -4,13 +4,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use deps_core::config_trust::MachineFile;
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
-use deps_core::operator_routing::OperatorSetting;
+use deps_core::operator_routing::{
+    IndexFile, IndexReach, IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting,
+};
 
 use super::xml::{self, Element};
 use super::{
-    ConfigFile, Evidence, Finding, Manifest, Project, RoutingOracle, check_file, check_files,
-    files_in, finding, gradle, is_public_url, read_config, unknown_if, variable, verdict,
+    ConfigFile, ConfigSource, Evidence, Finding, Manifest, Project, RoutingOracle, agreed,
+    check_file, check_files, files_in, finding, gradle, is_public_url, read_config, route_of,
+    unknown_if, variable, verdict,
 };
 
 /// The property Maven 4 takes the address of Central from.
@@ -90,9 +94,44 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     )
 }
 
+/// Where Maven's settings send artifacts: to the mirror that stands in for Central, else away
+/// from the public registry.
+pub(super) fn maven_route(oracle: &RoutingOracle, dir: Option<&Path>) -> OperatorRoute {
+    route_of(maven_operator(oracle, dir), || maven_mirror(oracle, dir))
+}
+
+/// The one mirror `MAVEN_REPO_CENTRAL` and the user's and machine's `settings.xml` name for
+/// Central, when no other setting says anything.
+fn maven_mirror(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorIndex> {
+    let mut declared = Vec::new();
+    match central_variable(oracle) {
+        Evidence::Default => {}
+        Evidence::Rerouted => declared.push(OperatorIndex::from_env(
+            oracle.env.as_ref(),
+            IndexVariable::MavenRepoCentral,
+        )?),
+        // It may name Central's address, so no other mirror stands in for it.
+        Evidence::Unknown => return None,
+    }
+    if maven_scan(oracle, dir, Some(&mut declared)).is_some() {
+        return None;
+    }
+    agreed(declared)
+}
+
 /// The operator's settings and property files, and whether the command line is redirected to
 /// other ones. Without a project directory its `.mvn` files are not read.
 pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
+    maven_scan(oracle, dir, None)
+}
+
+/// [`maven_operator`]; with `declared`, a mirror a usable setting names is collected there
+/// instead of counting against the public registry, and `MAVEN_REPO_CENTRAL` is passed over.
+fn maven_scan(
+    oracle: &RoutingOracle,
+    dir: Option<&Path>,
+    mut declared: Option<&mut Vec<OperatorIndex>>,
+) -> Finding {
     let mut installed = Vec::new();
     for name in ["MAVEN_HOME", "M2_HOME"] {
         match oracle.var_path(name) {
@@ -127,7 +166,14 @@ pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Find
             let evidence = check_files(scripts.into_iter().flatten(), launcher_script);
             finding(OperatorSetting::MavenConfig, evidence)
         })
-        .or_else(|| finding(variable("MAVEN_REPO_CENTRAL"), central_variable(oracle)))
+        .or_else(|| {
+            let evidence = if declared.is_some() {
+                Evidence::Default
+            } else {
+                central_variable(oracle)
+            };
+            finding(variable("MAVEN_REPO_CENTRAL"), evidence)
+        })
         .or_else(|| {
             let configured = project.iter().map(|dir| dir.join("maven.config"));
             let jvm = project.iter().map(|dir| dir.join("jvm.config"));
@@ -142,15 +188,33 @@ pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Find
             finding(OperatorSetting::MavenProperties, evidence)
         })
         .or_else(|| {
-            let mut settings = vec![oracle.system("etc/maven/settings.xml")];
-            settings.extend(oracle.in_home(".m2/settings.xml"));
+            let mut sources = vec![oracle.machine(MachineFile::MavenSettings)];
+            sources.extend(
+                oracle
+                    .home
+                    .as_ref()
+                    .map(|home| ConfigSource::Usable(home.join(".m2").join("settings.xml"))),
+            );
             // Maven 4 reads the project's own settings.
-            settings.extend(project.iter().map(|dir| dir.join("settings.xml")));
-            settings.extend(installed.iter().map(|dir| dir.join("settings.xml")));
-            finding(
-                OperatorSetting::MavenSettings,
-                check_files(settings, maven_settings),
-            )
+            sources.extend(
+                project
+                    .iter()
+                    .chain(&installed)
+                    .map(|dir| ConfigSource::Other(dir.join("settings.xml"))),
+            );
+            let evidence = Evidence::first(sources.iter().map(|source| {
+                check_file(source.path(), |content| {
+                    maven_settings(content, |url, reach| {
+                        declared.as_deref_mut().is_some_and(|declared| {
+                            source
+                                .index(IndexFile::MavenSettings, url)
+                                .map(|index| declared.push(index.with_reach(reach)))
+                                .is_some()
+                        })
+                    })
+                })
+            }));
+            finding(OperatorSetting::MavenSettings, evidence)
         })
 }
 
@@ -443,21 +507,47 @@ fn is_settings_option(word: &str) -> bool {
     }
 }
 
-/// A `settings.xml`: mirrors, and repositories of any profile.
-fn maven_settings(content: &str) -> Evidence {
+/// A `settings.xml`: mirrors, and repositories of any profile. `declare` is offered the URL
+/// of the one mirror standing in for Central and what it stands in for, and answers whether it
+/// is used.
+fn maven_settings(content: &str, declare: impl FnOnce(&str, IndexReach) -> bool) -> Evidence {
     let Some(settings) = xml::parse(content) else {
         return Evidence::Unknown;
     };
-    let mirrored = settings
-        .descendants()
-        .any(|element| match element.name.as_str() {
-            "mirror" => !is_harmless_mirror(element),
-            "mirrors" => element.children.iter().any(|child| child.name != "mirror"),
-            _ => false,
-        });
     // Maven 4's own settings name Central by the property, which is judged where it is set.
     let central = |url: &Element| is_central(url) || url.text() == "${maven.repo.central}";
-    Evidence::rerouted_if(mirrored || declares_repository(&settings, central))
+    let malformed = settings.descendants().any(|element| {
+        element.name == "mirrors" && element.children.iter().any(|child| child.name != "mirror")
+    });
+    if malformed || declares_repository(&settings, central) {
+        return Evidence::Rerouted;
+    }
+    let mut mirrors = settings
+        .descendants()
+        .filter(|element| element.name == "mirror" && !is_harmless_mirror(element));
+    let Some(mirror) = mirrors.next() else {
+        return Evidence::Default;
+    };
+    let used = mirrors.next().is_none()
+        && replaces_central(mirror).is_some_and(|(url, reach)| declare(url, reach));
+    Evidence::rerouted_if(!used)
+}
+
+/// The URL of an unblocked `mirror` of Central, and whether it stands in for Central only.
+fn replaces_central(mirror: &Element) -> Option<(&str, IndexReach)> {
+    let unblocked = mirror
+        .children
+        .iter()
+        .all(|child| child.name != "blocked" || child.text().eq_ignore_ascii_case("false"));
+    let reach = match mirror.only("mirrorOf")?.text() {
+        "*" | "external:*" => IndexReach::Every,
+        "central" => IndexReach::CentralRepository,
+        _ => return None,
+    };
+    if !unblocked {
+        return None;
+    }
+    Some((mirror.only("url")?.text(), reach))
 }
 
 fn is_central(url: &Element) -> bool {
@@ -675,6 +765,10 @@ mod tests {
         assert!(declares_repository(&xml::parse(pom).unwrap(), is_central));
     }
 
+    fn evidence(settings: &str) -> Evidence {
+        maven_settings(settings, |_, _| false)
+    }
+
     #[test]
     fn settings_mirrors_and_profiles_reroute_unless_harmless() {
         let mirror =
@@ -690,7 +784,7 @@ mod tests {
              </repository></repositories></profile></profiles>"
                 .to_string(),
         ] {
-            assert_eq!(maven_settings(&settings), Evidence::Rerouted, "{settings}");
+            assert_eq!(evidence(&settings), Evidence::Rerouted, "{settings}");
         }
         for settings in [
             format!("<!-- {} -->", mirror("<url>https://m.example/</url>")),
@@ -699,9 +793,9 @@ mod tests {
             ),
             mirror("<mirrorOf>central</mirrorOf><url>https://repo1.maven.org/maven2/</url>"),
         ] {
-            assert_eq!(maven_settings(&settings), Evidence::Default, "{settings}");
+            assert_eq!(evidence(&settings), Evidence::Default, "{settings}");
         }
-        assert_eq!(maven_settings("<!-- open"), Evidence::Unknown);
+        assert_eq!(evidence("<!-- open"), Evidence::Unknown);
     }
 
     fn route(ecosystem: EcosystemId, variables: &[(&str, &str)], home: &[(&str, &str)]) -> Routing {
