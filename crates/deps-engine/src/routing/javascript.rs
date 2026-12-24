@@ -17,8 +17,12 @@ pub(super) fn npm(oracle: &RoutingOracle, project: &Project<'_>, name: &str) -> 
         &oracle.env,
     );
     let source = config.resolve_source_for(&PackageName::new(name));
+    // A scope still being typed, which package-name completion asks about.
+    let partial_scope = name.starts_with('@') && !name.contains('/');
     if config.is_undetermined() {
         Evidence::Unknown
+    } else if partial_scope && config.routes_scope_starting(name) {
+        Evidence::Rerouted
     } else if source == DependencySource::Registry {
         Evidence::Default
     } else {

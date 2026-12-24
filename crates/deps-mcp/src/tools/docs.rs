@@ -430,27 +430,9 @@ async fn declared(
             .load
             .into_maps();
 
-    let id = ecosystem.ecosystem_id();
     let wanted = PackageKey::new(name, ecosystem.formatter());
-    let mut scan = Scan::default();
-    scan.read(
-        parsed.as_ref(),
-        ecosystem,
-        &wanted,
-        (&resolved, &candidates),
-    );
-
-    // A Cargo member names the declaration in the workspace root; its lock file is this one.
-    if id == EcosystemId::Cargo
-        && scan.inherited
-        && !scan.private
-        && scan.public.is_none()
-        && let Some(root) = parsed.workspace_root()
-        && let Some(root_scan) =
-            workspace_scan(state, ecosystem, root, &wanted, (&resolved, &candidates)).await
-    {
-        scan = root_scan;
-    }
+    let locked = (&resolved, &candidates);
+    let scan = scan_with_root(state, ecosystem, parsed.as_ref(), &wanted, locked).await;
 
     if !scan.found {
         return Err(Failure::new(
@@ -460,7 +442,7 @@ async fn declared(
     }
     let locked_by_file = resolved.contains_key(wanted.normalized());
     // One private declaration names the package, whatever the others say.
-    if scan.private {
+    if scan.private || (scan.unresolved && scan.public.is_some()) {
         return Ok(Declared::Private);
     }
     match scan.public {
@@ -475,7 +457,7 @@ async fn declared(
         },
         // Where an unresolved inherited dependency comes from is unknown, so a `version` does not
         // make its name safe to send.
-        None if scan.inherited && !has_version => Err(Failure::new(
+        None if scan.inheritance == Inheritance::Package && !has_version => Err(Failure::new(
             FailureKind::VersionUnselectable,
             "inherited from the workspace; pass the workspace root manifest",
         )),
@@ -496,9 +478,42 @@ pub(super) async fn parse(
         })
 }
 
+/// What `parsed`, and the workspace root it inherits from, declare about `wanted`. A private
+/// declaration in either wins.
+///
+/// The root is asked whatever is inherited, as only it names the package behind a renamed
+/// dependency.
+pub(super) async fn scan_with_root(
+    state: &Arc<State>,
+    ecosystem: &Arc<dyn Ecosystem>,
+    parsed: &dyn ParsedManifest,
+    wanted: &PackageKey,
+    locked: Locked<'_>,
+) -> Scan {
+    let mut scan = Scan::default();
+    scan.read(parsed, ecosystem, wanted, locked);
+    if scan.private || scan.inheritance == Inheritance::Nothing {
+        return scan;
+    }
+    let declared = match parsed.workspace_root() {
+        Some(root) => workspace_scan(state, ecosystem, root, wanted, locked).await,
+        None => None,
+    };
+    match declared {
+        Some(root) if root.private => scan.private = true,
+        Some(root) if scan.inheritance == Inheritance::Package => {
+            scan.public = scan.public.take().or(root.public);
+            scan.occurrences.extend(root.occurrences);
+        }
+        None => scan.unresolved = scan.inheritance == Inheritance::Package,
+        Some(_) => {}
+    }
+    scan
+}
+
 /// What the workspace root manifest at `root` declares for `wanted`, or `None` when it cannot be
 /// read or does not declare it. One private declaration there makes the package private.
-pub(super) async fn workspace_scan(
+async fn workspace_scan(
     state: &Arc<State>,
     ecosystem: &Arc<dyn Ecosystem>,
     root: &Path,
@@ -513,18 +528,31 @@ pub(super) async fn workspace_scan(
     scan.read(parsed.as_ref(), ecosystem, wanted, locked);
     if scan.private {
         scan.public = None;
-        scan.inherited = false;
+        scan.inheritance = Inheritance::Nothing;
     }
     (scan.private || scan.public.is_some()).then_some(scan)
 }
 
 type Locked<'a> = (&'a ResolvedVersionsMap, &'a ResolvedCandidatesMap);
 
+/// What a manifest takes from its workspace root.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Inheritance {
+    #[default]
+    Nothing,
+    /// Only dependencies under other names, one of which may be a renamed spelling.
+    OtherNames,
+    /// The package itself.
+    Package,
+}
+
 /// The declarations of one package found in a manifest.
 #[derive(Default)]
 pub(super) struct Scan {
     pub(super) found: bool,
-    pub(super) inherited: bool,
+    inheritance: Inheritance,
+    /// The package is inherited, and the root that declares it could not be read or does not.
+    pub(super) unresolved: bool,
     pub(super) private: bool,
     public: Option<(PackageName, DependencySource)>,
     occurrences: Vec<Occurrence>,
@@ -542,16 +570,21 @@ impl Scan {
         let mut memo = LockSelectionMemo::default();
         parsed.for_each_formatted_dependency(&mut |bound| {
             let dep = bound.dependency();
+            // Only Cargo's `workspace = true` is inherited; npm's `workspace:`, `patch:` and
+            // `exec:` are local packages.
+            let inherited = id == EcosystemId::Cargo && dep.source() == DependencySource::Workspace;
+            if inherited {
+                self.inheritance = self.inheritance.max(Inheritance::OtherNames);
+            }
             let key = PackageKey::new(dep.name(), bound.formatter());
             if key.normalized() != wanted.normalized() {
                 return;
             }
             self.found = true;
             let source = dep.source();
-            // Only Cargo's `workspace = true` is inherited; npm's `workspace:`, `patch:` and
-            // `exec:` are local packages.
-            let inherited = id == EcosystemId::Cargo && source == DependencySource::Workspace;
-            self.inherited |= inherited;
+            if inherited {
+                self.inheritance = Inheritance::Package;
+            }
             // A Go proxy named by `GOPROXY` is an alternate source even when it is the public one;
             // the routing check below decides.
             let listed = source == DependencySource::Registry

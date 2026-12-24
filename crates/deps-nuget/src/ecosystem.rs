@@ -391,7 +391,7 @@ impl TypedEcosystem for NuGetEcosystem {
     fn complete_package_name<'a>(
         &'a self,
         request: deps_core::completion::CompletionRequest<'a, NuGetParseResult>,
-        prefix: String,
+        query: deps_core::search_gate::PublicQuery,
         range: tower_lsp_server::ls_types::Range,
     ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions> {
         let on_import = request.parsed.typed().dependencies.iter().any(|dep| {
@@ -404,7 +404,7 @@ impl TypedEcosystem for NuGetEcosystem {
             }
             deps_core::completion::complete_package_names_generic(
                 self.registry.as_ref(),
-                &prefix,
+                &query,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 range,
             )
@@ -1104,7 +1104,7 @@ mod tests {
         // test_complete_package_names_min_prefix (which only checked the empty-prefix case).
         deps_core::completion_guard_conformance! {
             mod nuget_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -2792,13 +2792,19 @@ mod tests {
             };
             let direct = deps_core::completion::complete_package_names_generic(
                 eco.registry.as_ref(),
-                &prefix,
+                &deps_core::test_util::public_query(&prefix).await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 range,
             )
             .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(direct.is_empty());
@@ -2862,7 +2868,13 @@ mod tests {
                 .complete_versions(&parse_result, position, &prefix, freshness)
                 .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(direct.is_empty());

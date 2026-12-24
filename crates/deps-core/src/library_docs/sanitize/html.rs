@@ -1,136 +1,54 @@
-//! A linear HTML tag scanner: drops hidden and active elements, and either strips attributes
-//! (Markdown) or turns the document into text (HTML).
+//! Reads publisher text as a browser would and keeps what a reader sees: hidden and active
+//! elements go with their content, other tags lose their attributes (Markdown), or the document
+//! becomes text (HTML).
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::RemovedContent;
-use super::markdown::{Code, RAW_BLOCK, is_blank_line};
-use crate::library_docs::{DocFormat, PublisherLink};
+use html5ever::{Attribute, LocalName, local_name};
 
-/// Elements removed together with their content.
+use super::RemovedContent;
+use super::blocks::{self, Chunk, Kind, may_open_tag};
+use super::tree::{Document, NodeId, Parser, Piece, Untrusted};
+use crate::library_docs::DocFormat;
+
+/// Elements removed together with their content: active ones, and those a browser does not show
+/// by default.
 const DROPPED: &[&str] = &[
     "script", "style", "iframe", "object", "embed", "template", "noscript", "video", "audio",
-    "picture", "svg", "math", "frameset", "form",
+    "picture", "svg", "math", "frameset", "canvas", "noembed", "noframes", "datalist", "rp",
+    "title",
+];
+/// Tags GitHub shows as text rather than passing them to the browser.
+const DISALLOWED: &[&str] = &[
+    "title",
+    "textarea",
+    "style",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "script",
+    "plaintext",
 ];
 /// Elements without content that load or configure something.
 const DROPPED_VOID: &[&str] = &["img", "source", "meta", "link", "base", "frame", "input"];
 const VOID: &[&str] = &["br", "hr", "wbr", "col", "area", "track", "param"];
-/// Elements whose content a browser reads as text up to their own end tag; after `plaintext`
-/// everything is text.
-const RAW_TEXT: &[&str] = &[
-    "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "title", "xmp",
-];
-/// The elements HTML calls "special", past which the end tag of an ordinary element does not
-/// reach, and `svg` and `math`.
-const SPECIAL: &[&str] = &[
-    "address",
-    "applet",
-    "area",
-    "article",
-    "aside",
-    "base",
-    "basefont",
-    "bgsound",
-    "blockquote",
-    "body",
-    "br",
-    "button",
-    "caption",
-    "center",
-    "col",
-    "colgroup",
-    "dd",
-    "details",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "embed",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "frame",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hgroup",
-    "hr",
-    "html",
-    "iframe",
-    "img",
-    "input",
-    "keygen",
-    "li",
-    "link",
-    "listing",
-    "main",
-    "marquee",
-    "math",
-    "menu",
-    "meta",
-    "nav",
+/// Tags that code shows as written, though a browser would not show what follows them as
+/// written: they neither hide code from its reader nor run.
+const SHOWN_IN_CODE: &[&str] = &[
+    "title",
+    "textarea",
+    "xmp",
+    "plaintext",
     "noembed",
     "noframes",
-    "noscript",
-    "object",
-    "ol",
-    "p",
-    "param",
-    "plaintext",
-    "pre",
-    "script",
-    "search",
-    "section",
-    "select",
-    "source",
-    "style",
-    "summary",
-    "svg",
-    "table",
-    "tbody",
-    "td",
-    "template",
-    "textarea",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "tr",
-    "track",
-    "ul",
-    "wbr",
-    "xmp",
+    "canvas",
+    "rp",
 ];
-/// Elements a browser reopens after what held them has ended.
-const FORMATTING: &[&str] = &[
-    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
-];
-/// Elements a browser closes together with a block around them.
-const CLOSED_WITH_PARENT: &[&str] = &[
-    "caption", "colgroup", "dd", "dt", "li", "p", "tbody", "td", "tfoot", "th", "thead", "tr",
-];
-/// Elements `</form>` closes by implication.
-const CLOSED_BY_FORM: &[&str] = &[
-    "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc",
-];
-const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
-/// Elements whose start tag a browser ignores in a body.
-const NOT_OPENED: &[&str] = &["body", "frame", "frameset", "head", "html"];
-/// Past these the end tag of a block-level element does not reach.
-const SCOPE: &[&str] = &[
-    "applet", "caption", "marquee", "math", "object", "select", "svg", "table", "td", "template",
-    "th",
-];
+/// Longest autolink looked at.
+const MAX_AUTOLINK_BYTES: usize = 64 * 1024;
 const KNOWN: &[&str] = &[
     "a",
     "abbr",
@@ -206,7 +124,7 @@ const KNOWN: &[&str] = &[
 const SEPARATING: &[&str] = &["br", "caption", "td", "th"];
 /// Known tags that stay: without them the text says something else (`2<sup>32</sup>`).
 const MEANINGFUL: &[&str] = &["code", "del", "pre", "sub", "sup"];
-/// Start tags before which an open paragraph ends by itself.
+/// Block elements, whose removal would join the words around them.
 const ENDS_PARAGRAPH: &[&str] = &[
     "address",
     "article",
@@ -243,101 +161,30 @@ const ENDS_PARAGRAPH: &[&str] = &[
     "table",
     "ul",
 ];
-/// Elements a browser opens only inside a table.
-const TABLE_CONTENT: &[&str] = &[
-    "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
-];
-/// Start tags that end a paragraph besides [`ENDS_PARAGRAPH`].
-const ENDS_PARAGRAPH_TOO: &[&str] = &[
-    "dir",
-    "form",
-    "hgroup",
-    "listing",
-    "plaintext",
-    "summary",
-    "xmp",
-];
-/// Start tags that close every open `svg` and `math` element.
-const LEAVES_FOREIGN: &[&str] = &[
-    "b",
-    "big",
-    "blockquote",
-    "body",
-    "br",
-    "center",
-    "code",
-    "dd",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "embed",
-    "font",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "hr",
-    "i",
-    "img",
-    "li",
-    "listing",
-    "menu",
-    "meta",
-    "nobr",
-    "ol",
-    "p",
-    "pre",
-    "ruby",
-    "s",
-    "small",
-    "span",
-    "strike",
-    "strong",
-    "sub",
-    "sup",
-    "table",
-    "tt",
-    "u",
-    "ul",
-    "var",
-];
-/// `svg` and `math` elements that hold HTML.
-const HOLDS_HTML: &[&str] = &[
-    "annotation-xml",
-    "desc",
-    "foreignobject",
-    "mi",
-    "mn",
-    "mo",
-    "ms",
-    "mtext",
-    "title",
-];
-/// Elements inside which an implied or own end tag still reaches the element around them.
-const INLINE: &[&str] = &[
-    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins",
-    "kbd", "mark", "nobr", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup",
-    "time", "tt", "u", "var",
-];
-/// The [`rank`] of an element only its own end tag closes.
-const SEALED: usize = 6;
-/// Openers of raw Markdown blocks that a browser ends sooner.
-const RAW_OPENERS: &[&str] = &["<?", "<![CDATA["];
-const MAX_TAG_BYTES: usize = 64 * 1024;
-// A hidden element too long to be parsed as one must also be too long for one answer.
-const _: () = assert!(MAX_TAG_BYTES > crate::library_docs::sections::CONTENT_BUDGET);
-
 /// Whether an element of this name loads or runs something by being there.
 pub(super) fn is_active_element(name: &[u8]) -> bool {
     DROPPED
         .iter()
         .chain(DROPPED_VOID)
-        .chain(&["image"])
+        .chain(&["image", "form"])
         .any(|active| name.eq_ignore_ascii_case(active.as_bytes()))
+}
+
+/// Whether a browser shows nothing of what the element holds, or the element is active content.
+pub(super) fn hides_element(name: &LocalName, attributes: &[Attribute]) -> bool {
+    let has = |wanted: &LocalName| attributes.iter().any(|attr| attr.name.local == *wanted);
+    DROPPED.contains(&&**name)
+        || (*name == local_name!("dialog") && !has(&local_name!("open")))
+        || attributes.iter().any(|attr| match &*attr.name.local {
+            "hidden" | "popover" => true,
+            "aria-hidden" => attr.value.eq_ignore_ascii_case("true"),
+            "style" => {
+                let style = attr.value.to_ascii_lowercase();
+                // Both readings: `/*` inside a CSS string starts no comment.
+                hides(&style) || hides(&without_css_comments(&style))
+            }
+            _ => false,
+        })
 }
 
 /// Decodes the character references of Markdown, except those a renderer shows as text and never
@@ -346,8 +193,8 @@ pub(super) fn decode_hiding_entities(text: &str) -> Cow<'_, str> {
     decode_where(text, |c| !matches!(c, '<' | '>' | '&'))
 }
 
-/// Decodes the character references that matter for hiding markup or control characters.
-pub(super) fn decode_entities(text: &str) -> Cow<'_, str> {
+/// Decodes the character references of a text a browser shows.
+fn decode_entities(text: &str) -> Cow<'_, str> {
     decode_where(text, |_| true)
 }
 
@@ -400,182 +247,6 @@ fn entity(name: &str) -> Option<char> {
     }
 }
 
-struct Tag<'a> {
-    name: String,
-    closing: bool,
-    self_closing: bool,
-    attributes: &'a str,
-    len: usize,
-}
-
-impl Tag<'_> {
-    /// Whether the tag also ends the element it starts. HTML ignores the `/` of `<div/>`;
-    /// only foreign elements close themselves.
-    fn closes_itself(&self) -> bool {
-        self.self_closing && matches!(self.name.as_str(), "svg" | "math")
-    }
-}
-
-/// What a `<` outside a quoted value does to the tag being read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    /// It ends the reading: a Markdown renderer may start another tag there.
-    Cut,
-    /// It is an ordinary character, as to a browser.
-    Browser,
-}
-
-impl Reading {
-    fn cuts(self, byte: u8) -> bool {
-        self == Self::Cut && byte == b'<'
-    }
-}
-
-const fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
-}
-
-/// What separates the attributes of a tag, for a browser.
-const fn is_separator(byte: u8) -> bool {
-    is_space(byte) || byte == b'/'
-}
-
-const fn ends_name(byte: u8) -> bool {
-    is_separator(byte) || byte == b'>'
-}
-
-fn advance(bytes: &[u8], at: &mut usize, within: impl Fn(u8) -> bool) {
-    while bytes.get(*at).is_some_and(|&byte| within(byte)) {
-        *at += 1;
-    }
-}
-
-/// A step of the HTML tokenizer inside a tag.
-enum Lexed {
-    Attribute {
-        name: Range<usize>,
-        value: Range<usize>,
-    },
-    /// The `>`, where the position is left.
-    End { self_closing: bool },
-    /// The text, or the reading, stops inside the tag.
-    Unfinished,
-}
-
-fn lex_attribute(bytes: &[u8], at: &mut usize, reading: Reading) -> Lexed {
-    let mut slash = false;
-    while let Some(&byte) = bytes.get(*at).filter(|&&byte| is_separator(byte)) {
-        slash = byte == b'/';
-        *at += 1;
-    }
-    match bytes.get(*at) {
-        Some(b'>') => {
-            return Lexed::End {
-                self_closing: slash,
-            };
-        }
-        Some(&byte) if !reading.cuts(byte) => {}
-        _ => return Lexed::Unfinished,
-    }
-    // The first byte belongs to the name whatever it is, `=` and quotes included.
-    let start = *at;
-    *at += 1;
-    advance(bytes, at, |byte| {
-        !(ends_name(byte) || byte == b'=' || reading.cuts(byte))
-    });
-    let name = start..*at;
-    advance(bytes, at, is_space);
-    if bytes.get(*at) != Some(&b'=') {
-        let value = *at..*at;
-        return Lexed::Attribute { name, value };
-    }
-    *at += 1;
-    advance(bytes, at, is_space);
-    let value = match bytes.get(*at) {
-        Some(&quote @ (b'"' | b'\'')) => {
-            *at += 1;
-            let start = *at;
-            advance(bytes, at, |byte| byte != quote);
-            if *at >= bytes.len() {
-                return Lexed::Unfinished;
-            }
-            *at += 1;
-            start..*at - 1
-        }
-        _ => {
-            let start = *at;
-            advance(bytes, at, |byte| {
-                !(is_space(byte) || byte == b'>' || reading.cuts(byte))
-            });
-            start..*at
-        }
-    };
-    Lexed::Attribute { name, value }
-}
-
-/// Parses a tag at the start of `text`; `scanned` receives the bytes looked at.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
-fn parse_tag<'a>(text: &'a str, reading: Reading, scanned: &mut usize) -> Option<Tag<'a>> {
-    let bytes = text.as_bytes();
-    let bytes = bytes.get(..MAX_TAG_BYTES).unwrap_or(bytes);
-    let closing = bytes.get(1) == Some(&b'/');
-    let start = if closing { 2 } else { 1 };
-    if !bytes.get(start).is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let mut at = start;
-    advance(bytes, &mut at, |byte| {
-        !(ends_name(byte) || reading.cuts(byte))
-    });
-    let name_end = at;
-    let self_closing = loop {
-        match lex_attribute(bytes, &mut at, reading) {
-            Lexed::Attribute { .. } => {}
-            Lexed::End { self_closing } => break Some(self_closing),
-            Lexed::Unfinished => break None,
-        }
-    };
-    *scanned += at;
-    Some(Tag {
-        self_closing: self_closing?,
-        name: text[start..name_end].to_ascii_lowercase(),
-        closing,
-        attributes: &text[name_end..at],
-        len: at + 1,
-    })
-}
-
-/// `name="value"` pairs, names lowercased.
-fn attributes(text: &str) -> impl Iterator<Item = (String, &str)> {
-    let mut at = 0;
-    std::iter::from_fn(
-        move || match lex_attribute(text.as_bytes(), &mut at, Reading::Browser) {
-            Lexed::Attribute { name, value } => {
-                Some((text.get(name)?.to_ascii_lowercase(), text.get(value)?))
-            }
-            Lexed::End { .. } | Lexed::Unfinished => None,
-        },
-    )
-}
-
-/// Whether an attribute keeps the element from being shown.
-fn is_hidden(tag: &Tag<'_>) -> bool {
-    attributes(tag.attributes).any(|(name, value)| match name.as_str() {
-        "hidden" | "popover" => true,
-        // It hides nothing from the eye, and `<i aria-hidden="true"/>` is meant as an empty icon.
-        "aria-hidden" => !tag.self_closing && value.eq_ignore_ascii_case("true"),
-        "style" => {
-            let style = decode_entities(value).to_ascii_lowercase();
-            // Both readings: `/*` inside a CSS string starts no comment.
-            hides(&style) || hides(&without_css_comments(&style))
-        }
-        _ => false,
-    })
-}
-
 /// Whether the declarations of a lowercased style keep their element from being seen.
 fn hides(style: &str) -> bool {
     let squeezed: String = style.chars().filter(|c| !c.is_whitespace()).collect();
@@ -620,1461 +291,6 @@ fn is_nothing(value: &str) -> bool {
         .is_ok_and(|size| size <= 0.0)
 }
 
-/// Whether the content of the element `tag` starts is removed.
-fn removes_content(tag: &Tag<'_>) -> bool {
-    let name = tag.name.as_str();
-    !tag.closing
-        && !VOID.contains(&name)
-        && (is_hidden(tag) || is_closed_by_default(tag) || DROPPED.contains(&name))
-}
-
-fn is_void(name: &str) -> bool {
-    VOID.contains(&name) || DROPPED_VOID.contains(&name)
-}
-
-/// Whether `tag` starts an element a browser does not show.
-fn starts_hidden(tag: &Tag<'_>) -> bool {
-    !tag.closing && !is_void(&tag.name) && (is_hidden(tag) || is_closed_by_default(tag))
-}
-
-/// Elements a browser shows only when a script or the reader opens them, if at all.
-fn is_closed_by_default(tag: &Tag<'_>) -> bool {
-    match tag.name.as_str() {
-        "datalist" => true,
-        "dialog" => !attributes(tag.attributes).any(|(name, _)| name == "open"),
-        _ => false,
-    }
-}
-
-/// The start tags that end an element with an optional end tag, and the end tags of its
-/// container that do.
-fn implied_end(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    Some(match name {
-        "p" => (
-            ENDS_PARAGRAPH,
-            &[
-                "article",
-                "aside",
-                "blockquote",
-                "dd",
-                "details",
-                "div",
-                "fieldset",
-                "figure",
-                "footer",
-                "header",
-                "li",
-                "main",
-                "nav",
-                "section",
-                "td",
-                "th",
-            ],
-        ),
-        "li" => (&["li"], &["menu", "ol", "ul"]),
-        "dd" | "dt" => (&["dd", "dt"], &["dl"]),
-        "tr" => (&["tr"], &["table", "tbody", "tfoot", "thead"]),
-        "td" | "th" => (
-            &["td", "th", "tr"],
-            &["table", "tbody", "tfoot", "thead", "tr"],
-        ),
-        _ => return None,
-    })
-}
-
-/// Whether the start tag `tag` may close an open element `own`, itself or with one around it.
-fn may_end(own: &str, tag: &str, around: &OpenElements) -> bool {
-    let near = |names: &[&str]| around.doubt || names.iter().any(|name| around.has(name));
-    let ends_paragraph = ENDS_PARAGRAPH.contains(&tag) || ENDS_PARAGRAPH_TOO.contains(&tag);
-    let closes_outer = match tag {
-        "button" => own == tag || near(&[tag]),
-        "input" | "select" if own == "select" => true,
-        "hr" | "input" | "optgroup" | "option" | "select" => {
-            near(&["optgroup", "option", "select"])
-        }
-        "rb" | "rp" | "rt" | "rtc" => near(&["ruby"]),
-        "table" => own == tag || near(&[tag]),
-        "td" | "th" if own == "tr" => false,
-        _ if TABLE_CONTENT.contains(&tag) => near(&["table"]),
-        _ => false,
-    };
-    if closes_outer || (LEAVES_FOREIGN.contains(&tag) && near(&["math", "svg"])) {
-        return true;
-    }
-    let item = match tag {
-        "li" => near(&["li"]),
-        "dd" | "dt" => near(&["dd", "dt"]),
-        _ => false,
-    };
-    match own {
-        "p" => ends_paragraph,
-        "li" => tag == "li",
-        "dd" | "dt" => matches!(tag, "dd" | "dt"),
-        "address" | "div" => item,
-        "form" => tag == "form",
-        _ if HEADINGS.contains(&own) => HEADINGS.contains(&tag),
-        _ if SPECIAL.contains(&own) => false,
-        // Nothing keeps what closes an element around it from closing it too.
-        _ => {
-            own == tag
-                || item
-                || (matches!(tag, "a" | "nobr") && near(&[tag]))
-                || (ends_paragraph && near(&["p"]))
-        }
-    }
-}
-
-/// How firmly an element stays open: the end tag of another element closes it on the way only
-/// when that one ranks higher, or when it is inline.
-fn rank(name: &str) -> usize {
-    match name {
-        "p" => 1,
-        "dd" | "dt" | "li" => 2,
-        "td" | "th" => 3,
-        "tr" => 4,
-        "tbody" | "tfoot" | "thead" => 5,
-        _ if INLINE.contains(&name) => 0,
-        _ => SEALED,
-    }
-}
-
-/// The elements open at a point, erring towards keeping one open.
-#[derive(Default)]
-struct OpenElements {
-    /// Each with, per rank from 1 up, one past the depth of the innermost element of at least
-    /// that rank at or below it, so a lookup never walks the stack.
-    stack: Vec<(String, [usize; SEALED])>,
-    depths: HashMap<String, Vec<usize>>,
-    /// A browser may hold other elements open than these: a tag was shown as text or may be a
-    /// part of another, or an end tag was ignored.
-    doubt: bool,
-    /// The text names a formatting element, which a browser may reopen inside any later element.
-    formatting: bool,
-    /// The text starts more than one table, and a browser may have closed one kept open here.
-    several_tables: bool,
-    text_content: TextContent,
-}
-
-/// What a browser reads as the content of an element such as `textarea`, and not as markup.
-#[derive(Clone, Copy)]
-enum TextContent {
-    /// The text before this position, where the last such element ends.
-    Until(usize),
-    /// Such an element never ends, so what follows it is not told apart any more.
-    Unended,
-}
-
-impl Default for TextContent {
-    fn default() -> Self {
-        Self::Until(0)
-    }
-}
-
-impl OpenElements {
-    fn of(text: &str) -> Self {
-        let mut open = Self::default();
-        let mut tables = 0_usize;
-        for after in text.split('<').skip(1) {
-            let name = after
-                .split(|c| u8::try_from(c).is_ok_and(ends_name))
-                .next()
-                .unwrap_or_default();
-            open.formatting |= FORMATTING
-                .iter()
-                .any(|formatting| name.eq_ignore_ascii_case(formatting));
-            tables += usize::from(name.eq_ignore_ascii_case("table"));
-        }
-        open.several_tables = tables > 1;
-        open
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.depths
-            .get(name)
-            .is_some_and(|depths| !depths.is_empty())
-    }
-
-    fn innermost(&self) -> Option<&str> {
-        self.stack.last().map(|(name, _)| name.as_str())
-    }
-
-    fn open(&mut self, name: &str) {
-        let mut holds = self.stack.last().map_or([0; SEALED], |&(_, holds)| holds);
-        let past = self.stack.len() + 1;
-        for held in holds.iter_mut().take(rank(name)) {
-            *held = past;
-        }
-        self.depths
-            .entry(name.to_string())
-            .or_default()
-            .push(self.stack.len());
-        self.stack.push((name.to_string(), holds));
-    }
-
-    /// Whether a browser reads the tag at `at` as text.
-    const fn reads_as_text(&self, at: usize) -> bool {
-        matches!(self.text_content, TextContent::Until(end) if at < end)
-    }
-
-    /// Takes in the start tag of `name`, whose content starts at `at`.
-    fn note_text_content(&mut self, name: &str, at: usize, source: &Source<'_>) {
-        let holds_text = matches!(
-            name,
-            "iframe" | "noembed" | "noframes" | "style" | "textarea" | "title" | "xmp"
-        );
-        let TextContent::Until(last_end) = self.text_content else {
-            return;
-        };
-        // Inside `svg` and `math` these hold markup like any other element.
-        if !holds_text || at <= last_end || self.has("svg") || self.has("math") {
-            return;
-        }
-        self.text_content = source
-            .text_content_end(name, at)
-            .map_or(TextContent::Unended, TextContent::Until);
-    }
-
-    /// Takes in a tag outside a removal, ending at `end`; a browser may not read an `unsure` one.
-    fn note(&mut self, tag: &Tag<'_>, unsure: bool, end: usize, source: &Source<'_>) {
-        let name = tag.name.as_str();
-        let void = is_void(name);
-        // A browser ignores a table part outside a table.
-        let ignored = TABLE_CONTENT.contains(&name) && !self.has("table");
-        if unsure {
-            self.doubt |= !void;
-        } else if tag.closing {
-            self.close(name);
-        } else if !void && !ignored {
-            self.open(name);
-            self.note_text_content(name, end, source);
-        }
-    }
-
-    /// Closes the innermost `name` and what an end tag of it closes too. An end tag a browser
-    /// may ignore closes nothing.
-    fn close(&mut self, name: &str) {
-        let Some(&depth) = self.depths.get(name).and_then(|depths| depths.last()) else {
-            return;
-        };
-        let in_the_way = self
-            .stack
-            .last()
-            .and_then(|(_, holds)| holds.get(rank(name).max(1) - 1));
-        if in_the_way.is_some_and(|&past| past > depth + 1) {
-            self.doubt = true;
-            return;
-        }
-        for (closed, _) in self.stack.drain(depth..) {
-            if let Some(depths) = self.depths.get_mut(&closed) {
-                depths.pop();
-            }
-        }
-    }
-}
-
-fn is_transparent(name: &str) -> bool {
-    name == "p" || INLINE.contains(&name)
-}
-
-/// What, opened inside an element, keeps its end tag from closing it.
-#[derive(Clone, Copy)]
-enum Blockers {
-    /// Any of [`SPECIAL`].
-    Special,
-    /// Any hidden element.
-    Hidden,
-    Named(&'static [&'static str]),
-    /// [`SCOPE`] and these.
-    Scope(&'static [&'static str]),
-}
-
-impl Blockers {
-    /// Those of the element `name`.
-    fn of(name: &str, in_table: bool) -> Self {
-        match name {
-            "li" => Self::Scope(&["ol", "ul"]),
-            "p" => Self::Scope(&["button"]),
-            "table" => Self::Named(&["table", "template"]),
-            // A browser ignores a table part outside a table.
-            _ if TABLE_CONTENT.contains(&name) && !in_table => Self::Hidden,
-            _ if TABLE_CONTENT.contains(&name) => Self::Named(&["table", "template"]),
-            "dialog" => Self::Scope(&[]),
-            // The end tag of a `form` leaves what it holds open.
-            "form" | "math" | "svg" => Self::Special,
-            _ if SPECIAL.contains(&name) => Self::Scope(&[]),
-            _ => Self::Special,
-        }
-    }
-}
-
-/// The elements open inside a hidden one, by position; the hidden one stands at 0.
-///
-/// A browser may have closed, or never opened, any of them. An end tag takes out its own element,
-/// and [`CLOSED_WITH_PARENT`] above it only where a browser surely has that element open too.
-#[derive(Default)]
-struct Inner {
-    /// The positions of the open elements of each name, innermost last.
-    positions: HashMap<String, Vec<usize>>,
-    special: BTreeSet<usize>,
-    hidden: BTreeSet<usize>,
-    /// The hidden ones a browser reopens.
-    reopened: BTreeSet<usize>,
-    /// Those a browser surely has open.
-    certain: BTreeSet<usize>,
-    /// How many are neither inline nor a paragraph.
-    blocks: usize,
-    len: usize,
-    opened: usize,
-    /// A tag that closes `svg` and `math` was seen.
-    left_foreign: bool,
-    /// An `<x/>` in `svg` or `math` was taken as empty that would count if it were open.
-    took_as_empty: bool,
-    /// Those `</form>` does not close.
-    past_form: BTreeSet<usize>,
-}
-
-impl Inner {
-    fn innermost(&self, name: &str) -> Option<usize> {
-        self.positions.get(name)?.last().copied()
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.innermost(name).is_some()
-    }
-
-    /// Whether an end that reaches the element holding these is certain to.
-    const fn are_transparent(&self) -> bool {
-        self.blocks == 0
-    }
-
-    /// Whether a hidden element stays open past `</form>`, which closes what is on top of the
-    /// stack as long as it is one of [`CLOSED_BY_FORM`].
-    fn hidden_past_form(&self) -> bool {
-        self.hidden
-            .first()
-            .is_some_and(|first| self.past_form.last().is_some_and(|kept| first <= kept))
-    }
-
-    /// Whether nothing but `names` is open.
-    fn holds_only(&self, names: &[&str]) -> bool {
-        let found: usize = names
-            .iter()
-            .filter_map(|&name| self.positions.get(name))
-            .map(Vec::len)
-            .sum();
-        found == self.len
-    }
-
-    fn innermost_of(&self, names: &[&str]) -> Option<usize> {
-        names.iter().filter_map(|name| self.innermost(name)).max()
-    }
-
-    /// The element the end tag of `name` closes: that of any heading closes the innermost one.
-    fn closed_by<'a>(&self, name: &'a str) -> &'a str {
-        if !HEADINGS.contains(&name) {
-            return name;
-        }
-        HEADINGS
-            .iter()
-            .filter_map(|&heading| Some((self.innermost(heading)?, heading)))
-            .max()
-            .map_or(name, |(_, heading)| heading)
-    }
-
-    /// A browser may not have open what stands at `at` and above.
-    fn distrust(&mut self, at: usize) {
-        while self.certain.last().is_some_and(|&found| found >= at) {
-            self.certain.pop_last();
-        }
-    }
-
-    /// Distrusts what the start tag of `name` may close.
-    fn distrust_replaced(&mut self, name: &str) {
-        let replaced = match name {
-            "button" | "li" | "select" | "table" => self.innermost(name),
-            "dd" | "dt" => self.innermost_of(&["dd", "dt"]),
-            _ if HEADINGS.contains(&name) => self.innermost_of(HEADINGS),
-            _ if TABLE_CONTENT.contains(&name) => self.innermost("table").map(|at| at + 1),
-            _ => None,
-        };
-        let paragraph = self
-            .innermost("p")
-            .filter(|_| ENDS_PARAGRAPH.contains(&name));
-        if let Some(at) = replaced.into_iter().chain(paragraph).min() {
-            self.distrust(at);
-        }
-    }
-
-    /// Opens `name`; `foreign` says whether it stands in `svg` or `math`.
-    fn open(&mut self, name: &str, hidden: bool, foreign: bool) {
-        // A second `select` closes the first instead of opening.
-        let mut sure = !foreign && !NOT_OPENED.contains(&name);
-        sure &= !(name == "select" && self.has(name));
-        // A table part is surely one only inside a table that surely is.
-        sure &= !TABLE_CONTENT.contains(&name)
-            || self
-                .innermost("table")
-                .is_some_and(|at| self.certain.contains(&at));
-        self.distrust_replaced(name);
-        // A start tag may break out of `svg` and `math`, closing what is open in them.
-        if let Some(at) = self.innermost_of(&["math", "svg"]) {
-            self.distrust(at + 1);
-        }
-        self.opened += 1;
-        self.len += 1;
-        if sure {
-            self.certain.insert(self.opened);
-        }
-        self.positions
-            .entry(name.to_string())
-            .or_default()
-            .push(self.opened);
-        if SPECIAL.contains(&name) {
-            self.special.insert(self.opened);
-        }
-        if !CLOSED_BY_FORM.contains(&name) {
-            self.past_form.insert(self.opened);
-        }
-        if hidden {
-            self.hidden.insert(self.opened);
-            if FORMATTING.contains(&name) {
-                self.reopened.insert(self.opened);
-            }
-        }
-        self.blocks += usize::from(!is_transparent(name));
-    }
-
-    /// Whether one of `blockers` is open above the position `at`.
-    fn blocked(&self, blockers: Blockers, at: usize) -> bool {
-        let above = |name: &&str| self.innermost(name).is_some_and(|found| found > at);
-        match blockers {
-            Blockers::Special => self.special.last().is_some_and(|&found| found > at),
-            Blockers::Hidden => self.hidden.last().is_some_and(|&found| found > at),
-            Blockers::Named(names) => names.iter().any(above),
-            Blockers::Scope(names) => SCOPE.iter().chain(names).any(above),
-        }
-    }
-
-    /// Takes out the innermost `name`, unless a browser may ignore its end tag.
-    fn close(&mut self, name: &str, blockers: Blockers) {
-        let Some(at) = self.innermost(name) else {
-            return;
-        };
-        if self.blocked(blockers, at) {
-            self.distrust(at);
-            return;
-        }
-        let sure = self.certain.contains(&at);
-        self.take_innermost(name);
-        // A paragraph holds none of these, so its end tag says nothing about them.
-        if sure && name != "p" && matches!(blockers, Blockers::Scope(_) | Blockers::Named(_)) {
-            for &child in CLOSED_WITH_PARENT {
-                while self.innermost(child).is_some_and(|found| found > at) {
-                    self.take_innermost(child);
-                }
-            }
-        }
-        self.distrust(at);
-    }
-
-    fn take_innermost(&mut self, name: &str) {
-        let Some(at) = self.positions.get_mut(name).and_then(Vec::pop) else {
-            return;
-        };
-        self.special.remove(&at);
-        self.past_form.remove(&at);
-        self.hidden.remove(&at);
-        self.reopened.remove(&at);
-        self.certain.remove(&at);
-        self.len -= 1;
-        self.blocks -= usize::from(!is_transparent(name));
-    }
-}
-
-/// Where a removed element began.
-#[derive(Clone, Copy)]
-enum Origin {
-    Markup,
-    /// In code, where its own tags count like any others. `end` is set when a renderer certainly
-    /// reads that code as code, so nothing after it is hidden.
-    Code {
-        end: Option<usize>,
-    },
-}
-
-impl Origin {
-    /// Of a removal starting with the tag at `tag`.
-    fn of(tag: &Range<usize>, in_code: bool, code: &Code) -> Self {
-        if !in_code {
-            return Self::Markup;
-        }
-        Self::Code {
-            end: code.certain_end(tag.start).filter(|&end| tag.end <= end),
-        }
-    }
-}
-
-/// A hidden element whose content is being removed.
-struct Skip {
-    origin: Origin,
-    name: String,
-    /// Its own start tag hides it, rather than only naming an element that is dropped.
-    hidden: bool,
-    inner: Inner,
-    /// An element opened inside it whose content is text up to its own end tag.
-    raw_text: Option<String>,
-    /// An end tag of an element around it was seen, which a browser may have ended it with.
-    outer_ended: bool,
-    /// What a browser may have ended it at was seen in it.
-    may_have_ended: bool,
-    unseen: Unseen,
-    end: End,
-}
-
-/// The elements Markdown opens and closes that are no tags in the text.
-#[derive(Clone, Copy)]
-enum Unseen {
-    None,
-    /// They may start with the line that ends here.
-    After(usize),
-    Possible,
-}
-
-/// What ends a [`Skip`].
-enum End {
-    /// Nothing: the rest of the text goes.
-    Never,
-    /// Its own end tag.
-    Tag {
-        /// Written `<x/>`, which is often meant as empty.
-        self_closing: bool,
-    },
-    /// Also what HTML takes as its end without one, when that is certain.
-    Implied {
-        before: &'static [&'static str],
-        within: &'static [&'static str],
-        /// Something in it could not be read, so only its own end tag is trusted.
-        doubt: bool,
-    },
-}
-
-/// What a tag does to a [`Skip`].
-enum Step {
-    Inside,
-    /// The tag is the end of the hidden element and goes with it.
-    Ended,
-    /// The hidden element ended before the tag, which is read as usual.
-    EndedBefore,
-}
-
-/// How sure the scan is that a browser reads a tag where it stands.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Standing {
-    /// Markup wherever Markdown is rendered.
-    Block,
-    /// Markup, unless it stands in a construct the scan does not know, such as a link title.
-    Inline,
-    /// May be shown as text: in code, or escaped.
-    Text,
-}
-
-impl Skip {
-    /// Skips the element `name`; without `may_imply_end` only its own end tag ends it.
-    fn new(tag: Tag<'_>, around: &OpenElements, may_imply_end: bool) -> Self {
-        let hidden = is_hidden(&tag);
-        let Tag {
-            name, self_closing, ..
-        } = tag;
-        // A browser ignores a table part outside a table, so nothing implies its end.
-        let ignored = TABLE_CONTENT.contains(&name.as_str()) && !around.has("table");
-        // A `select` inside another only closes that one.
-        let ignored_select = name == "select" && around.has("select");
-        let end = match implied_end(&name).filter(|_| may_imply_end && !ignored) {
-            _ if name == "plaintext" => End::Never,
-            Some((before, within)) => End::Implied {
-                before,
-                within,
-                doubt: false,
-            },
-            None => End::Tag { self_closing },
-        };
-        Self {
-            origin: Origin::Markup,
-            hidden,
-            name,
-            inner: Inner::default(),
-            raw_text: None,
-            outer_ended: false,
-            may_have_ended: ignored_select,
-            unseen: Unseen::None,
-            end,
-        }
-    }
-
-    fn among(self, unseen: Unseen) -> Self {
-        Self { unseen, ..self }
-    }
-
-    fn begun_in(self, origin: Origin) -> Self {
-        Self { origin, ..self }
-    }
-
-    fn endless(self) -> Self {
-        Self {
-            end: End::Never,
-            ..self
-        }
-    }
-
-    /// Where the code it began in ends, if it cannot outlive that code.
-    fn code_end(&self) -> Option<usize> {
-        match self.origin {
-            Origin::Code { end } => end,
-            Origin::Markup => None,
-        }
-    }
-
-    /// Where in `text`, which starts at `at` and holds no tag, the removal stops by itself.
-    fn stops_in(
-        &self,
-        text: &str,
-        at: usize,
-        syntax: Syntax,
-        around: &OpenElements,
-    ) -> Option<usize> {
-        self.code_end()
-            .map(|end| end - at)
-            .filter(|&end| end <= text.len())
-            .or_else(|| {
-                self.paragraph_end(text, around).filter(|_| {
-                    matches!(
-                        syntax,
-                        Syntax::Markdown {
-                            lines_kept: true,
-                            ..
-                        }
-                    )
-                })
-            })
-    }
-
-    /// Marks a skip that holds something the scan cannot read.
-    fn doubt(&mut self) {
-        self.may_have_ended = true;
-        self.inner.left_foreign = true;
-        self.inner.certain.clear();
-        if let End::Implied { doubt, .. } = &mut self.end {
-            *doubt = true;
-        }
-    }
-
-    /// What `tag` does, `around` being the elements open around the hidden one.
-    fn step(&mut self, tag: &Tag<'_>, standing: Standing, around: &OpenElements) -> Step {
-        if matches!(self.end, End::Never) {
-            return Step::Inside;
-        }
-        self.note_end(tag, around);
-        if let Some(raw) = &self.raw_text {
-            if tag.closing && *raw == tag.name {
-                self.raw_text = None;
-            }
-            return Step::Inside;
-        }
-        if !tag.closing {
-            return self.start_tag(tag, standing, around);
-        }
-        self.note_outer_end(&tag.name, around);
-        if standing == Standing::Text {
-            // A browser may read it all the same.
-            if let Some(at) = self.inner.innermost(self.inner.closed_by(&tag.name)) {
-                self.inner.distrust(at);
-            }
-            Step::Inside
-        } else {
-            self.end_tag(&tag.name, standing, around)
-        }
-    }
-
-    fn note_end(&mut self, tag: &Tag<'_>, around: &OpenElements) {
-        let name = tag.name.as_str();
-        if tag.closing {
-            let outer_part = TABLE_CONTENT.contains(&name) || name == "table";
-            let heading = HEADINGS.contains(&name) && HEADINGS.contains(&self.name.as_str());
-            self.may_have_ended |= (outer_part || heading)
-                && name != self.name
-                && !self.inner.has(self.inner.closed_by(name));
-            self.inner.left_foreign |= matches!(name, "br" | "p");
-        } else {
-            self.may_have_ended |= may_end(&self.name, name, around);
-            self.inner.left_foreign |= LEAVES_FOREIGN.contains(&name);
-        }
-    }
-
-    fn note_outer_end(&mut self, name: &str, around: &OpenElements) {
-        let name = self.inner.closed_by(name);
-        if name == self.name || self.inner.has(name) {
-            return;
-        }
-        self.outer_ended |= if HEADINGS.contains(&name) {
-            HEADINGS.iter().any(|heading| around.has(heading))
-        } else {
-            around.has(name)
-        };
-    }
-
-    fn start_tag(&mut self, tag: &Tag<'_>, standing: Standing, around: &OpenElements) -> Step {
-        let name = tag.name.as_str();
-        // An author may rely on what follows to hide the text, not on `<x/>`.
-        if matches!(self.end, End::Tag { self_closing: true }) && removes_content(tag) {
-            self.end = End::Never;
-            return Step::Inside;
-        }
-        // Only a repeat of the name counts in raw text, so that no less is removed than the
-        // author may have meant.
-        if RAW_TEXT.contains(&self.name.as_str()) {
-            if name == self.name && !matches!(name, "script" | "style") {
-                self.inner.open(name, false, false);
-            }
-            return Step::Inside;
-        }
-        if name == "plaintext" {
-            self.end = End::Never;
-            return Step::Inside;
-        }
-        if let End::Implied {
-            before,
-            doubt: false,
-            ..
-        } = self.end
-            && standing == Standing::Block
-            && self.inner.are_transparent()
-            && before.contains(&name)
-        {
-            return Step::EndedBefore;
-        }
-        // Inside `svg` and `math` a browser reads markup everywhere, and `<x/>` is empty.
-        let foreign = matches!(self.name.as_str(), "math" | "svg")
-            || self.inner.has("math")
-            || self.inner.has("svg");
-        if foreign
-            && tag.self_closing
-            && !self.inner.left_foreign
-            && self.inner.innermost_of(HOLDS_HTML).is_none()
-            && !matches!(self.unseen, Unseen::Possible)
-        {
-            self.inner.took_as_empty |= (self.name == "form" && self.hidden)
-                || removes_content(tag)
-                || SPECIAL.contains(&name);
-            return Step::Inside;
-        }
-        let ignored =
-            TABLE_CONTENT.contains(&name) && !around.has("table") && !self.inner.has("table");
-        if RAW_TEXT.contains(&name) {
-            self.may_have_ended |= foreign && self.inner.left_foreign;
-            if !foreign {
-                self.raw_text = Some(name.to_string());
-            } else if !tag.self_closing {
-                self.inner.open(name, removes_content(tag), foreign);
-            }
-        } else if !ignored && !is_void(name) && !tag.closes_itself() {
-            self.inner.open(name, removes_content(tag), foreign);
-        }
-        Step::Inside
-    }
-
-    /// Whether what follows its own end tag may still be hidden by what is open inside it.
-    fn outlives_end_tag(&self, around: &OpenElements) -> bool {
-        let unseen = matches!(self.unseen, Unseen::Possible);
-        // A browser may ignore a table part that is not surely inside a table.
-        let loose_part = TABLE_CONTENT.contains(&self.name.as_str())
-            && (!around.has("table") || around.doubt || around.several_tables);
-        // An unclosed `template` around hides whatever follows.
-        if unseen || loose_part || around.has("template") {
-            let kept = self.may_outlive_unseen_blocks();
-            if kept || unseen {
-                return kept;
-            }
-        }
-        match self.name.as_str() {
-            // A `form` end tag takes out the form alone. What stays open in a hidden one is still
-            // inside it; after a shown one only what is hidden itself matters.
-            "form" => {
-                let loose = self.may_have_ended
-                    || self.outer_ended
-                    || around.doubt
-                    // One reopened on top keeps `</form>` from closing what is under it.
-                    || around.formatting
-                    || ["math", "svg", "table"].iter().any(|name| around.has(name))
-                    || self.inner.blocked(Blockers::Scope(&[]), 0);
-                (self.hidden && !self.inner.holds_only(CLOSED_BY_FORM))
-                    || self.inner.hidden_past_form()
-                    || (loose && !self.inner.hidden.is_empty())
-            }
-            // What breaks out of `svg` and `math` stays open after their end tag.
-            "math" | "svg" if !self.inner.hidden.is_empty() => true,
-            // It may have ended already, leaving the hidden element open.
-            _ if (self.outer_ended || self.may_have_ended) && !self.inner.hidden.is_empty() => true,
-            _ => !self.inner.reopened.is_empty(),
-        }
-    }
-
-    /// The same where Markdown may have opened or closed elements unseen, so that any element
-    /// which something can end counts as ended.
-    fn may_outlive_unseen_blocks(&self) -> bool {
-        match self.name.as_str() {
-            _ if self.inner.took_as_empty => true,
-            "form" if self.hidden => !self.inner.holds_only(CLOSED_BY_FORM),
-            "form" | "math" | "svg" if !self.inner.hidden.is_empty() => true,
-            name if (self.outer_ended
-                || implied_end(name).is_some()
-                || HEADINGS.contains(&name))
-                && !self.inner.hidden.is_empty() =>
-            {
-                true
-            }
-            _ => !self.inner.reopened.is_empty(),
-        }
-    }
-
-    fn end_tag(&mut self, name: &str, standing: Standing, around: &OpenElements) -> Step {
-        let name = self.inner.closed_by(name);
-        if self.inner.has(name) {
-            let in_table = around.has("table") || self.inner.has("table");
-            self.inner.close(name, Blockers::of(name, in_table));
-            return Step::Inside;
-        }
-        // What may have ended it unnoticed also keeps an implied end from being certain.
-        let reached = match self.end {
-            End::Implied { .. } => self.inner.are_transparent(),
-            // No element a `form` holds stops its end tag.
-            End::Never | End::Tag { .. } => {
-                self.name == "form"
-                    || !self
-                        .inner
-                        .blocked(Blockers::of(&self.name, around.has("table")), 0)
-            }
-        };
-        if reached {
-            if name == self.name {
-                if self.outlives_end_tag(around) {
-                    return Step::Inside;
-                }
-                return Step::Ended;
-            }
-            if let End::Implied {
-                within,
-                doubt: false,
-                ..
-            } = self.end
-                && !around.doubt
-                && standing == Standing::Block
-                && around.innermost() == Some(name)
-                && within.contains(&name)
-            {
-                return Step::EndedBefore;
-            }
-        }
-        Step::Inside
-    }
-
-    /// Where a Markdown paragraph that is hidden stops in `text`: at a blank line followed by
-    /// a line that a renderer shows as a block of its own.
-    fn paragraph_end(&self, text: &str, around: &OpenElements) -> Option<usize> {
-        if !matches!(self.end, End::Implied { doubt: false, .. }) {
-            return None;
-        }
-        if self.name != "p"
-            || around.doubt
-            || self.raw_text.is_some()
-            || !self.inner.are_transparent()
-            || RAW_BLOCK.iter().any(|name| around.has(name))
-        {
-            return None;
-        }
-        let mut offset = 0;
-        let mut blank = None;
-        for line in text.split_inclusive('\n') {
-            if is_blank_line(line) {
-                // The first piece only ends the line the text starts on.
-                if offset > 0 && line.ends_with('\n') {
-                    blank = blank.or(Some(offset));
-                }
-            } else if let Some(at) = blank {
-                // Raw HTML stays in the paragraph, and a link definition renders as nothing.
-                return (!line.trim_start().starts_with(['<', '['])).then_some(at);
-            }
-            offset += line.len();
-        }
-        None
-    }
-}
-
-/// Whether the text the filters see has the lines of `source`: decoding and cleaning can turn
-/// a line a renderer shows into a blank one, or add one.
-fn keeps_lines(text: &str, source: &str) -> bool {
-    let shape = |text: &str| {
-        text.split('\n')
-            .fold((0_usize, 0_usize), |(lines, blank), line| {
-                (lines + 1, blank + usize::from(is_blank_line(line)))
-            })
-    };
-    shape(text) == shape(source)
-}
-
-/// How the tag at `start` of `text` stands.
-fn standing(text: &str, start: usize, syntax: Syntax, code: &Code) -> Standing {
-    let Syntax::Markdown { lines_kept, .. } = syntax else {
-        return Standing::Block;
-    };
-    let before = text.as_bytes().get(..start).unwrap_or_default();
-    if code.contains(start) || before.last() == Some(&b'\\') {
-        return Standing::Text;
-    }
-    let indent = before
-        .iter()
-        .rev()
-        .take(4)
-        .take_while(|&&b| b == b' ')
-        .count();
-    let starts_line = indent <= 3
-        && before
-            .get(..before.len() - indent)
-            .is_some_and(|head| head.last().is_none_or(|&b| b == b'\n'));
-    if lines_kept && starts_line {
-        Standing::Block
-    } else {
-        Standing::Inline
-    }
-}
-
-enum Token<'a> {
-    Text(&'a str),
-    /// A surviving tag.
-    Tag {
-        tag: Tag<'a>,
-        /// As written.
-        raw: &'a str,
-        in_code: bool,
-        /// Whether an end tag of this name follows.
-        closed_later: bool,
-    },
-}
-
-/// What the scanned text is written in.
-#[derive(Clone, Copy)]
-enum Syntax {
-    /// Autolinks are kept when plain `https`, and blank lines end paragraphs.
-    Markdown {
-        /// Whether the text still has the lines of its source, see [`keeps_lines`].
-        lines_kept: bool,
-        /// Whether the publisher wrote it as Markdown. Text converted from another format holds
-        /// a tag only where a reader is shown one.
-        authored: bool,
-    },
-    Html,
-}
-
-/// Whether at most one element of `text` hides its content. Where more do, one may stand
-/// inside another or follow it in ways the scan cannot follow, so only an element's own end tag
-/// ends it, and no end is implied.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
-fn hides_at_most_once(text: &str) -> bool {
-    let budget = text.len().saturating_mul(2) + MAX_TAG_BYTES;
-    let mut scanned = 0;
-    let mut hiding = 0;
-    for (at, _) in text.match_indices('<') {
-        if scanned > budget {
-            return false;
-        }
-        let tag = parse_tag(&text[at..], Reading::Cut, &mut scanned);
-        hiding += usize::from(tag.is_some_and(|tag| starts_hidden(&tag)));
-        if hiding > 1 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Where a browser's reading of a `<` the scan cannot read ends: the tags before it may be
-/// part of that one.
-fn unread_end(text: &str) -> usize {
-    text.find('>')
-        .filter(|&end| {
-            !text
-                .get(..end)
-                .is_some_and(|read| read.contains(['"', '\'']))
-        })
-        .map_or(usize::MAX, |end| end + 1)
-}
-
-/// The length of the comment whose body starts `comment`, its `<!--` not counted, or `None` when
-/// it never closes.
-fn skip_comment(comment: &str, skipping: &mut Option<Skip>, unread: &mut usize) -> Option<usize> {
-    let end = comment.find("-->");
-    let body = end.and_then(|end| comment.get(..end)).unwrap_or(comment);
-    // A browser ends these comments sooner, so what they hold may be tags.
-    if body.starts_with('>') || body.starts_with("->") || body.contains("--!>") {
-        *unread = usize::MAX;
-        if let Some(skip) = skipping {
-            skip.doubt();
-        }
-    }
-    end.map(|end| end + 3)
-}
-
-/// Notes the `<` at `at`, starting `rest`, that does not read as a tag: a browser may still read
-/// one there, up to the next `>`.
-fn note_unreadable(rest: &str, at: usize, skipping: &mut Option<Skip>, unread: &mut usize) {
-    let opens = rest
-        .as_bytes()
-        .get(1)
-        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'/');
-    if !opens {
-        return;
-    }
-    if let Some(skip) = skipping {
-        skip.doubt();
-    }
-    // Inside an unread stretch the end is the same, so it is not searched for again.
-    if at >= *unread {
-        *unread = at.saturating_add(unread_end(rest));
-    }
-}
-
-/// Where a browser ends the content of the raw-text element `name`. In a `script`,
-/// `<!--<script>` makes the next `</script>` part of that content.
-fn end_tag_at(text: &str, name: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let tag_at = |at: usize, open: &str| {
-        let after = bytes
-            .get(at..)
-            .and_then(|rest| rest.strip_prefix(open.as_bytes()));
-        after.is_some_and(|after| {
-            after
-                .get(..name.len())
-                .is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
-                && after.get(name.len()).is_some_and(|&byte| ends_name(byte))
-        })
-    };
-    let script = name == "script";
-    // The "escaped" and "double escaped" states of script data.
-    let (mut escaped, mut doubled) = (false, false);
-    for at in 0..bytes.len() {
-        let rest = bytes.get(at..).unwrap_or_default();
-        if script && rest.starts_with(b"<!--") {
-            escaped = true;
-        } else if escaped && rest.starts_with(b"-->") {
-            (escaped, doubled) = (false, false);
-        } else if tag_at(at, "</") {
-            if !doubled {
-                return Some(at);
-            }
-            doubled = false;
-        } else if escaped && tag_at(at, "<") {
-            doubled = true;
-        }
-    }
-    None
-}
-
-/// Where each element name is closed last.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
-fn last_closes(text: &str) -> HashMap<String, usize> {
-    let mut last_close = HashMap::new();
-    for (at, _) in text.match_indices("</") {
-        let name: String = text[at + 2..]
-            .chars()
-            .take_while(|&c| !u8::try_from(c).is_ok_and(ends_name))
-            .take(16)
-            .collect();
-        last_close.insert(name.to_ascii_lowercase(), at);
-    }
-    last_close
-}
-
-/// The lines of a Markdown text, looked up in order so each is read a bounded number of times.
-struct Lines {
-    markdown: bool,
-    /// The line break that ends the current line.
-    end: usize,
-    /// Whether the current line starts with a tag after a blank line, which no list item, quote
-    /// or paragraph holds.
-    outermost: bool,
-}
-
-impl Lines {
-    const fn new(syntax: Syntax) -> Self {
-        Self {
-            markdown: matches!(syntax, Syntax::Markdown { .. }),
-            end: 0,
-            outermost: false,
-        }
-    }
-
-    /// What a removal at `at` has to expect; `at` only grows from call to call.
-    fn unseen_from(&mut self, text: &str, at: usize) -> Unseen {
-        if !self.markdown {
-            return Unseen::None;
-        }
-        if self.end <= at {
-            const BREAKS: [char; 2] = ['\n', '\r'];
-            let (before, rest) = text.split_at_checked(at).unwrap_or_default();
-            self.end = rest.find(BREAKS).map_or(usize::MAX, |found| at + found);
-            let start = before.rfind(BREAKS).map_or(0, |found| found + 1);
-            let (above, line) = text.split_at_checked(start).unwrap_or_default();
-            let above = above.strip_suffix(BREAKS).unwrap_or(above);
-            let above = above.rsplit(BREAKS).next().unwrap_or_default();
-            self.outermost = line.starts_with('<') && is_blank_line(above);
-        }
-        if self.outermost {
-            Unseen::After(self.end)
-        } else {
-            Unseen::Possible
-        }
-    }
-}
-
-/// The text a scan reads, and what is known of all of it.
-struct Source<'a> {
-    text: &'a str,
-    syntax: Syntax,
-    code: &'a Code,
-    /// Where each element name is closed last.
-    last_close: HashMap<String, usize>,
-    /// Where the last comment is closed, found once: a search per `<!--` is quadratic.
-    last_comment_close: Option<usize>,
-}
-
-impl<'a> Source<'a> {
-    fn new(text: &'a str, syntax: Syntax, code: &'a Code) -> Self {
-        Self {
-            text,
-            syntax,
-            code,
-            last_close: last_closes(text),
-            last_comment_close: text.rfind("-->"),
-        }
-    }
-
-    /// Whether `<!` or `<?` at `at`, starting `rest` in code, is no comment to remove.
-    fn is_code_operator(&self, rest: &str, at: usize) -> bool {
-        if rest.starts_with("<!--") {
-            self.last_comment_close.is_none_or(|close| close < at)
-        } else {
-            rest.starts_with("<!") || rest.starts_with("<?")
-        }
-    }
-
-    fn closes_after(&self, name: &str, at: usize) -> bool {
-        self.last_close.get(name).is_some_and(|&close| close >= at)
-    }
-
-    /// Where the text content of `name` that starts at `at` ends.
-    fn text_content_end(&self, name: &str, at: usize) -> Option<usize> {
-        if !self.closes_after(name, at) {
-            return None;
-        }
-        end_tag_at(self.text.get(at..)?, name).map(|len| at + len)
-    }
-
-    /// Whether `tag` at `at` opens a `script` or `noscript` that no end tag follows: a browser
-    /// shows nothing after it. A tag a reader is shown, in code, escaped, as the content of an
-    /// element such as `textarea` or inside an earlier tag, opens nothing.
-    fn swallows_the_rest(
-        &self,
-        tag: &Tag<'_>,
-        at: usize,
-        unread: usize,
-        around: &OpenElements,
-    ) -> bool {
-        // A browser ends an unread tag with no quote in it at `unread`. A Markdown renderer may
-        // split such a tag, so only HTML has that one reading.
-        if matches!(self.syntax, Syntax::Html) && at < unread && unread < usize::MAX {
-            return false;
-        }
-        // ASSUMPTION: "escaped text" includes a tag that another format shows as prose.
-        let markup = match self.syntax {
-            Syntax::Html => true,
-            Syntax::Markdown { authored, .. } => {
-                // A backslash that is itself escaped escapes nothing.
-                let backslashes = self.text.get(..at).map_or(0, |before| {
-                    before.len() - before.trim_end_matches('\\').len()
-                });
-                let escaped = !backslashes.is_multiple_of(2);
-                authored && !escaped && !self.code.is_literal(at)
-            }
-        };
-        markup
-            && !around.reads_as_text(at)
-            && !tag.closing
-            && matches!(tag.name.as_str(), "script" | "noscript")
-            && !self.closes_after(&tag.name, at)
-    }
-
-    /// The removal starting at `at`, where the scan reads no tag but a browser does, and the
-    /// length of that tag.
-    fn removal_a_browser_starts(
-        &self,
-        rest: &str,
-        at: usize,
-        read_through: &mut usize,
-        around: &OpenElements,
-        lines: &mut Lines,
-    ) -> Option<(Skip, usize)> {
-        let tag = read_by_a_browser(rest, at, read_through)?;
-        let cuts = self.swallows_the_rest(&tag, at, 0, around);
-        if !cuts && !starts_hidden(&tag) {
-            return None;
-        }
-        let len = tag.len;
-        let skip = Skip::new(tag, around, false).among(lines.unseen_from(self.text, at));
-        Some((if cuts { skip.endless() } else { skip }, len))
-    }
-}
-
-/// The element a browser reads at `at`, where a `<` inside the tag cut the scan's own reading
-/// short. `read_through` keeps a stretch from being read twice.
-fn read_by_a_browser<'a>(rest: &'a str, at: usize, read_through: &mut usize) -> Option<Tag<'a>> {
-    if at < *read_through {
-        return None;
-    }
-    let mut read = 0;
-    let tag = parse_tag(rest, Reading::Browser, &mut read);
-    *read_through = at + read;
-    tag
-}
-
-/// Whether the tag at `start` goes with a hidden element, ending the skip where it ends it.
-fn swallowed(
-    skipping: &mut Option<Skip>,
-    tag: &Tag<'_>,
-    start: usize,
-    unread: usize,
-    standing: Standing,
-    around: &OpenElements,
-) -> bool {
-    let Some(skip) = skipping else {
-        return false;
-    };
-    if let Unseen::After(line_end) = skip.unseen {
-        // A `---` or `===` line makes a heading that no line start shows.
-        let ends_heading = tag.closing && HEADINGS.contains(&tag.name.as_str());
-        if line_end <= start || ends_heading {
-            skip.unseen = Unseen::Possible;
-        }
-    }
-    if start < unread && matches!(skip.end, End::Implied { .. }) {
-        skip.doubt();
-        return true;
-    }
-    let step = skip.step(tag, standing, around);
-    if !matches!(step, Step::Inside) {
-        *skipping = None;
-    }
-    !matches!(step, Step::EndedBefore)
-}
-
-/// Where the scan goes on from `at`, ending a removal whose code is over.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
-fn past_raw_text(skipping: &mut Option<Skip>, text: &str, at: usize) -> usize {
-    let Some(skip) = skipping else {
-        return at;
-    };
-    let end = skip.code_end();
-    if end.is_some_and(|end| end <= at) {
-        *skipping = None;
-        return at;
-    }
-    let Some(name) = skip.raw_text.as_deref() else {
-        return at;
-    };
-    let bound = end.unwrap_or(text.len());
-    at + end_tag_at(&text[at..bound], name).unwrap_or(bound - at)
-}
-
-/// Calls `emit` for text and for every tag that survives removal. Markdown keeps
-/// `<https://…>` and drops other `<scheme:…>` forms. In `code`, only what is hidden, loads or
-/// runs is removed; a bare `<name>` there is more likely a generic than an element.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
-fn scan(
-    text: &str,
-    syntax: Syntax,
-    code: &Code,
-    removed: &mut RemovedContent,
-    mut emit: impl FnMut(Token<'_>),
-) {
-    // So an opening tag that is never closed does not swallow the rest of the document.
-    let source = Source::new(text, syntax, code);
-    let mut scanned = 0;
-    let budget = text.len().saturating_mul(2) + MAX_TAG_BYTES;
-    let mut skipping: Option<Skip> = None;
-    let mut open_elements = OpenElements::of(text);
-    let mut lines = Lines::new(syntax);
-    // Tags before this may not be tags to a browser.
-    let mut unread = 0;
-    // Up to here the text was already read as one tag of a browser.
-    let mut read_through = 0;
-    let may_imply_end = hides_at_most_once(text);
-    let mut at = 0;
-    while at < text.len() {
-        at = past_raw_text(&mut skipping, text, at);
-        let rest = &text[at..];
-        let next = rest.find('<');
-        let mut before = &rest[..next.unwrap_or(rest.len())];
-        if let Some(skip) = &skipping {
-            match skip.stops_in(before, at, syntax, &open_elements) {
-                Some(end) => {
-                    skipping = None;
-                    before = &before[end..];
-                }
-                None => before = "",
-            }
-        }
-        if !before.is_empty() {
-            emit(Token::Text(before));
-        }
-        let Some(open) = next else { break };
-        at += open;
-        // A removal that ends with its code reads nothing past it.
-        let bound = skipping.as_ref().and_then(Skip::code_end);
-        let rest = &text[at..bound.unwrap_or(text.len())];
-        let in_code = skipping.is_none() && code.is_literal(at);
-        if in_code && source.is_code_operator(rest, at) {
-            emit(Token::Text("<"));
-            at += 1;
-            continue;
-        }
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            removed.comments += usize::from(skipping.is_none());
-            at +=
-                skip_comment(comment, &mut skipping, &mut unread).map_or(rest.len(), |len| len + 4);
-            continue;
-        }
-        if rest.starts_with("<!") || rest.starts_with("<?") {
-            removed.comments += usize::from(skipping.is_none());
-            at += rest.find('>').map_or(rest.len(), |end| end + 1);
-            continue;
-        }
-        if matches!(syntax, Syntax::Markdown { .. })
-            && !in_code
-            && skipping.is_none()
-            && let Some((url, len)) = autolink(rest)
-        {
-            if PublisherLink::parse(url).is_some() {
-                emit(Token::Text(&rest[..len]));
-            } else {
-                removed.links += 1;
-            }
-            at += len;
-            continue;
-        }
-        if scanned > budget {
-            // Too many unterminated tags: neutralise the rest rather than rescanning it.
-            removed.elements += 1;
-            at += 1;
-            continue;
-        }
-        let Some(tag) = parse_tag(rest, Reading::Cut, &mut scanned) else {
-            // A browser keeps a `<` inside a tag, so an element it hides may start here.
-            if skipping.is_none() {
-                if !in_code
-                    && let Some((skip, len)) = source.removal_a_browser_starts(
-                        rest,
-                        at,
-                        &mut read_through,
-                        &open_elements,
-                        &mut lines,
-                    )
-                {
-                    removed.elements += 1;
-                    at += len;
-                    skipping = Some(skip);
-                    continue;
-                }
-                emit(Token::Text("<"));
-            }
-            note_unreadable(rest, at, &mut skipping, &mut unread);
-            at += 1;
-            continue;
-        };
-        let raw = &rest[..tag.len];
-        let start = at;
-        at += tag.len;
-        let mut standing = standing(text, start, syntax, code);
-        // A code span of inline text hides its tags from a removal that began outside code.
-        if let Some(skip) = &mut skipping
-            && code.is_literal(start)
-        {
-            match skip.origin {
-                Origin::Markup => {
-                    skip.inner.certain.clear();
-                    skip.may_have_ended = true;
-                    continue;
-                }
-                Origin::Code { .. } => standing = Standing::Inline,
-            }
-        }
-        if swallowed(&mut skipping, &tag, start, unread, standing, &open_elements) {
-            continue;
-        }
-        let void = is_void(&tag.name);
-        let closed_later = source.closes_after(&tag.name, at);
-        // Nothing to remove: no attributes to load from and no content to hide.
-        if in_code && !tag.attributes.contains('=') && (void || !closed_later) {
-            open_elements.doubt |= !void;
-            emit(Token::Tag {
-                tag,
-                raw,
-                in_code,
-                closed_later,
-            });
-            continue;
-        }
-        if DROPPED_VOID.contains(&tag.name.as_str()) {
-            removed.images += 1;
-            continue;
-        }
-        let dropped =
-            DROPPED.contains(&tag.name.as_str()) || (!tag.closing && is_closed_by_default(&tag));
-        let hidden = !tag.closing && is_hidden(&tag);
-        let cuts = !in_code && source.swallows_the_rest(&tag, start, unread, &open_elements);
-        let removes = hidden || cuts || (dropped && closed_later);
-        if !tag.closing && !void && !tag.closes_itself() && removes {
-            removed.elements += 1;
-            let may_imply_end = may_imply_end && start >= unread && !in_code;
-            let skip = Skip::new(tag, &open_elements, may_imply_end)
-                .among(lines.unseen_from(text, start))
-                .begun_in(Origin::of(&(start..at), in_code, code));
-            skipping = Some(if cuts { skip.endless() } else { skip });
-            continue;
-        }
-        let unsure = start < unread || standing == Standing::Text;
-        open_elements.note(&tag, unsure, at, &source);
-        if dropped || hidden {
-            removed.elements += usize::from(!tag.closing);
-            continue;
-        }
-        emit(Token::Tag {
-            tag,
-            raw,
-            in_code,
-            closed_later,
-        });
-    }
-}
-
 /// A `<scheme:…>` autolink at the start of `text`: the URL and the construct's length.
 #[expect(
     clippy::string_slice,
@@ -2093,118 +309,838 @@ pub(super) fn autolink(text: &str) -> Option<(&str, usize)> {
     }
     let end = body
         .bytes()
-        .take(MAX_TAG_BYTES)
+        .take(MAX_AUTOLINK_BYTES)
         .position(|b| b == b'>' || b == b'<' || b.is_ascii_whitespace())?;
     (body.as_bytes().get(end) == Some(&b'>')).then(|| (&body[..end], end + 2))
 }
 
 /// Whether dropping the known tag loses no text. A bare start tag nothing closes, or one written
 /// like a type parameter (`Vec<S>`), may be a part of the prose.
-fn is_markup(tag: &Tag<'_>, raw: &str, closed_later: bool, before: &str) -> bool {
+fn is_markup(tag: &Written<'_>, closed_later: bool, before: &str) -> bool {
     let type_parameter = || {
-        raw.bytes().any(|b| b.is_ascii_uppercase())
+        tag.name.bytes().any(|b| b.is_ascii_uppercase())
             && before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
     };
     tag.closing
-        || VOID.contains(&tag.name.as_str())
-        || tag.attributes.contains('=')
+        || VOID.contains(&tag.lower)
+        || tag.attributed
         || (closed_later && !type_parameter())
 }
 
-/// Markdown with raw HTML: hidden and active elements removed, known tags dropped, other tags
-/// with attributes stripped of them, anything that is not HTML (`Vec<String>`) left as written.
-#[expect(
-    clippy::string_slice,
-    reason = "bounds are ASCII positions or come from char-boundary searches"
-)]
+/// A tag of a piece of HTML, as the output needs it.
+struct Written<'a> {
+    /// The name in the publisher's case.
+    name: &'a str,
+    lower: &'a str,
+    closing: bool,
+    self_closing: bool,
+    attributed: bool,
+}
+
+impl Written<'_> {
+    /// Writes what is left of the tag: nothing for a known one that carries no meaning, else the
+    /// tag without attributes.
+    fn write(&self, closed_later: bool, out: &mut String) {
+        let known = KNOWN.contains(&self.lower);
+        if known && !MEANINGFUL.contains(&self.lower) && is_markup(self, closed_later, out) {
+            let separates =
+                SEPARATING.contains(&self.lower) || ENDS_PARAGRAPH.contains(&self.lower);
+            if separates && !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            return;
+        }
+        out.push('<');
+        if self.closing {
+            out.push('/');
+        }
+        out.push_str(self.name);
+        if self.self_closing && !known {
+            out.push('/');
+        }
+        out.push('>');
+    }
+}
+
+/// The name of a tag as the publisher wrote it, looked for from `from` on.
+fn written_name<'a>(source: &'a str, from: &mut usize, lower: &'a str, closing: bool) -> &'a str {
+    let bytes = source.as_bytes();
+    let skip = 1 + usize::from(closing);
+    while let Some(at) = source.get(*from..).and_then(|rest| rest.find('<')) {
+        let start = *from + at + skip;
+        *from += at + 1;
+        let found = source.get(start..start + lower.len());
+        if let Some(found) = found.filter(|found| found.eq_ignore_ascii_case(lower))
+            && (!closing || bytes.get(start - 1) == Some(&b'/'))
+        {
+            return found;
+        }
+    }
+    lower
+}
+
+/// Writes publisher text so that a `<` which could start a tag stays quoted.
+fn push_quoted(text: &str, out: &mut String) {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let opens_tag = c == '<'
+            && chars
+                .peek()
+                .is_some_and(|&next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'));
+        match c {
+            _ if opens_tag => out.push_str("&lt;"),
+            '\u{a0}' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+/// What is remembered across the chunks of one document.
+struct Writer<'a> {
+    document: &'a Document,
+    /// Whether each open element of a name is shown, innermost last.
+    open: HashMap<&'a str, Vec<bool>>,
+    /// The last piece that closes each name.
+    last_close: HashMap<&'a str, usize>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(document: &'a Document) -> Self {
+        let last_close = document
+            .pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(at, piece)| match piece {
+                Piece::Close { name } => Some((&**name, at)),
+                _ => None,
+            })
+            .collect();
+        Self {
+            document,
+            open: HashMap::new(),
+            last_close,
+        }
+    }
+
+    /// Whether the start tag stays, noting it and counting it when it does not.
+    fn opened(
+        &mut self,
+        name: &'a str,
+        element: Option<NodeId>,
+        removed: &mut RemovedContent,
+    ) -> bool {
+        let shown = element.is_none_or(|node| self.document.is_shown(node));
+        if !VOID.contains(&name) && !DROPPED_VOID.contains(&name) {
+            self.open.entry(name).or_default().push(shown);
+        }
+        if DROPPED_VOID.contains(&name) {
+            removed.images += 1;
+            return false;
+        }
+        if element.is_some_and(|node| self.document.starts_hiding(node)) || name == "form" {
+            removed.elements += 1;
+        }
+        // A tag a browser ignores makes no element, and so no content of its own.
+        shown && name != "form"
+    }
+
+    /// Whether a start tag in code stays: unlike in markup, only hidden elements go.
+    fn opened_in_code(
+        &mut self,
+        name: &'a str,
+        element: Option<NodeId>,
+        removed: &mut RemovedContent,
+    ) -> bool {
+        let shown = element.is_none_or(|node| self.document.is_shown(node));
+        if !VOID.contains(&name) && !DROPPED_VOID.contains(&name) {
+            self.open.entry(name).or_default().push(shown);
+        }
+        if element.is_some_and(|node| self.document.starts_hiding(node)) {
+            removed.elements += 1;
+        }
+        shown
+    }
+
+    /// Whether an end tag in code stays.
+    fn closed_in_code(&mut self, name: &str) -> bool {
+        self.open.get_mut(name).and_then(Vec::pop) != Some(false)
+    }
+
+    /// Whether the end tag stays.
+    fn closed(&mut self, name: &str) -> bool {
+        let shown = self.open.get_mut(name).and_then(Vec::pop);
+        shown != Some(false) && name != "form" && !DROPPED_VOID.contains(&name)
+    }
+
+    /// Writes what is left of a piece of HTML the publisher wrote in Markdown.
+    fn html(
+        &mut self,
+        source: &str,
+        pieces: Range<usize>,
+        removed: &mut RemovedContent,
+        out: &mut String,
+    ) {
+        let mut from = 0;
+        for at in pieces {
+            match self.document.pieces.get(at) {
+                Some(Piece::Text(node)) if self.document.is_shown(*node) => {
+                    push_quoted(self.document.text(*node), out);
+                }
+                Some(Piece::Open {
+                    name,
+                    element,
+                    attributed,
+                    self_closing,
+                }) => {
+                    let written = written_name(source, &mut from, name, false);
+                    if self.opened(name, *element, removed) {
+                        let closed_later = self
+                            .last_close
+                            .get(&**name)
+                            .is_some_and(|&close| close > at);
+                        Written {
+                            name: written,
+                            lower: name,
+                            closing: false,
+                            self_closing: *self_closing,
+                            attributed: *attributed,
+                        }
+                        .write(closed_later, out);
+                        // A browser drops the line break after `<pre>`; the output keeps it.
+                        let breaks = source
+                            .get(from..)
+                            .and_then(|rest| rest.split_once('>'))
+                            .is_some_and(|(_, after)| after.starts_with(['\n', '\r']));
+                        if &**name == "pre" && breaks {
+                            out.push('\n');
+                        }
+                    }
+                }
+                Some(Piece::Close { name }) => {
+                    let written = written_name(source, &mut from, name, true);
+                    if self.closed(name) {
+                        Written {
+                            name: written,
+                            lower: name,
+                            closing: true,
+                            self_closing: false,
+                            attributed: false,
+                        }
+                        .write(false, out);
+                    }
+                }
+                Some(Piece::Text(_)) | None => {}
+            }
+        }
+    }
+}
+
+/// Parses the chunks as one page, each read as `html` says.
+fn parse<'a>(chunks: impl Iterator<Item = &'a str> + Clone) -> Result<Document, Untrusted> {
+    let mut parser = Parser::new(chunks.clone().map(str::len).sum())?;
+    for html in chunks {
+        parser.chunk(html)?;
+    }
+    parser.finish()
+}
+
+/// Whether what follows a `<` is a tag GitHub shows as text (GFM "disallowed raw HTML").
+fn is_disallowed_tag(rest: &str) -> bool {
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let name = rest
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        .next()
+        .unwrap_or_default();
+    DISALLOWED
+        .iter()
+        .any(|disallowed| name.eq_ignore_ascii_case(disallowed))
+}
+
+/// A reading of the chunks other than the lax one. What any reading hides is removed.
+#[derive(Clone, Copy)]
+enum Reading {
+    CommonMark,
+    /// `CommonMark` with GitHub's tag filter.
+    GitHub,
+}
+
+impl Reading {
+    fn of<'a>(self, chunk: &'a Chunk<'_>) -> Cow<'a, str> {
+        let html = &*chunk.html;
+        match (&chunk.kind, self) {
+            (Kind::Prose(literal), _) => Cow::Borrowed(literal),
+            (Kind::Wrapper(tag), _) => Cow::Borrowed(tag),
+            (Kind::Html, Self::GitHub) if html.split('<').skip(1).any(is_disallowed_tag) => {
+                let mut parts = html.split('<');
+                let mut out = parts.next().unwrap_or_default().to_string();
+                for part in parts {
+                    out.push_str(if is_disallowed_tag(part) { "&lt;" } else { "<" });
+                    out.push_str(part);
+                }
+                Cow::Owned(out)
+            }
+            _ => Cow::Borrowed(html),
+        }
+    }
+}
+
+/// The page another [`Reading`] of the chunks makes, followed chunk by chunk.
+struct Other<'a> {
+    html: Vec<Cow<'a, str>>,
+    document: Document,
+    /// The pieces passed so far.
+    pieces: usize,
+    /// Whether this page has read something unlike the lax one yet.
+    diverged: bool,
+}
+
+/// What another page makes of one chunk.
+#[derive(Default)]
+struct Verdict {
+    /// The chunk is to be removed.
+    hidden: bool,
+    /// An element that hides is open after it.
+    inside_hidden: bool,
+}
+
+impl<'a> Other<'a> {
+    /// The pages that differ from the lax one, and from each other.
+    fn pages(chunks: &'a [Chunk<'_>]) -> Result<Vec<Self>, Untrusted> {
+        let mut pages: Vec<Self> = Vec::new();
+        for reading in [Reading::CommonMark, Reading::GitHub] {
+            let html: Vec<_> = chunks.iter().map(|chunk| reading.of(chunk)).collect();
+            let as_lax = chunks
+                .iter()
+                .zip(&html)
+                .all(|(chunk, read)| chunk.html == *read);
+            if as_lax || pages.iter().any(|page| page.html == html) {
+                continue;
+            }
+            let document = parse(html.iter().map(|read| &**read))?;
+            pages.push(Self {
+                html,
+                document,
+                pieces: 0,
+                diverged: false,
+            });
+        }
+        Ok(pages)
+    }
+
+    /// Takes in the chunk at `index`; `lax_shows` says whether the lax page shows text of it.
+    fn follow(&mut self, index: usize, lax: &str, lax_shows: bool) -> Verdict {
+        let (Some(read), Some(end)) = (self.html.get(index), self.document.chunks.get(index))
+        else {
+            return Verdict::default();
+        };
+        let range = self.pieces..end.pieces;
+        self.pieces = end.pieces;
+        self.diverged |= lax != *read;
+        let lost = lax_shows && !self.document.shows_text(range.clone());
+        Verdict {
+            hidden: self.diverged && (self.document.hides_text(range) || lost),
+            inside_hidden: !self.document.is_shown(end.open),
+        }
+    }
+}
+
+/// What the pages make of one chunk.
+struct Judgement {
+    /// The pieces of the lax page the chunk made.
+    pieces: Range<usize>,
+    comments: usize,
+    /// Another page than the lax one removes the chunk.
+    vetoed: bool,
+    /// The chunk is not to be shown.
+    hidden: bool,
+    /// An element that hides is open after it.
+    inside_hidden: bool,
+}
+
+fn judge<'a>(
+    chunks: &'a [Chunk<'_>],
+    document: &'a Document,
+    mut others: Vec<Other<'a>>,
+) -> impl Iterator<Item = Judgement> + 'a {
+    let mut passed = 0;
+    chunks
+        .iter()
+        .zip(&document.chunks)
+        .enumerate()
+        .map(move |(index, (chunk, end))| {
+            let pieces = passed..end.pieces;
+            passed = end.pieces;
+            let lax_shows = document.shows_text(pieces.clone());
+            let (mut vetoed, mut inside_other) = (false, false);
+            for page in &mut others {
+                let verdict = page.follow(index, &chunk.html, lax_shows);
+                vetoed |= verdict.hidden;
+                inside_other |= verdict.inside_hidden;
+            }
+            let is_text = matches!(chunk.kind, Kind::Text | Kind::Code | Kind::Prose(_));
+            Judgement {
+                hidden: vetoed
+                    || (is_text && is_hidden_text(document, pieces.clone(), &chunk.html)),
+                inside_hidden: inside_other || !document.is_shown(end.open),
+                comments: end.comments,
+                pieces,
+                vetoed,
+            }
+        })
+}
+
+/// The parts of `markdown`, in order, that are hidden when it is read with the pipes that make
+/// GitHub's tables.
+fn hidden_in_tables(markdown: &str) -> Result<Vec<Range<usize>>, Untrusted> {
+    let Some(piped) = blocks::with_table_pipes(markdown) else {
+        return Ok(Vec::new());
+    };
+    let chunks = blocks::chunks(&piped.text);
+    let document = parse(chunks.iter().map(|chunk| &*chunk.html))?;
+    let mut hidden: Vec<Range<usize>> = Vec::new();
+    let mut hide = |range: Range<usize>| {
+        let range = piped.source_offset(range.start)..piped.source_offset(range.end);
+        match hidden.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ if !range.is_empty() => hidden.push(range),
+            _ => {}
+        }
+    };
+    // Where the last chunk ended, if an element that hides was open there.
+    let mut open_since = None;
+    for (chunk, judged) in chunks
+        .iter()
+        .zip(judge(&chunks, &document, Other::pages(&chunks)?))
+    {
+        if let Some(from) = open_since.take() {
+            hide(from..chunk.source.start.max(from));
+        }
+        if judged.hidden || document.hides_text(judged.pieces) {
+            hide(chunk.source.clone());
+        }
+        open_since = judged.inside_hidden.then_some(chunk.source.end);
+    }
+    if let Some(from) = open_since {
+        hide(from..piped.text.len());
+    }
+    Ok(hidden)
+}
+
+/// Whether any of the ordered, disjoint `ranges` reaches into `range`.
+fn overlaps(ranges: &[Range<usize>], range: &Range<usize>) -> bool {
+    let at = ranges.partition_point(|found| found.end <= range.start);
+    ranges.get(at).is_some_and(|found| found.start < range.end)
+}
+
+/// Whether a browser shows none or only a part of the text of a chunk.
+fn is_hidden_text(document: &Document, pieces: Range<usize>, html: &str) -> bool {
+    let mut read = false;
+    for piece in document.pieces.get(pieces).unwrap_or_default() {
+        if let Piece::Text(node) = piece {
+            if !document.is_shown(*node) {
+                return true;
+            }
+            read = true;
+        }
+    }
+    // Text that made no text node was read into a tag or a comment.
+    !read && !html.trim().is_empty()
+}
+
+/// Whether a chunk of text has nothing to take out: all of it was read as shown text and as tags
+/// that carry nothing, so no part of it went into a tag that goes.
+fn is_as_written(document: &Document, pieces: Range<usize>, html: &str) -> bool {
+    let inert = |name: &str| !KNOWN.contains(&name) && !is_active_element(name.as_bytes());
+    let mut read = String::with_capacity(html.len());
+    let mut tag_last = false;
+    let mut tags = false;
+    for piece in document.pieces.get(pieces).unwrap_or_default() {
+        match piece {
+            Piece::Text(node) if document.is_shown(*node) => {
+                read.push_str(document.text(*node));
+                tag_last = false;
+            }
+            Piece::Open {
+                name,
+                element,
+                attributed: false,
+                ..
+            } if inert(name) && element.is_none_or(|node| document.is_shown(node)) => {
+                (tags, tag_last) = (true, true);
+            }
+            Piece::Close { name } if inert(name) => (tags, tag_last) = (true, true),
+            _ => return false,
+        }
+    }
+    let written = decode_entities(html);
+    if !tags {
+        read == written
+    } else if tag_last {
+        written.trim_end().ends_with('>')
+    } else {
+        written.ends_with(read.rsplit('>').next().unwrap_or_default())
+    }
+}
+
+/// Cuts code into parts that each hold one tag or one stretch of text.
+fn code_parts(line: &str) -> impl Iterator<Item = &str> {
+    let bytes = line.as_bytes();
+    let cuts = (1..bytes.len())
+        .filter(move |&at| may_open_tag(bytes, at) || bytes.get(at - 1) == Some(&b'>'))
+        .chain([bytes.len()]);
+    let mut from = 0;
+    cuts.map(move |at| {
+        let part = line.get(from..at).unwrap_or_default();
+        from = at;
+        part
+    })
+}
+
+/// The lowercased name of the tag `html` starts with, and whether the tag closes an element.
+fn tag_name(html: &str) -> Option<(String, bool)> {
+    let rest = html.strip_prefix('<')?;
+    let (rest, closing) = rest
+        .strip_prefix('/')
+        .map_or((rest, false), |rest| (rest, true));
+    let name = rest
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        .next()?;
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        .then(|| (name.to_ascii_lowercase(), closing))
+}
+
+/// Which parts of code are markup, the rest being text that only looks like it: comments, end
+/// tags, and the start tags that a later end tag closes or that have an attribute value. A start
+/// tag nothing closes would otherwise take the code after it along, and after an identifier a `<`
+/// belongs to a generic or a comparison.
+fn code_markup(parts: &[(usize, &str)]) -> Vec<bool> {
+    let mut markup = vec![false; parts.len()];
+    let mut closed = HashSet::new();
+    // Whether a `=` stands before the next `>`.
+    let mut valued = false;
+    for (at, &(_, part)) in parts.iter().enumerate().rev() {
+        valued = match part.split_once('>') {
+            Some((tag, _)) => tag.contains('='),
+            None => valued || part.contains('='),
+        };
+        let after_identifier = at
+            .checked_sub(1)
+            .and_then(|before| parts.get(before))
+            .is_some_and(|(_, before)| before.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+        let read = part.starts_with("<!--")
+            || tag_name(part).is_some_and(|(name, closing)| {
+                if closing {
+                    closed.insert(name);
+                    return true;
+                }
+                // Elements whose content is text, or goes with them.
+                let swallows = DROPPED.contains(&&*name) || DISALLOWED.contains(&&*name);
+                !after_identifier
+                    && !SHOWN_IN_CODE.contains(&&*name)
+                    && (closed.contains(&name) || (valued && !swallows))
+            });
+        if let Some(markup) = markup.get_mut(at) {
+            *markup = read;
+        }
+    }
+    markup
+}
+
+/// The backticks and line ending around the code of a line, which stay whatever goes between.
+fn split_delimiters(line: &str) -> (&str, &str, &str) {
+    let inner = line.trim_start_matches('`');
+    let (head, _) = line.split_at(line.len() - inner.len());
+    let body = inner.trim_end_matches(['`', '\r', '\n']);
+    let (body, tail) = inner.split_at(body.len());
+    (head, body, tail)
+}
+
+/// The line breaks of `text`, which keep code in its lines when the rest of it goes.
+fn line_breaks(text: &str) -> String {
+    text.chars().filter(|&c| matches!(c, '\r' | '\n')).collect()
+}
+
+/// The lines of one code block or span without what they would hide as markup, comments
+/// included (NFR-SEC-002); all else is kept as written. What a removal opens ends with the code.
+fn filter_code(lines: &[&str], removed: &mut RemovedContent) -> Result<Vec<String>, Untrusted> {
+    if !lines.iter().any(|line| line.contains('<')) {
+        return Ok(lines.iter().map(|&line| line.to_owned()).collect());
+    }
+    let mut parser = Parser::new(lines.iter().map(|line| line.len()).sum())?;
+    let delimited: Vec<_> = lines.iter().map(|line| split_delimiters(line)).collect();
+    let parts: Vec<_> = delimited
+        .iter()
+        .enumerate()
+        .flat_map(|(line, &(_, body, _))| code_parts(body).map(move |part| (line, part)))
+        .collect();
+    for (&(_, part), markup) in parts.iter().zip(code_markup(&parts)) {
+        match part.strip_prefix('<') {
+            Some(rest) if !markup => parser.chunk(&format!("&lt;{rest}"))?,
+            _ => parser.chunk(part)?,
+        }
+    }
+    let document = parser.finish()?;
+    let mut writer = Writer::new(&document);
+    let mut kept = vec![true; parts.len()];
+    // Parts that made nothing yet: they belong to what comes next.
+    let mut unfinished = Vec::new();
+    let mut pieces = 0;
+    for (at, end) in document.chunks.iter().enumerate() {
+        let range = pieces..end.pieces;
+        pieces = end.pieces;
+        let mut hidden = end.comments > 0;
+        removed.comments += end.comments;
+        if range.is_empty() && !hidden {
+            unfinished.push(at);
+            continue;
+        }
+        hidden |= document.hides_text(range.clone());
+        for piece in document.pieces.get(range).unwrap_or_default() {
+            match piece {
+                Piece::Open { name, element, .. } => {
+                    hidden |= !writer.opened_in_code(name, *element, removed);
+                }
+                Piece::Close { name } => hidden |= !writer.closed_in_code(name),
+                Piece::Text(_) => {}
+            }
+        }
+        for at in std::mem::take(&mut unfinished).into_iter().chain([at]) {
+            if let Some(kept) = kept.get_mut(at) {
+                *kept = !hidden;
+            }
+        }
+    }
+    let mut bodies = vec![String::new(); lines.len()];
+    for ((line, part), kept) in parts.into_iter().zip(kept) {
+        if let Some(body) = bodies.get_mut(line) {
+            if kept {
+                body.push_str(part);
+            } else {
+                body.push_str(&line_breaks(part));
+            }
+        }
+    }
+    Ok(delimited
+        .into_iter()
+        .zip(bodies)
+        .map(|((head, body, tail), kept)| {
+            // A span left with nothing goes with its backticks, which would read otherwise.
+            if !head.is_empty() && !body.is_empty() && kept.trim().is_empty() {
+                format!("{kept}{}", tail.trim_start_matches('`'))
+            } else {
+                format!("{head}{kept}{tail}")
+            }
+        })
+        .collect())
+}
+
+/// The code chunks as they are to be written, by chunk index.
+///
+/// Code too costly to parse is removed, and with it all later code that would need parsing.
+fn filtered_code(
+    markdown: &str,
+    chunks: &[Chunk<'_>],
+    removed: &mut RemovedContent,
+) -> HashMap<usize, String> {
+    let mut filtered = HashMap::new();
+    let mut at = 0;
+    let mut too_costly = false;
+    while at < chunks.len() {
+        let lines: Vec<_> = chunks
+            .iter()
+            .skip(at)
+            .take_while(|chunk| chunk.kind == Kind::Code)
+            .map(|chunk| markdown.get(chunk.source.clone()).unwrap_or_default())
+            .collect();
+        let parse = !too_costly || lines.iter().all(|line| !line.contains('<'));
+        let kept = parse
+            .then(|| filter_code(&lines, removed).ok())
+            .flatten()
+            .unwrap_or_else(|| {
+                too_costly = true;
+                removed.elements += 1;
+                lines.iter().map(|line| line_breaks(line)).collect()
+            });
+        for (offset, text) in kept.into_iter().enumerate() {
+            filtered.insert(at + offset, text);
+        }
+        at += lines.len().max(1);
+    }
+    filtered
+}
+
+/// Makes text of each `script` or `noscript` that no end tag follows. Text converted from another
+/// format holds a tag only where a reader is shown one, so there it hides nothing.
+fn show_unclosed_scripts(markdown: &str, chunks: &mut [Chunk<'_>]) {
+    let mut closed = HashSet::new();
+    for chunk in chunks.iter_mut().rev() {
+        if !matches!(chunk.kind, Kind::Html | Kind::Prose(_)) {
+            continue;
+        }
+        match tag_name(&chunk.html).filter(|(name, _)| matches!(&**name, "script" | "noscript")) {
+            Some((name, true)) => {
+                closed.insert(name);
+            }
+            Some((name, false)) if !closed.contains(&name) => {
+                // Only a source that is the chunk itself can be copied as text.
+                if markdown.get(chunk.source.clone()) == Some(&*chunk.html) {
+                    chunk.kind = Kind::Text;
+                }
+                chunk.html = format!("&lt;{}", chunk.html.get(1..).unwrap_or_default()).into();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Markdown, with its raw HTML: hidden and active elements removed with their content, other HTML
+/// tags removed or stripped of their attributes, and all else left as written.
+///
+/// Where renderers read the text differently, a second page reads it strictly, and what either
+/// page hides is removed.
+///
+/// In `markdown` converted from another `format`, a `script` or `noscript` that no end tag
+/// follows is shown as text.
+///
+/// Text too costly to parse, or parsed unlike a browser would, is removed altogether.
 pub(super) fn filter_markdown(
-    text: &str,
-    source: &str,
+    markdown: &str,
     format: DocFormat,
     removed: &mut RemovedContent,
 ) -> String {
-    let mut out = String::with_capacity(text.len());
-    let authored = format == DocFormat::Markdown;
-    // Other formats were converted, so what a client renders is the converted text.
-    let shown = if authored { source } else { text };
-    let syntax = Syntax::Markdown {
-        lines_kept: keeps_lines(text, source)
-            && !RAW_OPENERS.iter().any(|opener| text.contains(opener)),
-        authored,
+    let mut chunks = blocks::chunks(markdown);
+    if format != DocFormat::Markdown {
+        show_unclosed_scripts(markdown, &mut chunks);
+    }
+    let pages = parse(chunks.iter().map(|chunk| &*chunk.html)).and_then(|lax| {
+        let others = Other::pages(&chunks)?;
+        Ok((lax, others, hidden_in_tables(markdown)?))
+    });
+    let Ok((document, others, tables)) = pages else {
+        removed.elements += 1;
+        return String::new();
     };
-    scan(
-        text,
-        syntax,
-        &Code::of(text, keeps_lines(text, shown).then_some(shown)),
-        removed,
-        |token| match token {
-            Token::Text(text) => out.push_str(text),
-            Token::Tag {
-                tag,
-                raw,
-                in_code,
-                closed_later,
-            } => {
-                let name = tag.name.as_str();
-                let known = KNOWN.contains(&name);
-                if in_code || (!known && !tag.attributes.contains('=')) {
-                    out.push_str(raw);
-                } else if known
-                    && !MEANINGFUL.contains(&name)
-                    && is_markup(&tag, raw, closed_later, &out)
-                {
-                    let separates = SEPARATING.contains(&name) || ENDS_PARAGRAPH.contains(&name);
-                    if separates && !out.is_empty() && !out.ends_with(char::is_whitespace) {
-                        out.push(' ');
-                    }
-                } else {
-                    out.push('<');
-                    if tag.closing {
-                        out.push('/');
-                    }
-                    out.push_str(&raw[1 + usize::from(tag.closing)..][..tag.name.len()]);
-                    out.push('>');
-                }
+    let mut code = filtered_code(markdown, &chunks, removed);
+    let mut writer = Writer::new(&document);
+    let mut out = String::with_capacity(markdown.len());
+    let slice = |from: usize, to: usize| markdown.get(from..to).unwrap_or_default();
+    let mut copied = 0;
+    // Whether an element that hides is open, and whether the last text was hidden.
+    let (mut inside_hidden, mut after_hidden_text) = (false, false);
+    // Whether the tables hide the last chunk that had a source.
+    let mut in_table = false;
+    let elements = removed.elements;
+    let mut lost_text = false;
+    for (index, (chunk, judged)) in chunks
+        .iter()
+        .zip(judge(&chunks, &document, others))
+        .enumerate()
+    {
+        let range = judged.pieces;
+        removed.comments += judged.comments;
+        // A chunk without a source is a further part of the one before it.
+        if !chunk.source.is_empty() {
+            in_table = overlaps(&tables, &chunk.source);
+        }
+        let vetoed = judged.vetoed || in_table;
+        let hidden = judged.hidden || in_table;
+        let start = chunk.source.start.max(copied);
+        // Syntax between two chunks, such as a link's target, goes with what surrounds it.
+        if !(inside_hidden || (after_hidden_text && hidden) || overlaps(&tables, &(copied..start)))
+        {
+            out.push_str(slice(copied, start));
+        }
+        let written = out.len();
+        match chunk.kind {
+            Kind::Markup | Kind::Wrapper(_) => {}
+            Kind::Text | Kind::Code if hidden => lost_text = true,
+            Kind::Code => out.push_str(&code.remove(&index).unwrap_or_default()),
+            Kind::Text => out.push_str(slice(start, chunk.source.end)),
+            Kind::Prose(_) if !hidden && is_as_written(&document, range.clone(), &chunk.html) => {
+                out.push_str(slice(start, chunk.source.end));
             }
-        },
-    );
+            Kind::Prose(_) | Kind::Html => {
+                lost_text |= hidden;
+                writer.html(&chunk.html, range, removed, &mut out);
+            }
+            Kind::UnsafeLink => removed.links += 1,
+        }
+        if vetoed {
+            lost_text = true;
+            out.truncate(written);
+        }
+        copied = copied.max(chunk.source.end).max(start);
+        inside_hidden = judged.inside_hidden;
+        if !matches!(chunk.kind, Kind::Markup | Kind::Wrapper(_)) {
+            after_hidden_text = hidden;
+        }
+    }
+    if !(inside_hidden || overlaps(&tables, &(copied..markdown.len()))) {
+        out.push_str(slice(copied, markdown.len()));
+    }
+    if lost_text && removed.elements == elements {
+        removed.elements += 1;
+    }
     out
 }
 
 /// Rendered HTML as text with Markdown headings, lists and code fences.
 pub(super) fn to_text(html: &str, removed: &mut RemovedContent) -> String {
+    let Ok(document) = parse(std::iter::once(html)) else {
+        removed.elements += 1;
+        return String::new();
+    };
+    removed.comments += document
+        .chunks
+        .iter()
+        .map(|end| end.comments)
+        .sum::<usize>();
+    let mut writer = Writer::new(&document);
     let mut out = String::with_capacity(html.len() / 2);
     let mut preformatted = false;
-    scan(
-        html,
-        Syntax::Html,
-        &Code::default(),
-        removed,
-        |token| match token {
-            Token::Text(text) => out.push_str(&decode_entities(text)),
-            Token::Tag { tag, .. } => match (tag.name.as_str(), tag.closing) {
-                (name @ ("h1" | "h2" | "h3" | "h4" | "h5" | "h6"), false) => {
-                    let level = name.as_bytes().get(1).map_or(1, |b| usize::from(b - b'0'));
-                    out.push_str("\n\n");
-                    out.extend(std::iter::repeat_n('#', level));
-                    out.push(' ');
+    for piece in &document.pieces {
+        let (name, closing) = match piece {
+            Piece::Text(node) => {
+                if document.is_shown(*node) {
+                    out.push_str(document.text(*node));
                 }
-                ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => out.push_str("\n\n"),
-                ("pre", closing) => {
-                    preformatted = !closing;
-                    out.push_str("\n```\n");
+                continue;
+            }
+            Piece::Open { name, element, .. } => {
+                if !writer.opened(name, *element, removed) {
+                    continue;
                 }
-                // Marked as code so that generics in it are not taken for markup.
-                ("code", _) if !preformatted => out.push('`'),
-                ("li", false) => out.push_str("\n- "),
-                ("br" | "p" | "div" | "tr" | "table" | "ul" | "ol" | "blockquote", _) => {
-                    out.push('\n');
+                (&**name, false)
+            }
+            Piece::Close { name } => {
+                if !writer.closed(name) {
+                    continue;
                 }
-                ("td" | "th", false) => out.push(' '),
-                _ => {}
-            },
-        },
-    );
+                (&**name, true)
+            }
+        };
+        match (name, closing) {
+            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", false) => {
+                let level = name.as_bytes().get(1).map_or(1, |b| usize::from(b - b'0'));
+                out.push_str("\n\n");
+                out.extend(std::iter::repeat_n('#', level));
+                out.push(' ');
+            }
+            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => out.push_str("\n\n"),
+            ("pre", closing) => {
+                preformatted = !closing;
+                out.push_str("\n```\n");
+            }
+            // Marked as code so that generics in it are not taken for markup.
+            ("code", _) if !preformatted => out.push('`'),
+            ("li", false) => out.push_str("\n- "),
+            ("br" | "p" | "div" | "tr" | "table" | "ul" | "ol" | "blockquote", _) => {
+                out.push('\n');
+            }
+            ("td" | "th", false) => out.push(' '),
+            _ => {}
+        }
+    }
     collapse_blank_lines(&out)
 }
 

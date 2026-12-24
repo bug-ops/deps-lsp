@@ -1199,6 +1199,7 @@ fn commit_parsed_document(
     );
 
     doc_state.inherit_commit_lineage(old_doc.get(), options.position == CommitPosition::Advance);
+    doc_state.inherit_last_parsed(old_doc.get());
     preserve_cache(&mut doc_state, old_doc.get());
     if ecosystem.license_source().requires_dedicated_fetch()
         && !state.license_policy().is_empty()
@@ -4224,6 +4225,7 @@ mod tests {
                 _position: Position,
                 _content: &'a str,
                 _freshness: FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> BoxFuture<'a, Completions> {
                 Box::pin(async move { Completions::default() })
             }

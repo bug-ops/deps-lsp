@@ -3309,6 +3309,7 @@ mod tests {
                     name_range.start,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -3352,6 +3353,7 @@ mod tests {
                     Position::new(0, 0),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -3399,6 +3401,7 @@ mod tests {
                     Position::new(2, 13),
                     content,
                     freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             let direct = deps_core::completion::complete_versions_generic_from(
@@ -3501,6 +3504,7 @@ mod tests {
                     Position::new(2, 11),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());

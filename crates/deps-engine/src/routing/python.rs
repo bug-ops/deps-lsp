@@ -396,7 +396,9 @@ fn manifests(project: &Project<'_>) -> Evidence {
             "Pipfile" => pipfile(&manifest.content),
             _ => requirements(&manifest.path, &manifest.content),
         });
-    let parents = config_ancestors(&project.dir).map(|dir| dir.join("pyproject.toml"));
+    let parents = config_ancestors(&project.dir)
+        .map(|dir| dir.join("pyproject.toml"))
+        .filter(|path| !project.supersedes(path));
     let hatch = config_ancestors(&project.dir).map(|dir| dir.join("hatch.toml"));
     Evidence::first(
         named

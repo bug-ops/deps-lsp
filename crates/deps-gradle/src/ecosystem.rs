@@ -98,10 +98,18 @@ impl GradleEcosystem {
     }
 
     #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
+    async fn complete_package_names(
+        &self,
+        gate: &deps_core::search_gate::SearchGate,
+        prefix: &str,
+        range: Range,
+    ) -> Vec<CompletionItem> {
+        let Some(query) = gate.admit(prefix).await else {
+            return vec![];
+        };
         deps_core::completion::complete_package_names_generic(
             self.registry.as_ref(),
-            prefix,
+            &query,
             deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
             range,
         )
@@ -415,6 +423,7 @@ impl TypedEcosystem for GradleEcosystem {
         position: Position,
         content: &'a str,
         freshness: deps_core::FreshnessSettings,
+        gate: &'a deps_core::search_gate::SearchGate,
     ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
         Box::pin(async move {
             let parse_result: &dyn ParseResultTrait = &parsed;
@@ -453,7 +462,7 @@ impl TypedEcosystem for GradleEcosystem {
                     (items, deps_core::completion::CompletionOrigin::Version)
                 }
                 GradleCompletionContext::Package => {
-                    let items = self.complete_package_names(value, range).await;
+                    let items = self.complete_package_names(gate, value, range).await;
                     (items, deps_core::completion::CompletionOrigin::PackageName)
                 }
                 GradleCompletionContext::None => {
@@ -849,7 +858,7 @@ dependencies {
         // max-length case deps-gradle previously lacked.
         deps_core::completion_guard_conformance! {
             mod gradle_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -2253,6 +2262,7 @@ dependencies {
                     Position::new(0, 31),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -2288,6 +2298,7 @@ dependencies {
                     Position::new(0, 5),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -2321,6 +2332,7 @@ dependencies {
                     Position::new(0, 17),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -2368,7 +2380,13 @@ dependencies {
             );
 
             let result = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(
                 result,
@@ -2451,6 +2469,7 @@ dependencies {
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -2489,6 +2508,7 @@ dependencies {
                         position,
                         &content,
                         deps_core::FreshnessSettings::default(),
+                        &deps_core::search_gate::SearchGate::unrestricted(),
                     )
                     .await;
                 assert_eq!(
@@ -2527,7 +2547,13 @@ dependencies {
             )
             .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
         }

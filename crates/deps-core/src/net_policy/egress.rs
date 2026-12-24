@@ -222,6 +222,34 @@ impl EnvSource for ProcessEnv {
     }
 }
 
+/// An [`EnvSource`] with nothing set, for a caller that reads no operator settings.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::net_policy::{EnvSource, NoEnv};
+///
+/// assert!(NoEnv.var_os("HOME").is_none());
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoEnv;
+
+impl private::Sealed for NoEnv {}
+
+impl EnvSource for NoEnv {
+    fn var_os(&self, _: &str) -> Option<OsString> {
+        None
+    }
+
+    fn var_names_with_prefix(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn system_proxy(&self) -> SystemProxy {
+        SystemProxy::default()
+    }
+}
+
 /// An in-memory [`EnvSource`] for tests.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, Default)]

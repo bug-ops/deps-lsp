@@ -965,7 +965,7 @@ mod tests {
         // #758: the shared completion-prefix-length guard, replacing two hand-written tests.
         deps_core::completion_guard_conformance! {
             mod npm_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -1051,7 +1051,7 @@ mod tests {
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "expre",
+                &deps_core::test_util::public_query("expre").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 Range::default(),
             )
@@ -1202,7 +1202,7 @@ mod tests {
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "@type",
+                &deps_core::test_util::public_query("@type").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 Range::default(),
             )
@@ -1306,6 +1306,7 @@ mod tests {
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -1346,6 +1347,7 @@ mod tests {
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 

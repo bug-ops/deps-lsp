@@ -130,6 +130,7 @@ pub trait ParsedManifest: ParseResult + crate::sealed::ParsedManifest {
         position: Position,
         content: &'a str,
         freshness: crate::FreshnessSettings,
+        gate: &'a crate::search_gate::SearchGate,
     ) -> BoxFuture<'a, Completions>;
 
     /// Edits of the bulk "pin to commit SHA" lens, see [`TypedEcosystem::pin_all_to_sha_edits`].
@@ -371,9 +372,10 @@ impl<E: TypedEcosystem> ParsedManifest for EcosystemManifest<E> {
         position: Position,
         content: &'a str,
         freshness: crate::FreshnessSettings,
+        gate: &'a crate::search_gate::SearchGate,
     ) -> BoxFuture<'a, Completions> {
         self.ecosystem
-            .completions(self.view(), position, content, freshness)
+            .completions(self.view(), position, content, freshness, gate)
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -861,6 +863,7 @@ mod tests {
             _position: Position,
             _content: &'a str,
             _freshness: crate::FreshnessSettings,
+            _gate: &'a crate::search_gate::SearchGate,
         ) -> BoxFuture<'a, Completions> {
             self.record("completions", parsed);
             Box::pin(std::future::ready(Completions::default()))
@@ -1014,7 +1017,14 @@ mod tests {
                 )
                 .await;
             manifest.generate_document_links(&uri);
-            manifest.generate_completions(position, "", freshness).await;
+            manifest
+                .generate_completions(
+                    position,
+                    "",
+                    freshness,
+                    &crate::search_gate::SearchGate::unrestricted(),
+                )
+                .await;
             manifest.collect_pin_all_to_sha_edits(versions());
         }
 

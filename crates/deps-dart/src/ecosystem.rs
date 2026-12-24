@@ -432,7 +432,7 @@ dependencies:
         // test_complete_package_names_min_prefix/test_complete_package_names_max_length.
         deps_core::completion_guard_conformance! {
             mod dart_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -539,13 +539,19 @@ dependencies:
             };
             let direct = deps_core::completion::complete_package_names_generic(
                 eco.registry.as_ref(),
-                &prefix,
+                &deps_core::test_util::public_query(&prefix).await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 range,
             )
             .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(direct.is_empty());
@@ -564,6 +570,7 @@ dependencies:
                     Position::new(0, 0),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -614,7 +621,13 @@ dependencies:
                 .complete_versions(&parse_result, position, &prefix, freshness)
                 .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             mock.assert_async().await;
             assert_eq!(via_dispatch.items, direct);
@@ -649,7 +662,13 @@ dependencies:
                 .complete_versions(&parse_result, position, &prefix, freshness)
                 .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(!direct.is_empty());

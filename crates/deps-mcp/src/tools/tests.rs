@@ -1054,6 +1054,53 @@ async fn library_docs_follows_a_cargo_workspace_dependency() {
     assert_eq!(private["availability"], "private_source", "{private}");
 }
 
+/// A private declaration the member inherits wins over its own public one, however the root
+/// names it.
+#[tokio::test]
+async fn an_inherited_private_declaration_wins_over_a_public_one() {
+    let cases = [
+        (
+            "serde",
+            r#"serde = { version = "1", registry = "corp" }"#,
+            "serde.workspace = true",
+        ),
+        (
+            "renamed",
+            r#"corp = { package = "serde", version = "1", registry = "corp" }"#,
+            "corp.workspace = true",
+        ),
+    ];
+    for (case, root, inherited) in cases {
+        let mut fixture = Fixture::new().await;
+        fixture.write(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"m\"]\n[workspace.dependencies]\n{root}\n"),
+        );
+        std::fs::create_dir(fixture.dir.path().join("m")).unwrap();
+        fixture.write(
+            "m/Cargo.toml",
+            &format!(
+                "[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                 serde = \"1\"\n[dev-dependencies]\n{inherited}\n"
+            ),
+        );
+        let public = fixture
+            .serve("/api/v1/crates/serde/1.0.1", "{}")
+            .await
+            .expect(0);
+        let state = fixture.state(|_| {});
+
+        let input = json!({"package": "serde", "path": "m/Cargo.toml", "version": "1.0.1"});
+        let docs = library_docs(&state, input).await.unwrap();
+        let input = json!({"ecosystem": "cargo", "package": "serde", "path": "m/Cargo.toml"});
+        let latest = resolve_latest(&state, input).await;
+
+        assert_eq!(docs["availability"], "private_source", "{case}: {docs}");
+        assert_eq!(latest, Err(FailureKind::PrivateSource), "{case}");
+        public.assert_async().await;
+    }
+}
+
 async fn library_docs(state: &Arc<State>, input: Value) -> Result<Value, crate::failure::Failure> {
     let output = docs::library_docs(state, serde_json::from_value(input).unwrap()).await?;
     Ok(serde_json::to_value(output).unwrap())

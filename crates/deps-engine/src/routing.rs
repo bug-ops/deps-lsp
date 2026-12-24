@@ -26,7 +26,11 @@ mod jvm;
 mod msbuild;
 mod packages;
 mod python;
+mod repository;
+mod search;
 mod xml;
+
+pub use search::{ManifestText, SearchSettings};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -60,7 +64,7 @@ const MAX_LISTED_ENTRIES: usize = 4096;
 /// let Routing::Public(public) =
 ///     oracle.route(EcosystemId::Swift, &name, RoutingScope::WorkspaceRoot)
 /// else {
-///     panic!("Swift packages are not rerouted");
+///     panic!("nothing reroutes this package");
 /// };
 /// assert_eq!(public.name(), &name);
 /// assert_eq!(public.ecosystem(), EcosystemId::Swift);
@@ -228,6 +232,14 @@ struct Project<'a> {
     name: &'a str,
 }
 
+impl Project<'_> {
+    /// Whether the text of a named manifest stands for the file at `path`, which may be older
+    /// or half written.
+    fn supersedes(&self, path: &Path) -> bool {
+        self.manifests.iter().any(|manifest| manifest.path == path)
+    }
+}
+
 /// Decides whether a package name may be sent to its ecosystem's public registry.
 ///
 /// Reads files and the environment on every call, so call [`Self::route`] off the async workers.
@@ -330,10 +342,7 @@ impl RoutingOracle {
         name: &PackageName,
         scope: RoutingScope<'_>,
     ) -> Routing {
-        let evidence = self.project(ecosystem, name.as_str(), scope).map_or_else(
-            |unreadable| unreadable,
-            |project| self.evidence(ecosystem, &project),
-        );
+        let evidence = self.judge(ecosystem, name, scope);
         match evidence {
             Evidence::Default => Routing::Public(PublicName {
                 ecosystem,
@@ -344,6 +353,18 @@ impl RoutingOracle {
                 Routing::Private
             }
         }
+    }
+
+    fn judge(
+        &self,
+        ecosystem: EcosystemId,
+        name: &PackageName,
+        scope: RoutingScope<'_>,
+    ) -> Evidence {
+        self.project(ecosystem, name.as_str(), scope).map_or_else(
+            |unreadable| unreadable,
+            |project| self.evidence(ecosystem, &project),
+        )
     }
 
     fn evidence(&self, ecosystem: EcosystemId, project: &Project<'_>) -> Evidence {
@@ -358,13 +379,12 @@ impl RoutingOracle {
             EcosystemId::NuGet => packages::nuget(self, project),
             EcosystemId::Maven => jvm::maven(self, project),
             EcosystemId::Gradle => jvm::gradle(self, project),
-            // `Ecosystem::registry_lookup` already applies `GOPRIVATE` and `GOPROXY`, and the
-            // others have no registry documentation to ask a public host for.
-            EcosystemId::Go
-            | EcosystemId::Swift
-            | EcosystemId::GithubActions
-            | EcosystemId::GitlabCi
-            | EcosystemId::PreCommit => Evidence::Default,
+            EcosystemId::Swift => repository::swift(project),
+            EcosystemId::GithubActions => repository::workflow(project),
+            EcosystemId::PreCommit => repository::pre_commit(project),
+            // `Ecosystem::registry_lookup` already applies `GOPRIVATE` and `GOPROXY`, and a
+            // GitLab component names its host.
+            EcosystemId::Go | EcosystemId::GitlabCi => Evidence::Default,
         }
     }
 
@@ -409,6 +429,17 @@ impl RoutingOracle {
             EcosystemId::Bundler => named(&["Gemfile", "gems.rb"]),
             EcosystemId::Maven => named(&["pom.xml"]),
             EcosystemId::Composer => named(&["composer.json"]),
+            EcosystemId::PreCommit => named(&[".pre-commit-config.yaml"]),
+            EcosystemId::Swift => {
+                let mut paths: Vec<PathBuf> = named(&["Package.swift"]);
+                paths.extend(files_in(&self.root, |name| {
+                    name.starts_with("Package@swift-") && name.ends_with(".swift")
+                })?);
+                paths
+            }
+            EcosystemId::GithubActions => files_in(&self.root.join(".github/workflows"), |name| {
+                name.ends_with(".yml") || name.ends_with(".yaml")
+            })?,
             // Their configuration walk reads the root's files already, or no manifest
             // declares routing for names it does not list.
             EcosystemId::Cargo
@@ -417,11 +448,8 @@ impl RoutingOracle {
             | EcosystemId::Go
             | EcosystemId::Dart
             | EcosystemId::Gradle
-            | EcosystemId::Swift
             | EcosystemId::NuGet
-            | EcosystemId::GithubActions
-            | EcosystemId::GitlabCi
-            | EcosystemId::PreCommit => Vec::new(),
+            | EcosystemId::GitlabCi => Vec::new(),
         };
         paths
             .into_iter()

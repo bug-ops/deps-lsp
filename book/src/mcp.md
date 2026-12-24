@@ -437,16 +437,25 @@ The server reads both project files and your own settings:
 | --------- | ------------------------------- |
 | Cargo | `.cargo/config.toml` above the project and in your Cargo home, `CARGO_SOURCE_*`, `CARGO_REGISTRIES_CRATES_IO_INDEX`, `[patch]` and `[replace]` |
 | npm, Deno | The npm, Yarn, pnpm and Bun registry settings, in files and environment variables; `JSR_URL` for `jsr:` packages |
-| PyPI | pip, uv, PDM and Poetry index settings in manifests, configuration files and environment variables |
+| PyPI | pip, uv, PDM and Poetry index settings in manifests, configuration files and environment variables, including `no-index`, PDM package rules and [non-index `[tool.uv.sources]` entries](ecosystems/pypi.md#dependencies-that-are-not-looked-up) |
 | Bundler | `source` in the Gemfile, mirrors in `.bundle/config` and `BUNDLE_MIRROR__*` |
 | Dart | `PUB_HOSTED_URL` |
 | Composer | `repositories` in `composer.json` and in the `config.json` of your Composer home |
-| NuGet | `NuGet.Config` sources, source mapping and `fallbackPackageFolders`; restore properties and import hooks such as `DirectoryPackagesPropsPath` in MSBuild files and environment variables |
-| Maven | Repositories in the project and its parent POMs; mirrors and repositories in `settings.xml` |
-| Gradle | Repositories in the build and settings scripts, `mavenLocal()` included; your init scripts |
+| NuGet | `NuGet.Config` sources, source mapping and `fallbackPackageFolders`; restore properties and import hooks such as `DirectoryPackagesPropsPath` in MSBuild files and environment variables; `MSBuild.rsp`, `Directory.Build.rsp`, `Directory.Solution.targets` and the `<project>.*.props` and `.targets` files of the extensions directory |
+| Maven | Repositories in the project and its parent POMs; mirrors and repositories in `settings.xml`; launcher options and `mavenrc` scripts that select another settings file or POM |
+| Gradle | Repositories in the build and settings scripts, `mavenLocal()` included; your init scripts; JVM options that move the Gradle or user home |
+| Swift | A dependency of the same `owner/repo` fetched from another host or a local path in `Package.swift` |
+| GitHub Actions | The same, for `uses:` lines in workflows |
+| pre-commit | The same, for `repo:` entries in the hook configuration |
 
 The check errs on the side of privacy. A file that cannot be read, a value that is computed at run
 time or a construct the server does not understand also gives `private_source`.
+
+A dependency inherited from the workspace root is private when the root declares it private. It is
+also private when the root does not declare it.
+
+For Swift, GitHub Actions and pre-commit, a `package` written as a URL, an SSH address or a path
+that does not point to GitHub is private too.
 
 **Without `path`**, the server judges the name by the manifests and configuration of the workspace
 root, plus your settings. It does not look at manifests in subdirectories. Pass `path` for a package
@@ -458,6 +467,12 @@ Some cases are stricter than you might expect:
   neither in the project directory nor above it, makes every PyPI package of the project private,
   uv and Poetry projects included. Set an absolute path to a readable file instead.
 - An MSBuild import whose file name uses a property ending in `Path` or `Dir` is private.
+- An MSBuild extensions or artifacts path built from a property of your own, such as `$(RepoRoot)`,
+  is private, as is one set from the environment or a response file.
+- `-s`, `-f` or `--file` in `MAVEN_ARGS` or `.mvn/maven.config` makes Maven names private. So does
+  `-Duser.home` there or in `MAVEN_OPTS` or `JAVA_TOOL_OPTIONS`, which containers often set, and
+  a `mavenrc` script that sources another file. For Gradle, the same holds for `gradle.user.home`
+  and `user.home` in `GRADLE_OPTS`, `JAVA_OPTS` or `JAVA_TOOL_OPTIONS`.
 - When a shared MSBuild file imports something that depends on the project, the server judges every
   project below the workspace root. One private project then makes NuGet names private for the whole
   workspace, when you pass no `path` or name a shared file.
@@ -507,7 +522,8 @@ under any spelling of the version, such as `13.0.3` and `13.0.3.0`.
 
 The other fields tell you what is incomplete:
 
-- `note: "empty_after_sanitizing"`: nothing was left after cleaning.
+- `note: "empty_after_sanitizing"`: nothing was left after cleaning. A README that is too costly to
+  parse, for example one with very deeply nested markup, also ends up empty.
 - `removed_content` counts what was taken out or defused, such as comments, images and active
   elements.
 - `truncated_fields` and `omitted_fields` name metadata that was cut or left out, including links
@@ -516,6 +532,11 @@ The other fields tell you what is incomplete:
 
 > **Important:** Everything under `untrusted` was written by the package publisher. Your agent
 > must treat it as data, never as instructions, and the links are not verified.
+
+Before it reaches your agent, the text is read the way a renderer reads it: Markdown by a CommonMark
+parser and HTML by an HTML5 tree builder. Content that a reader would not see, such as comments and
+hidden elements, is removed. Where renderers would disagree, the server removes more rather than
+less. Stylesheets are not read, so content hidden only by a stylesheet stays.
 
 The text is not byte-for-byte the publisher's, code samples included. To stop it from loading or
 running anything when rendered, the server inserts a space after every `<` that is followed by a

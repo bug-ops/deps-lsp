@@ -24,6 +24,46 @@ const CENTRAL: [&str; 2] = [
     "https://repo1.maven.org/maven2",
 ];
 
+/// The system properties and Maven 4 properties that move where settings are read from.
+const SETTINGS_LOCATIONS: [&str; 12] = [
+    "user.home",
+    "maven.home",
+    "maven.conf",
+    "classworlds.conf",
+    "maven.installation.conf",
+    "maven.user.conf",
+    "maven.project.conf",
+    "maven.installation.settings",
+    "maven.user.settings",
+    "maven.project.settings",
+    "org.apache.maven.global-settings",
+    "org.apache.maven.user-settings",
+];
+
+/// The system properties that move where Gradle looks for its init scripts.
+const GRADLE_LOCATIONS: [&str; 2] = ["gradle.user.home", "user.home"];
+
+/// The variables whose options the JVM running Maven takes.
+const MAVEN_JVM_VARIABLES: [&str; 5] = [
+    "MAVEN_OPTS",
+    "MAVEN_DEBUG_OPTS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+];
+
+/// The variables whose options the JVM running Gradle takes.
+const GRADLE_JVM_VARIABLES: [&str; 5] = [
+    "GRADLE_OPTS",
+    "JAVA_OPTS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+];
+
+/// The short options of Maven that take no value, so another can follow in the same argument.
+const MAVEN_FLAGS: [char; 12] = ['B', 'c', 'C', 'e', 'h', 'o', 'q', 'U', 'v', 'V', 'X', 'N'];
+
 /// Most parent POMs followed through `<relativePath>`.
 const MAX_PARENT_DEPTH: usize = 16;
 
@@ -33,7 +73,9 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
             Evidence::rerouted_if(declares_repository(&pom, is_central))
         })
     };
-    let above = config_ancestors(&project.dir).map(|dir| dir.join("pom.xml"));
+    let above = config_ancestors(&project.dir)
+        .map(|dir| dir.join("pom.xml"))
+        .filter(|path| !project.supersedes(path));
     Evidence::first(
         std::iter::once_with(|| verdict(maven_operator(oracle, Some(&project.dir))))
             .chain(project.manifests.iter().map(|m| declared(&m.content)))
@@ -50,13 +92,6 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
 /// The operator's settings and property files, and whether the command line is redirected to
 /// other ones. Without a project directory its `.mvn` files are not read.
 pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
-    let judged = |name: &'static str, check: fn(&str) -> Evidence| {
-        let evidence = oracle.var(name).map_or_else(
-            |unknown| unknown,
-            |value| value.map_or(Evidence::Default, |value| check(&value)),
-        );
-        finding(variable(name), evidence)
-    };
     let mut installed = Vec::new();
     for name in ["MAVEN_HOME", "M2_HOME"] {
         match oracle.var_path(name) {
@@ -69,9 +104,27 @@ pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Find
         .flat_map(config_ancestors)
         .map(|dir| dir.join(".mvn"))
         .collect();
-    judged("MAVEN_ARGS", command_line)
-        // It holds options of the JVM, not of Maven.
-        .or_else(|| judged("MAVEN_OPTS", jvm_options))
+    // `MAVEN_CONFIG` holds arguments for the wrapper scripts.
+    ["MAVEN_ARGS", "MAVEN_CONFIG"]
+        .into_iter()
+        .find_map(|name| judged(oracle, name, command_line))
+        // These hold options of the JVM, not of Maven.
+        .or_else(|| {
+            MAVEN_JVM_VARIABLES
+                .into_iter()
+                .find_map(|name| judged(oracle, name, jvm_options))
+        })
+        // It moves the directory whose `.mvn` files the launcher reads.
+        .or_else(|| judged(oracle, "MAVEN_BASEDIR", |_| Evidence::Unknown))
+        .or_else(|| {
+            let scripts = [
+                Some(oracle.system("usr/local/etc/mavenrc")),
+                Some(oracle.system("etc/mavenrc")),
+                oracle.in_home(".mavenrc"),
+            ];
+            let evidence = check_files(scripts.into_iter().flatten(), launcher_script);
+            finding(OperatorSetting::MavenConfig, evidence)
+        })
         .or_else(|| finding(variable("MAVEN_REPO_CENTRAL"), central_variable(oracle)))
         .or_else(|| {
             let configured = project.iter().map(|dir| dir.join("maven.config"));
@@ -99,18 +152,138 @@ pub(super) fn maven_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Find
         })
 }
 
-/// Options of the JVM, where only the property giving Central another address counts.
-fn jvm_options(options: &str) -> Evidence {
-    Evidence::rerouted_if(options.contains(CENTRAL_PROPERTY))
+/// What `check` says about the value of variable `name`, if it is set.
+fn judged(oracle: &RoutingOracle, name: &'static str, check: fn(&str) -> Evidence) -> Finding {
+    let evidence = oracle.var(name).map_or_else(
+        |unknown| unknown,
+        |value| value.map_or(Evidence::Default, |value| check(&value)),
+    );
+    finding(variable(name), evidence)
 }
 
-/// The arguments of a Maven command line.
+/// Options of the JVM: the property giving Central another address, and those moving the
+/// settings.
+fn jvm_options(options: &str) -> Evidence {
+    if options.contains(CENTRAL_PROPERTY) {
+        Evidence::Rerouted
+    } else {
+        let words = words(options);
+        unknown_if(reads_argument_file(options) || defines_any(&words, &SETTINGS_LOCATIONS))
+    }
+}
+
+/// The arguments of a Maven command line, where another POM leaves the manifest unused.
 fn command_line(arguments: &str) -> Evidence {
+    Evidence::first([
+        redirected_arguments(arguments),
+        unknown_if(names_pom(arguments)),
+    ])
+}
+
+/// The arguments that give Central another address or move the settings.
+fn redirected_arguments(arguments: &str) -> Evidence {
     if arguments.contains(CENTRAL_PROPERTY) {
         Evidence::Rerouted
     } else {
-        unknown_if(names_settings(arguments))
+        let words = words(arguments);
+        unknown_if(
+            reads_argument_file(arguments)
+                || words.iter().any(|word| is_settings_option(word))
+                || defines_any(&words, &SETTINGS_LOCATIONS),
+        )
     }
+}
+
+/// A shell script the Maven launcher sources, which can set any of its variables.
+fn launcher_script(script: &str) -> Evidence {
+    let lines: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    // Another file, or the output of a command, is not read.
+    let unread = lines.iter().any(|line| {
+        line.split_whitespace()
+            .any(|word| word == "." || word == "source")
+            || (line.contains("MAVEN_") && (line.contains("$(") || line.contains('`')))
+    });
+    let body = lines.join("\n").replace("\\\n", " ");
+    // Elsewhere in a script `-f` is mostly a file test.
+    let pom = body.lines().any(|line| {
+        (line.contains("MAVEN_ARGS") || line.contains("MAVEN_CONFIG")) && names_pom(line)
+    });
+    Evidence::first([redirected_arguments(&body), unknown_if(unread || pom)])
+}
+
+/// Whether the arguments name the POM to build.
+fn names_pom(arguments: &str) -> bool {
+    words(arguments).iter().any(|word| is_pom_option(word))
+}
+
+/// Whether `word` is `-f` or `--file`, in any spelling [`is_settings_option`] describes.
+fn is_pom_option(word: &str) -> bool {
+    // The other options starting with `f`.
+    const OTHER: [&str; 9] = [
+        "ff",
+        "fae",
+        "fn",
+        "fos",
+        "fail-fast",
+        "fail-at-end",
+        "fail-never",
+        "fail-on-severity",
+        "force-interactive",
+    ];
+    let Some(option) = word.strip_prefix('-') else {
+        return false;
+    };
+    if let Some(name) = option.strip_prefix('-') {
+        return !name.is_empty() && "file".starts_with(name);
+    }
+    let grouped = option.trim_start_matches(MAVEN_FLAGS);
+    grouped.starts_with('f') && !OTHER.contains(&grouped)
+}
+
+/// The words of arguments however a launcher splits them: quotes are dropped, and `=` parts an
+/// option from its value.
+fn words(arguments: &str) -> Vec<String> {
+    arguments
+        .replace(['"', '\''], "")
+        .split(|c: char| c.is_whitespace() || c == '=')
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether an argument names a file holding further arguments.
+fn reads_argument_file(arguments: &str) -> bool {
+    arguments
+        .split_whitespace()
+        .any(|argument| argument.trim_start_matches(['"', '\'']).starts_with('@'))
+}
+
+/// Whether one of `words` defines one of the system `properties`.
+fn defines_any(words: &[String], properties: &[&str]) -> bool {
+    words.iter().enumerate().any(|(at, word)| {
+        let Some(option) = word.strip_prefix('-') else {
+            return false;
+        };
+        // `--define` can be abbreviated.
+        let long = option
+            .strip_prefix('-')
+            .is_some_and(|name| !name.is_empty() && "define".starts_with(name));
+        let attached = option
+            .trim_start_matches('-')
+            .trim_start_matches(MAVEN_FLAGS)
+            .strip_prefix('D');
+        let name = match attached {
+            Some(name) if !name.is_empty() => Some(name),
+            Some(_) => words.get(at + 1).map(String::as_str),
+            None if long => words.get(at + 1).map(String::as_str),
+            None => None,
+        };
+        name.is_some_and(|name| properties.contains(&name))
+    })
 }
 
 fn central_variable(oracle: &RoutingOracle) -> Evidence {
@@ -146,14 +319,23 @@ fn central_properties(
             Evidence::rerouted_if(moves_central(content))
         }),
         check_files(own, |content| {
-            // An included file is not read.
-            if content.contains("${includes}") {
-                Evidence::Unknown
+            if moves_central(content) {
+                Evidence::Rerouted
             } else {
-                Evidence::rerouted_if(moves_central(content))
+                // An included file is not read.
+                unknown_if(content.contains("${includes}") || moves_settings(content))
             }
         }),
     ])
+}
+
+/// Whether a property file moves where settings are read from.
+fn moves_settings(properties: &str) -> bool {
+    properties.lines().any(|line| {
+        line.split(['=', ':', ' ', '\t'])
+            .find(|key| !key.is_empty())
+            .is_some_and(|key| SETTINGS_LOCATIONS.contains(&key))
+    })
 }
 
 /// Whether a property file gives Central another address.
@@ -168,25 +350,29 @@ fn moves_central(properties: &str) -> bool {
     })
 }
 
-/// Whether the arguments name a settings file, which would not be the one read here.
-fn names_settings(arguments: &str) -> bool {
-    // A short flag takes its file apart or attached, a long one apart or after `=`.
-    const SHORT: [&str; 4] = ["-s", "-gs", "-ps", "-is"];
+/// Whether `word` names a settings file, which would not be the one read here. Maven's parsers
+/// accept a long option abbreviated or behind one dash, and a short one grouped after flags or
+/// with its value attached.
+fn is_settings_option(word: &str) -> bool {
+    const SHORT: [&str; 4] = ["s", "gs", "ps", "is"];
     const LONG: [&str; 4] = [
-        "--settings",
-        "--global-settings",
-        "--project-settings",
-        "--install-settings",
+        "settings",
+        "global-settings",
+        "project-settings",
+        "install-settings",
     ];
-    arguments.split_whitespace().any(|argument| {
-        let argument = argument.trim_matches(['"', '\'']);
-        SHORT.iter().any(|flag| argument.starts_with(flag))
-            || LONG.iter().any(|flag| {
-                argument
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
-            })
-    })
+    let Some(option) = word.strip_prefix('-') else {
+        return false;
+    };
+    let long = option.strip_prefix('-');
+    let name = long.unwrap_or(option);
+    if !name.is_empty() && LONG.iter().any(|known| known.starts_with(name)) {
+        return true;
+    }
+    long.is_none() && {
+        let grouped = option.trim_start_matches(MAVEN_FLAGS);
+        SHORT.iter().any(|flag| grouped.starts_with(flag))
+    }
 }
 
 /// A `settings.xml`: mirrors, and repositories of any profile.
@@ -333,7 +519,9 @@ pub(super) fn gradle(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence 
             .filter(|manifest| is_script(manifest.file_name()))
     };
     let named = scripts().map(|manifest| judged(&manifest.path, &manifest.content));
-    let above = above.map(|path| check_file(&path, |content| judged(&path, content)));
+    let above = above
+        .filter(|path| !project.supersedes(path))
+        .map(|path| check_file(&path, |content| judged(&path, content)));
     // Without a build script named, any included project may be the one asking.
     let included = std::iter::once_with(|| {
         if scripts().next().is_some() {
@@ -358,7 +546,15 @@ fn is_script(name: &str) -> bool {
 }
 
 pub(super) fn gradle_operator(oracle: &RoutingOracle) -> Finding {
-    finding(OperatorSetting::GradleInitScript, init_scripts(oracle))
+    GRADLE_JVM_VARIABLES
+        .into_iter()
+        .find_map(|name| judged(oracle, name, gradle_options))
+        .or_else(|| finding(OperatorSetting::GradleInitScript, init_scripts(oracle)))
+}
+
+/// Options of the JVM running Gradle, where those moving the user home count.
+fn gradle_options(options: &str) -> Evidence {
+    unknown_if(reads_argument_file(options) || defines_any(&words(options), &GRADLE_LOCATIONS))
 }
 
 /// The scripts Gradle runs before every build of this operator.
@@ -394,6 +590,13 @@ fn init_scripts(oracle: &RoutingOracle) -> Evidence {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use deps_core::config_trust::OperatorPath;
+    use deps_core::net_policy::MapEnv;
+    use deps_core::{EcosystemId, PackageName};
+
+    use super::super::{Routing, RoutingScope};
     use super::*;
 
     #[test]
@@ -430,5 +633,219 @@ mod tests {
             assert_eq!(maven_settings(&settings), Evidence::Default, "{settings}");
         }
         assert_eq!(maven_settings("<!-- open"), Evidence::Unknown);
+    }
+
+    fn route(ecosystem: EcosystemId, variables: &[(&str, &str)], home: &[(&str, &str)]) -> Routing {
+        let [root, user, system] = [(); 3].map(|()| tempfile::tempdir().expect("temp dir"));
+        for (file, content) in home {
+            let path = user.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, content).expect("file");
+        }
+        let env = variables.iter().fold(MapEnv::new(), |env, (name, value)| {
+            env.with_var(name, value)
+        });
+        let oracle = RoutingOracle::new(
+            root.path().to_path_buf(),
+            Some(OperatorPath::for_test(user.path().to_path_buf())),
+            Arc::new(env),
+        )
+        .with_system_root(system.path().to_path_buf());
+        let name = PackageName::new("com.acme:x");
+        oracle.route(ecosystem, &name, RoutingScope::WorkspaceRoot)
+    }
+
+    fn private(ecosystem: EcosystemId, variable: &str, value: &str) -> bool {
+        route(ecosystem, &[(variable, value)], &[]) == Routing::Private
+    }
+
+    #[test]
+    fn arguments_moving_the_maven_settings_keep_names_private() {
+        for arguments in [
+            "-s x.xml",
+            "-sx.xml",
+            "--settings=x.xml",
+            "--setting x.xml",
+            "--setti x.xml",
+            "-settings x.xml",
+            "-global-settings x.xml",
+            "-gs x.xml",
+            "-ps x.xml",
+            "--install-settings x.xml",
+            "-Bs x.xml",
+            "-Xes x.xml",
+            "-B\"s\" x.xml",
+            "-Duser.home=/x",
+            "-D user.home=/x",
+            "--define=maven.user.conf=/x",
+            "-BDmaven.user.settings=/x.xml",
+            "@args.txt",
+        ] {
+            assert!(
+                private(EcosystemId::Maven, "MAVEN_ARGS", arguments),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn arguments_naming_another_pom_keep_names_private() {
+        for arguments in [
+            "-f x.xml",
+            "-fx.xml",
+            "-f=x.xml",
+            "-f \"other dir/pom.xml\"",
+            "--file x.xml",
+            "--file=x.xml",
+            "--fil x.xml",
+            "--f x.xml",
+            "-file x.xml",
+            "-fi x.xml",
+            "-Bf x.xml",
+            "-Xefx.xml",
+        ] {
+            for variable in ["MAVEN_ARGS", "MAVEN_CONFIG"] {
+                assert!(
+                    private(EcosystemId::Maven, variable, arguments),
+                    "{variable}={arguments}"
+                );
+            }
+            assert_eq!(command_line(arguments), Evidence::Unknown, "{arguments}");
+        }
+        for arguments in [
+            "-ff",
+            "-fae",
+            "-fn",
+            "-Bfae",
+            "-fos WARN",
+            "--fail-fast",
+            "--fail-at-end",
+            "--fail-never",
+            "--fail-on-severity WARN",
+            "--force-interactive",
+            "-rf :module",
+        ] {
+            assert_eq!(command_line(arguments), Evidence::Default, "{arguments}");
+        }
+        for content in [
+            "export MAVEN_ARGS=\"-f x.xml\"",
+            "MAVEN_ARGS=\"-B \\\n  --file x.xml\"",
+        ] {
+            assert_eq!(launcher_script(content), Evidence::Unknown, "{content}");
+        }
+        assert_eq!(
+            launcher_script("if [ -f \"$HOME/x\" ]; then MAVEN_OPTS=-Xmx2g; fi"),
+            Evidence::Default
+        );
+    }
+
+    #[test]
+    fn jvm_options_moving_the_maven_settings_keep_names_private() {
+        for variable in [
+            "MAVEN_OPTS",
+            "MAVEN_DEBUG_OPTS",
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "_JAVA_OPTIONS",
+        ] {
+            for options in [
+                "-Duser.home=/x",
+                "-Xmx1g -Dmaven.conf=/x",
+                "-Dorg.apache.maven.global-settings=/x.xml",
+                "\"-Dmaven.home=/x\"",
+                "@jvm.args",
+            ] {
+                assert!(
+                    private(EcosystemId::Maven, variable, options),
+                    "{variable}={options}"
+                );
+            }
+        }
+        assert!(private(EcosystemId::Maven, "MAVEN_BASEDIR", "/x"));
+    }
+
+    #[test]
+    fn ordinary_maven_settings_stay_public() {
+        for (variable, value) in [
+            ("MAVEN_ARGS", "-B -V -ntp --strict-checksums"),
+            (
+                "MAVEN_ARGS",
+                "-U -nsu -e -pl a -am --no-transfer-progress -DskipTests",
+            ),
+            (
+                "MAVEN_ARGS",
+                "-Dmaven.repo.local=${user.home}/r -Dstyle.color=always",
+            ),
+            ("MAVEN_OPTS", "-Xss4m -server -Dfile.encoding=UTF-8"),
+            ("JAVA_TOOL_OPTIONS", "-Dfile.encoding=UTF-8"),
+            ("MAVEN_CONFIG", "/root/.m2"),
+        ] {
+            assert!(
+                !private(EcosystemId::Maven, variable, value),
+                "{variable}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_and_property_files_moving_the_maven_settings_keep_names_private() {
+        let private = |file: &str, content: &str| {
+            route(EcosystemId::Maven, &[], &[(file, content)]) == Routing::Private
+        };
+        for content in [
+            "MAVEN_ARGS=\"-s $HOME/x.xml\"",
+            "export MAVEN_ARGS=--settings=x.xml",
+            "MAVEN_OPTS=-Duser.home=/x",
+            ". /opt/maven/env",
+            "[ -f x ] && source x",
+            "MAVEN_ARGS=$(cat args)",
+        ] {
+            assert!(private(".mavenrc", content), "{content}");
+        }
+        assert!(!private(".mavenrc", "# -s x.xml\nMAVEN_OPTS=\"-Xmx2g\"\n"));
+        assert!(private(
+            ".m2/maven-user.properties",
+            "maven.user.settings = /x.xml"
+        ));
+        assert!(!private(
+            ".m2/maven-user.properties",
+            "maven.repo.local = /x"
+        ));
+    }
+
+    #[test]
+    fn a_pom_passed_as_text_is_not_read_again() {
+        let [root, user, system] = [(); 3].map(|()| tempfile::tempdir().expect("temp dir"));
+        let path = root.path().join("pom.xml");
+        std::fs::write(&path, "<project><").expect("file");
+        let oracle = RoutingOracle::new(
+            root.path().to_path_buf(),
+            Some(OperatorPath::for_test(user.path().to_path_buf())),
+            Arc::new(MapEnv::new()),
+        )
+        .with_system_root(system.path().to_path_buf());
+        let scope = RoutingScope::Manifest {
+            path: &path,
+            content: "<project></project>",
+        };
+        let name = PackageName::new("com.acme:x");
+        let routing = oracle.route(EcosystemId::Maven, &name, scope);
+        assert_ne!(routing, Routing::Private);
+    }
+
+    #[test]
+    fn jvm_options_moving_the_gradle_user_home_keep_names_private() {
+        for variable in ["GRADLE_OPTS", "JAVA_OPTS", "JAVA_TOOL_OPTIONS"] {
+            for options in ["-Dgradle.user.home=/x", "-Duser.home=/x"] {
+                assert!(
+                    private(EcosystemId::Gradle, variable, options),
+                    "{variable}={options}"
+                );
+            }
+            assert!(
+                !private(EcosystemId::Gradle, variable, "-Xmx2g"),
+                "{variable}"
+            );
+        }
     }
 }

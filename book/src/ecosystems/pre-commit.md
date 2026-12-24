@@ -49,6 +49,10 @@ These Warnings are
 [skipped-declaration diagnostics](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations),
 so `deps-cli check` reports them too.
 
+If one entry fetches an `owner/repo` from another host or a local path, the
+[MCP server](../mcp.md#private-names) does not look that `owner/repo` up on GitHub in
+`resolve_latest` or `library_docs`.
+
 `hooks[].additional_dependencies` pins are not read; they belong to the PyPI/npm ecosystems.
 
 ## Pins and comments

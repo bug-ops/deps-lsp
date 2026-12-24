@@ -230,10 +230,10 @@ deferred, see Out of Scope).
 >   `index = "<name>"` shape (routes a dependency to a named
 >   `[tool.uv.index]` entry — registry routing, in scope per FR-013,
 >   added 2026-09-02 after critic review found named uv indexes were
->   otherwise unreachable) is in scope. `git =`, `path =`, `workspace =
->   true`, and any other provenance-pinning shape are a distinct problem
->   (dependency provenance, not registry routing) and remain excluded — a
->   separate future spec, if one is ever filed, owns that surface.
+>   otherwise unreachable) is routed. A dependency with `git =`, `path =`,
+>   `workspace = true`, or any other provenance-pinning shape is not looked
+>   up in any index; reading the provenance itself (repository, revision,
+>   path) stays a separate problem and remains excluded.
 > - **Package-name search/completion** for an index that does not
 >   implement a PEP 503/691-compatible listing endpoint — same choice
 >   [[032-npm-npmrc-registry-support/spec|032]]'s FR-011 made for npm:
@@ -364,7 +364,7 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-010 | THE SYSTEM SHALL add `Registry::get_versions_from` / `get_latest_matching_from` overrides on `deps-pypi`'s registry client, routing fetches for `AlternateRegistry`-sourced dependencies to the resolved index instead of `PYPI_BASE`/`PYPI_SIMPLE_BASE` — reuses the existing defaulted `deps-core::Registry` trait methods. WHEN a resolved `AlternateRegistry`'s `index` has no registered client THE SYSTEM SHALL return `PackageNotFound` and SHALL NOT fall back to `pypi.org` — the same fail-closed rule 032's FR-010 established for npm, closing the same #248 regression class | must |
 | FR-011 | THE SYSTEM SHALL NOT read, log, or transmit any embedded URL userinfo (`user:pass@`) or any other credential-shaped value from an index URL — parsing SHALL reject (per FR-006) rather than strip-and-proceed, so no code path ever holds a credential value in memory. **Implementation requirement (added 2026-09-02, implementation-review round — the first implementation attempt violated this exact rule by logging and retaining the raw, full URL including userinfo)**: when FR-006's `tracing::warn!` names the rejected entry and when `CustomRegistry { url }` retains it for the document's lifetime, THE SYSTEM SHALL use a **redacted** form of the raw value (userinfo replaced with a fixed marker, e.g. `https://***@host/path`, not the literal `user:pass`) — never the unredacted raw string. This still lets a user identify *which* declared index was rejected without ever holding or displaying the credential itself. `keyring`/`.netrc` mechanisms receive no acknowledgment or detection in phase 1 — entirely out of scope, deferred to a dedicated auth-handling follow-up spec (see Out of Scope) | must — security-blocking |
 | FR-012 | THE SYSTEM SHALL document `requirements.txt`/`pyproject.toml` index-declaration staleness as a known limitation (edits take effect on next reparse of the affected file) rather than add a dedicated file watcher, mirroring Cargo's FR-013 and npm's FR-016 resolution | must — the choice itself, not a specific mechanism, is mandatory |
-| FR-013 | uv's `[tool.uv.index]` table entries (`name`, `url`, `default`, `explicit` keys) SHALL be parsed and resolved using the same FR-006/FR-008 validation and policy gate as Poetry sources and `requirements.txt` flags, mapped per uv's own documented semantics (verified live 2026-09-02 against `docs.astral.sh/uv/concepts/indexes/`, **corrected from an initial draft that had this backwards**): every entry that has neither `default = true` nor `explicit = true` is searched automatically for every dependency (a chain hop, in declaration order — the uv analogue of `--extra-index-url`, not a named-only source); the entry with `default = true` (uv permits at most one) is uv's lowest-priority, last-resort index — checked *after* every non-`explicit` entry, replacing the implicit `pypi.org` fallback in that final slot rather than acting as a checked-first primary; an entry with `explicit = true` is parsed into named sources only, never auto-included in the chain. In addition (added 2026-09-02, critic review — an `explicit` uv index was otherwise undeliverable), a `[tool.uv.sources]` entry of the form `<name> = { index = "<index-name>" }` SHALL be parsed and SHALL resolve that dependency against the matching `[tool.uv.index]` entry's URL (works for both `explicit` and non-`explicit` entries), the direct uv analogue of Poetry's FR-007 `source = "<name>"`. Every other `[tool.uv.sources]` shape (`git =`, `path =`, `workspace = true`, or any combination without an `index =` key — dependency provenance, not registry routing) remains explicitly out of scope | should |
+| FR-013 | uv's `[tool.uv.index]` table entries (`name`, `url`, `default`, `explicit` keys) SHALL be parsed and resolved using the same FR-006/FR-008 validation and policy gate as Poetry sources and `requirements.txt` flags, mapped per uv's own documented semantics (verified live 2026-09-02 against `docs.astral.sh/uv/concepts/indexes/`, **corrected from an initial draft that had this backwards**): every entry that has neither `default = true` nor `explicit = true` is searched automatically for every dependency (a chain hop, in declaration order — the uv analogue of `--extra-index-url`, not a named-only source); the entry with `default = true` (uv permits at most one) is uv's lowest-priority, last-resort index — checked *after* every non-`explicit` entry, replacing the implicit `pypi.org` fallback in that final slot rather than acting as a checked-first primary; an entry with `explicit = true` is parsed into named sources only, never auto-included in the chain. In addition (added 2026-09-02, critic review — an `explicit` uv index was otherwise undeliverable), a `[tool.uv.sources]` entry of the form `<name> = { index = "<index-name>" }` SHALL be parsed and SHALL resolve that dependency against the matching `[tool.uv.index]` entry's URL (works for both `explicit` and non-`explicit` entries), the direct uv analogue of Poetry's FR-007 `source = "<name>"`. A list-form entry whose elements all name the same declared index SHALL bind that index. A dependency with any other `[tool.uv.sources]` shape (`git =`, `url =`, `path =`, `workspace = true`, several indexes, or a mix) SHALL NOT be looked up in any index, public or declared; reading such a source's provenance itself remains out of scope | should |
 | FR-014 | Package-name search/completion for a dependency resolved to an alternate index SHALL no-op rather than error or query `pypi.org`, mirroring 032's FR-011 for npm | must |
 
 ## 4. Non-Functional Requirements
@@ -465,10 +465,10 @@ All blocking `[NEEDS CLARIFICATION]` items are resolved as of 2026-09-02:
 - **uv schema scope**: resolved — FR-013 covers `[tool.uv.index]` table
   entries (`name`, `url`, `default`) plus `[tool.uv.sources]`'s
   `index = "<name>"` shape (added 2026-09-02, critic review: a named uv
-  index was otherwise unreachable). Every other `[tool.uv.sources]` shape
-  (`git =`, `path =`, `workspace = true`) is excluded outright — dependency
-  provenance, not registry routing, and a distinct problem from this spec's
-  scope.
+  index was otherwise unreachable). A dependency with any other
+  `[tool.uv.sources]` shape (`git =`, `path =`, `workspace = true`) is not
+  looked up in any index; reading that provenance is a distinct problem from
+  this spec's scope.
 - **FR-005 resolution order**: resolved, and **corrected 2026-09-02** after
   critic review found the original rule backwards. Two sub-rules: (a) an
   explicit `--index-url` is checked before its file's extras (safe — a

@@ -27,12 +27,33 @@ const RESTORE_PROPERTIES: [&str; 4] = [
 ];
 
 /// The files MSBuild imports by their name from above a project.
-const IMPORTED_BY_NAME: [&str; 4] = [
+const IMPORTED_BY_NAME: [&str; 5] = [
     "Directory.Build.props",
     "Directory.Build.targets",
     "Directory.Packages.props",
     "Directory.Solution.props",
+    "Directory.Solution.targets",
 ];
+
+/// The response files read from a project's or solution's directory; only the second is also
+/// looked for further up, but a solution above can be what is built.
+const RESPONSE_FILES: [&str; 2] = ["Directory.Build.rsp", "MSBuild.rsp"];
+
+/// The properties naming the directory the `<project>.*.props` and `.targets` files are
+/// imported from, or the one that directory is derived from.
+const EXTENSION_PROPERTIES: [&str; 3] = [
+    "MSBuildProjectExtensionsPath",
+    "BaseIntermediateOutputPath",
+    ARTIFACTS_PATH,
+];
+
+const ARTIFACTS_PATH: &str = "ArtifactsPath";
+
+/// Moves that directory below `artifacts`.
+const USE_ARTIFACTS: &str = "UseArtifactsOutput";
+
+/// Where that directory is by default, and below [`ARTIFACTS_PATH`].
+const INTERMEDIATE_DIRECTORY: &str = "obj";
 
 /// The properties whose value MSBuild, NuGet or a language's targets import, beside the
 /// `CustomBefore*` and `CustomAfter*` families.
@@ -223,7 +244,14 @@ impl Build<'_> {
             Err(unknown) => return Judged::Evidence(unknown),
         };
         let above = |name: &'static str| config_ancestors(self.dir).map(move |dir| dir.join(name));
-        let response = check_files(above("Directory.Build.rsp"), response_file);
+        let responses = || RESPONSE_FILES.into_iter().flat_map(above);
+        // Checked in by hand beside what restore generates there.
+        let extensions =
+            match files_in(&self.dir.join(INTERMEDIATE_DIRECTORY), is_project_extension) {
+                Ok(files) => files,
+                Err(unknown) => return Judged::Evidence(unknown),
+            };
+        let response = check_files(responses(), response_file);
         if response != Evidence::Default {
             return Judged::Evidence(response);
         }
@@ -248,8 +276,11 @@ impl Build<'_> {
                     .chain(
                         beside
                             .iter()
+                            .chain(&extensions)
                             .cloned()
                             .chain(imported)
+                            // A named manifest's text stands for its file, which may be older.
+                            .filter(|path| self.manifests.iter().all(|named| named.path != *path))
                             .map(|path| follow::file(self.oracle, &path, read)),
                     ),
             )
@@ -268,7 +299,7 @@ impl Build<'_> {
         }
         let properties = properties.borrow();
         // A response file can assign any property on the command line.
-        let response = check_files(above("Directory.Build.rsp"), |content| {
+        let response = check_files(responses(), |content| {
             let content = response_arguments(content);
             unknown_if(properties.used.iter().any(|name| content.contains(name)))
         });
@@ -359,6 +390,10 @@ fn files_below(dir: &Path) -> Result<Vec<PathBuf>, Evidence> {
     }
 }
 
+fn is_false(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("false")
+}
+
 fn name_of(file: &Path) -> Option<&str> {
     file.file_name().and_then(|name| name.to_str())
 }
@@ -379,6 +414,26 @@ fn project_directories(listings: &Listings, root: &Path) -> Result<BTreeSet<Path
     }
 }
 
+/// Whether `name` is a file the build of a project imports from its extensions directory, other
+/// than one restore writes and overwrites itself.
+fn is_project_extension(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".props")
+        .or_else(|| name.strip_suffix(".targets"))
+        .is_some_and(|stem| stem.contains("proj.") && !stem.ends_with(".nuget.g"))
+}
+
+fn is_extension_property(name: &str) -> bool {
+    EXTENSION_PROPERTIES
+        .iter()
+        .any(|property| name.eq_ignore_ascii_case(property))
+}
+
+/// Whether a property assigned by a task's `<Output>` is one whose value must be read.
+fn is_followed(name: &str) -> bool {
+    is_hook(name) || is_extension_property(name) || name.eq_ignore_ascii_case(USE_ARTIFACTS)
+}
+
 /// The restore properties, import hooks and tool paths set in the environment: every variable
 /// is an MSBuild property, whatever its case.
 fn environment(oracle: &RoutingOracle) -> Evidence {
@@ -388,6 +443,15 @@ fn environment(oracle: &RoutingOracle) -> Evidence {
             Evidence::Rerouted
         } else if is_hook(name) {
             Evidence::Unknown
+        } else if is_extension_property(name) {
+            oracle
+                .var(name)
+                .map_or_else(|unknown| unknown, |value| unknown_if(value.is_some()))
+        } else if name.eq_ignore_ascii_case(USE_ARTIFACTS) {
+            oracle.var(name).map_or_else(
+                |unknown| unknown,
+                |value| unknown_if(value.is_some_and(|value| !is_false(&value))),
+            )
         } else if is_tool_property(name) {
             oracle.var(name).map_or_else(
                 |unknown| unknown,
@@ -525,6 +589,8 @@ fn response_file(content: &str) -> Evidence {
                 &HOOK_FAMILIES,
                 &TOOL_PATHS,
                 &OTHER_TOOL_PROPERTIES,
+                &EXTENSION_PROPERTIES,
+                &[USE_ARTIFACTS],
             ]
             .into_iter()
             .any(names),
@@ -546,7 +612,7 @@ impl Reader<'_> {
             } else {
                 unknown_if(
                     moves_tools(&element.name, element.text())
-                        || output_property(element).is_some_and(is_hook),
+                        || output_property(element).is_some_and(is_followed),
                 )
             }
         });
@@ -565,9 +631,118 @@ impl Reader<'_> {
         let hooked = assigned_elements(&document)
             .filter(|element| is_hook(&element.name) && !element.text().is_empty())
             .filter_map(|element| self.import(path, element.text(), false));
+        let extensions = assigned_elements(&document)
+            .flat_map(|element| self.extension_imports(path, &element.name, element.text()));
         Findings {
             own: Evidence::first(own),
-            pulls: imports.chain(hooked).collect(),
+            pulls: imports.chain(hooked).chain(extensions).collect(),
+        }
+    }
+
+    /// What the build imports from the extensions directory once the file `from` sets
+    /// `property` to `value`.
+    fn extension_imports(&self, from: &Path, property: &str, value: &str) -> Vec<Pull> {
+        let value = value.trim();
+        if property.eq_ignore_ascii_case(USE_ARTIFACTS) {
+            if value.is_empty() || is_false(value) {
+                return Vec::new();
+            }
+            // `artifacts` is beside the `Directory.Build.props` above the project, or in it.
+            self.asks_project.set(true);
+            let project = self.project;
+            return config_ancestors(project)
+                .filter(|dir| *dir == project || may_exist(&dir.join("Directory.Build.props")))
+                .filter_map(|dir| {
+                    let below = dir.join("artifacts").join(INTERMEDIATE_DIRECTORY);
+                    self.extension_files(&below, Depth::Below)
+                })
+                .collect();
+        }
+        if !is_extension_property(property) || value.is_empty() {
+            return Vec::new();
+        }
+        // One of these set to another is judged where that one is assigned.
+        let referred = value.trim_end_matches(['/', '\\']);
+        if EXTENSION_PROPERTIES
+            .iter()
+            .any(|other| referred.eq_ignore_ascii_case(&format!("$({other})")))
+        {
+            return Vec::new();
+        }
+        let Some((mut dir, mut depth)) = self.written_directory(from, value) else {
+            return vec![Pull::Unread];
+        };
+        // The artifacts layout keeps the files in a directory for each project below `obj`.
+        if property.eq_ignore_ascii_case(ARTIFACTS_PATH) {
+            if depth == Depth::Itself {
+                dir.push(INTERMEDIATE_DIRECTORY);
+            }
+            depth = Depth::Below;
+        }
+        self.extension_files(&dir, depth).into_iter().collect()
+    }
+
+    /// The directory a property set to `value` in the file `from` names, as far as it is
+    /// written out, `None` when that cannot be told. A relative one is read from the project.
+    fn written_directory(&self, from: &Path, value: &str) -> Option<(PathBuf, Depth)> {
+        let from = from.parent()?;
+        let from_file = after_prefix(value, THIS_DIRECTORY).is_some() || value.starts_with("$([");
+        let relative_to = if from_file { from } else { self.project };
+        if mentions(value, PROJECT_DIRECTORY)
+            || (!value.starts_with("$(") && !Path::new(value).is_absolute())
+        {
+            self.asks_project.set(true);
+        }
+        let Expanded::Under(base, rest) = expand(value, relative_to, self.project) else {
+            return None;
+        };
+        // A share or a drive of another system is nowhere to be looked at.
+        if rest.starts_with("//") || (rest.contains(':') && !Path::new(&rest).is_absolute()) {
+            return None;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        let written = parts
+            .iter()
+            .position(|part| part.contains('$'))
+            .unwrap_or(parts.len());
+        let (written, computed) = parts.split_at(written);
+        // A reserved name is one path component, so what follows stays below what is written.
+        let stays_below = computed.iter().all(|part| {
+            *part != ".." && without_reserved(part).is_some_and(|part| !part.contains(EVALUATED))
+        });
+        if !stays_below || written.iter().any(|part| part.contains(EVALUATED)) {
+            return None;
+        }
+        let depth = if computed.is_empty() {
+            Depth::Itself
+        } else {
+            Depth::Below
+        };
+        Some((base.join(written.join("/")), depth))
+    }
+
+    /// The pull of the extension files at `dir`, `None` when there are none.
+    fn extension_files(&self, dir: &Path, depth: Depth) -> Option<Pull> {
+        let Some(dir) = NormalDir::new(dir) else {
+            return Some(Pull::Unread);
+        };
+        if surely_missing(&dir.0) {
+            return None;
+        }
+        let found = match depth {
+            Depth::Itself => files_in(&dir.0, is_project_extension),
+            Depth::Below => self.listings.below(&dir).map(|files| {
+                files
+                    .iter()
+                    .filter(|file| name_of(file).is_some_and(is_project_extension))
+                    .cloned()
+                    .collect()
+            }),
+        };
+        match found {
+            Ok(files) if files.is_empty() => None,
+            Ok(files) => Some(Pull::Local(files)),
+            Err(_) => Some(Pull::Unread),
         }
     }
 
@@ -674,6 +849,36 @@ impl Reader<'_> {
             Err(_) => Some(Pull::Unread),
         }
     }
+}
+
+/// Which directories hold the files of a moved extensions directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    /// The one written out.
+    Itself,
+    /// Any at or below it, where the rest of the path is a property's value.
+    Below,
+}
+
+/// `part` of a path without its references to reserved properties, `None` when it holds any
+/// other property.
+fn without_reserved(part: &str) -> Option<String> {
+    let mut rest = part;
+    let mut written = String::new();
+    while let Some((before, reference)) = rest.split_once("$(") {
+        let (property, after) = reference.split_once(')')?;
+        let reserved = property.eq_ignore_ascii_case("MSBuildProjectFile")
+            || RESERVED_NAMES
+                .iter()
+                .any(|name| property.eq_ignore_ascii_case(name));
+        if !reserved {
+            return None;
+        }
+        written.push_str(before);
+        rest = after;
+    }
+    written.push_str(rest);
+    Some(written)
 }
 
 /// Whether the `Condition` of the import is exactly that the imported file exists.
@@ -990,6 +1195,12 @@ fn into_a_package(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use deps_core::net_policy::MapEnv;
+    use deps_core::{EcosystemId, PackageName};
+
+    use super::super::{Routing, RoutingScope};
     use super::*;
 
     fn read(file: &str) -> Findings {
@@ -1098,5 +1309,184 @@ mod tests {
         let sdk = r#"<Project><Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk"/></Project>"#;
         assert_eq!(read(sdk).pulls, []);
         assert_eq!(read("<Project>").own, Evidence::Unknown);
+    }
+
+    const PLAIN: &str =
+        "<Project><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>";
+    const FEEDS: &str =
+        "<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>";
+    const APP: &str = "src/app/app.csproj";
+
+    /// Whether a name stays private for the manifest at `manifest` of a workspace of `files`,
+    /// with `variables` set.
+    fn private_in(manifest: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> bool {
+        let (root, system) = (workspace(&[]), workspace(&[]));
+        for (file, content) in files {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, content).expect("file");
+        }
+        let env = variables.iter().fold(MapEnv::new(), |env, (name, value)| {
+            env.with_var(name, value)
+        });
+        let oracle = RoutingOracle::new(root.path().to_path_buf(), None, Arc::new(env))
+            .with_system_root(system.path().to_path_buf());
+        let path = root.path().join(manifest);
+        let content = std::fs::read_to_string(&path).expect("manifest");
+        let scope = RoutingScope::Manifest {
+            path: &path,
+            content: &content,
+        };
+        oracle.route(EcosystemId::NuGet, &PackageName::new("Acme.Core"), scope) == Routing::Private
+    }
+
+    fn private(files: &[(&str, &str)]) -> bool {
+        private_in(APP, files, &[])
+    }
+
+    fn assigning(property: &str, value: &str) -> String {
+        format!(
+            "<Project><PropertyGroup><{property}>{value}</{property}></PropertyGroup></Project>"
+        )
+    }
+
+    #[test]
+    fn a_response_file_of_a_project_or_solution_directory_is_read() {
+        let feeds = "-p:RestoreSources=https://f.corp.invalid/v3/index.json";
+        for file in ["src/app/MSBuild.rsp", "MSBuild.rsp"] {
+            assert!(private(&[(APP, PLAIN), (file, feeds)]), "{file}");
+        }
+        let quiet = [
+            (APP, PLAIN),
+            ("src/app/MSBuild.rsp", "-nologo -maxcpucount"),
+        ];
+        assert!(!private(&quiet));
+    }
+
+    #[test]
+    fn solution_targets_are_imported_by_name() {
+        assert!(private(&[
+            (APP, PLAIN),
+            ("Directory.Solution.targets", FEEDS)
+        ]));
+    }
+
+    #[test]
+    fn files_of_a_moved_extensions_directory_are_judged() {
+        let cases = [
+            (
+                "BaseIntermediateOutputPath",
+                "$(MSBuildThisFileDirectory)eng/obj/$(MSBuildProjectName)/",
+                "eng/obj/app/app.csproj.feeds.props",
+            ),
+            (
+                "MSBuildProjectExtensionsPath",
+                r"..\ext\",
+                "src/ext/app.csproj.feeds.targets",
+            ),
+            (
+                "MSBuildProjectExtensionsPath",
+                "$(MSBuildProjectDirectory)/ext",
+                "src/app/ext/app.csproj.feeds.props",
+            ),
+            (
+                "ArtifactsPath",
+                "$(MSBuildThisFileDirectory)out",
+                "out/obj/app/app.csproj.feeds.props",
+            ),
+            (
+                "UseArtifactsOutput",
+                "true",
+                "artifacts/obj/app/app.csproj.feeds.props",
+            ),
+        ];
+        for (property, value, file) in cases {
+            let props = assigning(property, value);
+            let files = [(APP, PLAIN), ("Directory.Build.props", &*props)];
+            assert!(!private(&files), "{property} {value}: nothing checked in");
+            assert!(
+                private(&[files[0], files[1], (file, FEEDS)]),
+                "{property} {value}"
+            );
+            assert!(
+                !private(&[files[0], files[1], (file, PLAIN)]),
+                "{property} {value}: a harmless file"
+            );
+        }
+    }
+
+    #[test]
+    fn artifacts_without_shared_properties_are_in_the_project_directory() {
+        let app = assigning("UseArtifactsOutput", "true");
+        let feeds = ("src/app/artifacts/obj/app/app.csproj.feeds.props", FEEDS);
+        assert!(!private(&[(APP, &app)]));
+        assert!(private(&[(APP, &app), feeds]));
+    }
+
+    #[test]
+    fn a_directory_taken_from_another_extensions_property_is_judged_where_that_is_set() {
+        let props = assigning(
+            "MSBuildProjectExtensionsPath",
+            r"$(BaseIntermediateOutputPath)\",
+        );
+        assert!(!private(&[(APP, PLAIN), ("Directory.Build.props", &props)]));
+    }
+
+    #[test]
+    fn an_extensions_directory_that_cannot_be_told_is_private() {
+        for value in [
+            "$(SolutionDir)obj/",
+            "$(MSBuildThisFileDirectory)$(Kind)/",
+            "$(MSBuildThisFileDirectory)$(MSBuildProjectName)/../eng/",
+            "eng/*/obj",
+        ] {
+            let props = assigning("BaseIntermediateOutputPath", value);
+            let files = [(APP, PLAIN), ("Directory.Build.props", &*props)];
+            assert!(private(&files), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_extensions_directory_set_outside_the_project_files_is_private() {
+        for argument in [
+            "-p:BaseIntermediateOutputPath=eng/",
+            "-p:MSBuildProjectExtensionsPath=eng/",
+            "-p:ArtifactsPath=eng",
+            "-p:UseArtifactsOutput=true",
+        ] {
+            let files = [(APP, PLAIN), ("Directory.Build.rsp", argument)];
+            assert!(private(&files), "{argument}");
+        }
+        for name in [
+            "BaseIntermediateOutputPath",
+            "MSBUILDPROJECTEXTENSIONSPATH",
+            "ArtifactsPath",
+        ] {
+            assert!(private_in(APP, &[(APP, PLAIN)], &[(name, "/x")]), "{name}");
+        }
+        assert!(private_in(
+            APP,
+            &[(APP, PLAIN)],
+            &[("UseArtifactsOutput", "true")]
+        ));
+        assert!(!private_in(
+            APP,
+            &[(APP, PLAIN)],
+            &[("UseArtifactsOutput", "false")]
+        ));
+    }
+
+    #[test]
+    fn what_restore_generates_is_not_judged() {
+        let generated =
+            "<Project><Import Project=\"$(NuGetPackageRoot)a/1.0.0/build/a.props\"/></Project>";
+        let restored = [
+            (APP, PLAIN),
+            ("src/app/obj/app.csproj.nuget.g.props", generated),
+            ("src/app/obj/app.csproj.nuget.g.targets", generated),
+        ];
+        assert!(!private(&restored));
+        let checked_in = [(APP, PLAIN), ("src/app/obj/app.csproj.feeds.props", FEEDS)];
+        assert!(private(&checked_in));
     }
 }

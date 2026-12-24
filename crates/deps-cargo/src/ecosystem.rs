@@ -434,7 +434,7 @@ mod tests {
         // distinguish "the guard rejected this prefix" from "the network call failed" (M1).
         deps_core::completion_guard_conformance! {
             mod cargo_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 // Boxed: `complete_package_names_generic`'s `impl Future` borrows `registry`
@@ -754,7 +754,7 @@ mod tests {
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "serd",
+                &deps_core::test_util::public_query("serd").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 Range::default(),
             )
@@ -1142,7 +1142,7 @@ mod tests {
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "tokio-ut",
+                &deps_core::test_util::public_query("tokio-ut").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 Range::default(),
             )
@@ -1214,7 +1214,7 @@ mod tests {
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "tokio-ut",
+                &deps_core::test_util::public_query("tokio-ut").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 Range::default(),
             )
@@ -1300,13 +1300,19 @@ mod tests {
             };
             let direct = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                &prefix,
+                &deps_core::test_util::public_query(&prefix).await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 range,
             )
             .await;
             let via_dispatch = ecosystem
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(direct.is_empty());
@@ -1345,7 +1351,13 @@ mod tests {
                 .complete_versions(&parse_result, position, &prefix, freshness)
                 .await;
             let via_dispatch = ecosystem
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert!(direct.is_empty());
@@ -1388,7 +1400,13 @@ mod tests {
                 .complete_features(&parse_result, &package_name, &prefix)
                 .await;
             let via_dispatch = ecosystem
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct.items);
             assert!(direct.items.is_empty());

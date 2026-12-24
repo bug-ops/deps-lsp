@@ -118,10 +118,10 @@ directory and below, the ones the ancestor walk can reach. A change to the user-
 it lives.
 
 **Known limitations**:
-- Package-*name* completion (typing a brand-new dependency) always searches
-  `registry.npmjs.org`, even for a scope resolved to a private registry — the
-  string being searched is a prefix the user typed into the name field, not a
-  resolved private dependency name, so this is safe but not registry-aware.
+- Package-*name* completion (typing a brand-new dependency) searches only
+  `registry.npmjs.org`. It offers nothing for a name or a partially typed scope
+  that your configuration routes elsewhere; see
+  [Package-Name Completion](../cross-ecosystem/conventions.md#package-name-completion).
 - A dependency resolved to a private registry drops out of OSV vulnerability
   scanning (reported as unchecked) and loses its npmjs.com hover link (an advisory or link keyed to the
   public package name does not apply to a same-named private package) and its

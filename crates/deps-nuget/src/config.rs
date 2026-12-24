@@ -1741,6 +1741,8 @@ impl NuGetParseContext {
 /// -> `~/.config/NuGet/NuGet.Config` -> `~/.nuget/NuGet/NuGet.Config`. A relative or empty
 /// variable names no operator-owned location and is skipped (the home candidates still apply).
 /// Exactly one file is used, never merged — mirrors [`CONFIG_FILENAMES`]'s first-match idiom.
+/// The first candidate where anything may be is the one, so that a file which cannot be read is
+/// reported as such and not passed over as absent.
 fn user_profile_config_candidates(
     home: Option<&OperatorPath>,
     env: &impl EnvSource,
@@ -1771,7 +1773,7 @@ fn discover_user_profile_config_with(
 ) -> Option<OperatorPath> {
     user_profile_config_candidates(home, env)
         .into_iter()
-        .find(|p| deps_core::fs_probe::is_file(p.as_path()))
+        .find(|p| config_trust::may_exist(p.as_path()))
 }
 
 /// Resolves the user-profile-tier `NuGet.Config` path once (FR-001) — call at
@@ -1967,6 +1969,8 @@ fn collect_config_ancestors(
                 }
                 break;
             }
+            // Something there that cannot be read as a file may declare anything.
+            lost_project |= config_trust::may_exist(&candidate);
         }
     }
 
@@ -6190,5 +6194,74 @@ mod tests {
             DependencySource::AlternateRegistry { .. }
         );
         assert!(!declared.resolved_chains()[0].implicit_public_fallback);
+    }
+
+    /// What discovery finds in `home` must be judged, not skipped as though nothing were there.
+    fn user_profile_is_undetermined(home: &Path) -> bool {
+        let env = deps_core::net_policy::MapEnv::new()
+            .with_var("APPDATA", home.join(".nuget").to_str().unwrap());
+        let home = OperatorPath::for_test(home.to_path_buf());
+        let user = discover_user_profile_config_with(Some(&home), &env);
+        let project = tempfile::tempdir().unwrap();
+        resolve_with_context(
+            project.path(),
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            user.as_ref(),
+            &AtomicToggle::new(UserProfileSources::Enabled),
+        )
+        .resolve_source_for(&PackageName::new("Contoso.Core"))
+            == DependencySource::UnresolvedRepository
+    }
+
+    #[test]
+    fn a_user_profile_config_that_cannot_be_read_is_not_an_absent_one() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!user_profile_is_undetermined(home.path()));
+
+        std::fs::create_dir_all(home.path().join(".nuget/NuGet/NuGet.Config")).unwrap();
+
+        assert!(user_profile_is_undetermined(home.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_user_profile_config_is_not_an_absent_one() {
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join(".nuget/NuGet");
+        std::fs::create_dir_all(&user).unwrap();
+        std::os::unix::fs::symlink(home.path().join("gone"), user.join("NuGet.Config")).unwrap();
+
+        assert!(user_profile_is_undetermined(home.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_repository_config_is_not_an_absent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("NuGet.Config"))
+            .unwrap();
+        let name = PackageName::new("Contoso.Core");
+
+        let config = resolve(dir.path(), &NuGetConfigCache::new(), &all_policy());
+
+        assert_eq!(
+            config.resolve_source_for(&name),
+            DependencySource::UnresolvedRepository
+        );
+    }
+
+    #[test]
+    fn a_repository_config_that_is_a_directory_does_not_resolve_to_nuget_org() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("NuGet.Config")).unwrap();
+        let name = PackageName::new("Contoso.Core");
+
+        let config = resolve(dir.path(), &NuGetConfigCache::new(), &all_policy());
+
+        assert_eq!(
+            config.resolve_source_for(&name),
+            DependencySource::UnresolvedRepository
+        );
     }
 }

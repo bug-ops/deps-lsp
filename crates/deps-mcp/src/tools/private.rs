@@ -13,7 +13,7 @@ use deps_core::fs_probe::{EntryKind, read_dir_bounded};
 use deps_core::{Ecosystem, PackageKey, PackageName};
 use deps_engine::routing::{Routing, RoutingScope};
 
-use super::docs::{Scan, parse, workspace_scan};
+use super::docs::{Scan, parse, scan_with_root};
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
 use crate::workspace::{LoadedManifest, load_manifest};
@@ -67,19 +67,9 @@ pub(super) async fn route_in_manifest(
     let parsed = parse(ecosystem, manifest, &uri).await?;
     let wanted = PackageKey::new(declared_name, ecosystem.formatter());
     let locked = (&Default::default(), &Default::default());
-    let mut scan = Scan::default();
-    scan.read(parsed.as_ref(), ecosystem, &wanted, locked);
-    if scan.private {
+    let scan = scan_with_root(state, ecosystem, parsed.as_ref(), &wanted, locked).await;
+    if scan.private || scan.unresolved {
         return Ok(Routing::Private);
-    }
-    if scan.inherited {
-        let Some(root) = parsed.workspace_root() else {
-            return Ok(Routing::Private);
-        };
-        let inherited = workspace_scan(state, ecosystem, root, &wanted, locked).await;
-        if inherited.is_none_or(|declaration| declaration.private) {
-            return Ok(Routing::Private);
-        }
     }
     let routing = route(state, ecosystem, name, Some(manifest)).await?;
     if scan.found || routing == Routing::Private {

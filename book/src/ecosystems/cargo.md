@@ -162,8 +162,9 @@ registry rather than requiring the document to be edited or reopened first
 - Editing `.cargo/config.toml` re-parses and re-fetches the open manifests it affects (it is a
   watched file).
 - The sparse index protocol has no search endpoint, so package-*name* completion
-  (typing a brand-new dependency) always searches crates.io, even inside a
-  workspace whose default registry is mirrored elsewhere.
+  (typing a brand-new dependency) searches only crates.io. It offers nothing when
+  your configuration routes the name elsewhere; see
+  [Package-Name Completion](../cross-ecosystem/conventions.md#package-name-completion).
 - Git-index (non-sparse) private registries remain unsupported, matching prior
   behavior.
 

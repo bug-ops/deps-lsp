@@ -230,6 +230,7 @@ pub mod registry_endpoint;
 /// Re-export of [`redact::secret`] at its pre-#1247 path.
 pub use redact::secret;
 mod sealed;
+pub mod search_gate;
 /// [`selection::SelectionContext`]/[`selection::StabilityFloor`]: manifest-scoped
 /// selection state (#1444).
 pub mod selection;

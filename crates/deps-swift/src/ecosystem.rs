@@ -399,9 +399,10 @@ impl SwiftEcosystem {
     #[cfg(feature = "lsp-responses")]
     async fn complete_package_urls(
         &self,
-        query: &str,
+        typed: &deps_core::search_gate::PublicQuery,
         replace_range: Option<LspRange>,
     ) -> Vec<CompletionItem> {
+        let query = strip_github_prefix(typed.as_str());
         if !deps_core::completion::is_valid_completion_prefix_len(query) {
             return vec![];
         }
@@ -613,7 +614,7 @@ impl TypedEcosystem for SwiftEcosystem {
     fn complete_package_name<'a>(
         &'a self,
         request: deps_core::completion::CompletionRequest<'a, SwiftParseResult>,
-        prefix: String,
+        query: deps_core::search_gate::PublicQuery,
         range: LspRange,
     ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
         let is_url_literal = name_completion_targets_url(&request.parsed, request.position);
@@ -623,9 +624,7 @@ impl TypedEcosystem for SwiftEcosystem {
             if !is_url_literal {
                 return Completions::default();
             }
-            self.complete_package_urls(strip_github_prefix(&prefix), Some(range))
-                .await
-                .into()
+            self.complete_package_urls(&query, Some(range)).await.into()
         })
     }
 }
@@ -1231,7 +1230,8 @@ mod tests {
             let eco = SwiftEcosystem::new(cache);
             let query = "deploy:AUDITSENTINEL0000@git.internal.corp/team/x.git";
 
-            let items = eco.complete_package_urls(query, None).await;
+            let query = deps_core::test_util::public_query(query).await;
+            let items = eco.complete_package_urls(&query, None).await;
 
             assert!(items.is_empty());
         }
@@ -1251,7 +1251,7 @@ mod tests {
         // widening that field to `Arc<dyn Registry>`, out of scope for this test-only change.
         deps_core::completion_guard_conformance! {
             mod swift_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -1330,6 +1330,7 @@ mod tests {
                     Position::new(0, 29),
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -1351,6 +1352,7 @@ mod tests {
                 Position::new(0, u32::try_from(offset).unwrap()),
                 content,
                 deps_core::FreshnessSettings::default(),
+                &deps_core::search_gate::SearchGate::unrestricted(),
             )
             .await
         }
@@ -1435,6 +1437,7 @@ mod tests {
                     Position::new(0, 0),
                     "",
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -1516,7 +1519,13 @@ mod tests {
                 return;
             }
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             // #924 critic S3: without this, a rate-limited/offline run where the live GitHub
             // API returns nothing would make `direct` and `via_dispatch` both trivially empty,
@@ -1565,7 +1574,13 @@ mod tests {
             let eco = SwiftEcosystem::new(cache);
             let freshness = deps_core::FreshnessSettings::default();
             let result = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(result, Completions::default());
         }
