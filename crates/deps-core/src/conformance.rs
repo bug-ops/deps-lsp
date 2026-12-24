@@ -17,7 +17,7 @@
 //! implementation of each family; most `#[macro_export]`ed macros below only generate
 //! `#[test] fn` scaffolding around the plain `assert_*` functions here, so a fix to an
 //! assertion fixes every ecosystem invoking it at once. The one exception is
-//! [`complete_versions_test_shim!`], which generates a reusable *inherent method* (not a
+//! [`complete_versions_test_shim!`](crate::complete_versions_test_shim!), which generates a reusable *inherent method* (not a
 //! test) — see its own doc for why.
 //!
 //! Gated identically to [`crate::test_util`] (`#[cfg(any(test, feature = "test-util"))]`):

@@ -1216,17 +1216,14 @@ impl Backend {
         // can go stale on a resolved-version change whether or not vulnerability
         // scanning is turned on, so the drift signal must be available for the license
         // trigger below too, not just the OSV one.
-        let resolved_changed = if lockfile_reload_ok {
-            reload_resolved_versions(
+        let resolved_changed = lockfile_reload_ok
+            && reload_resolved_versions(
                 &uri,
                 &self.state,
                 ecosystem_impl.as_ref(),
                 &resolved_versions,
                 &resolved_version_candidates,
-            )
-        } else {
-            false
-        };
+            );
 
         // Shared with `run_document_change_task`'s identical formula (issue #1407
         // code-review should-fix: the two call sites used to hand-roll this by hand) —
@@ -7043,7 +7040,7 @@ let package = Package(
 
                 let parse_held = hold_blocking_pool();
 
-                let mut open = Box::pin(backend.did_open(DidOpenTextDocumentParams {
+                let mut open = std::pin::pin!(backend.did_open(DidOpenTextDocumentParams {
                     text_document: TextDocumentItem {
                         uri: uri.clone(),
                         language_id: "toml".into(),

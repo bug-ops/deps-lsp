@@ -1,6 +1,6 @@
 //! Config-value trust tiers and `${VAR}`/`%VAR%` env-var interpolation (issue #1434).
 //!
-//! [`ConfigTier`](crate::config_trust::ConfigTier) records a config value's provenance. This
+//! [`ConfigTier`] records a config value's provenance. This
 //! module gates **env-var interpolation only**:
 //! [`Project`](crate::config_trust::ConfigTier::Project) values never have placeholders
 //! expanded. It is NOT a secret-binding gate — a
@@ -8,7 +8,7 @@
 //! attach a credential; callers keep their own credential-tier enforcement (e.g. deps-nuget's
 //! C2 binding).
 //!
-//! [`OperatorPath`](crate::config_trust::OperatorPath) records a different kind of provenance:
+//! [`OperatorPath`] records a different kind of provenance:
 //! that a config *file* was located through the operator's own home directory or an absolute
 //! operator environment variable, never through the workspace. Together with
 //! [`OperatorRegistries`](crate::net_policy::OperatorRegistries) it anchors the one URL-alone
@@ -18,7 +18,7 @@
 //! `User`-tier credentials, and rejects `Project`-tier credentials before expansion ever runs);
 //! covered by unit tests only.
 //!
-//! [`OperatorEnvValue`](crate::config_trust::OperatorEnvValue) is the environment counterpart of
+//! [`OperatorEnvValue`] is the environment counterpart of
 //! `OperatorPath`: proof that a declaration came from the process environment. `deps-cargo`
 //! (`CARGO_REGISTRIES_*`) and `deps-go` (`GOPROXY`) declare operator registries from it with
 //! [`OperatorRegistries::declared_by_env`](crate::net_policy::OperatorRegistries::declared_by_env).

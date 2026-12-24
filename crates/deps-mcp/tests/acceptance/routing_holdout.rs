@@ -165,3 +165,18 @@ fn lookups_follow_a_central_override_in_maven_opts() {
 
     assert_never_looked_up(&mirror, &mut server, "maven", "com.example:widget");
 }
+
+/// JVM options read from another file, which is not read, may move the operator's settings.
+#[test]
+fn lookups_are_refused_when_jvm_options_name_an_options_file() {
+    for (variable, ecosystem) in [("MAVEN_OPTS", "maven"), ("JAVA_OPTS", "gradle")] {
+        let mirror = Mirror::new();
+        let root = Tree::new();
+        let mut server = mirror
+            .setup(&root)
+            .env(variable, "-XX:VMOptionsFile=jvm.options")
+            .start();
+
+        assert_never_looked_up(&mirror, &mut server, ecosystem, "com.example:widget");
+    }
+}

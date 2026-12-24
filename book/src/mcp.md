@@ -473,6 +473,10 @@ Some cases are stricter than you might expect:
   `-Duser.home` there or in `MAVEN_OPTS` or `JAVA_TOOL_OPTIONS`, which containers often set, and
   a `mavenrc` script that sources another file. For Gradle, the same holds for `gradle.user.home`
   and `user.home` in `GRADLE_OPTS`, `JAVA_OPTS` or `JAVA_TOOL_OPTIONS`.
+- JVM options that name a further options or argument file (`-XX:VMOptionsFile`, `-Xoptionsfile`,
+  `@file`) make Maven and Gradle names private too, as does a `mavenrc` script that assigns an
+  argument file to a variable. `OPENJ9_JAVA_OPTIONS` and `IBM_JAVA_OPTIONS` are read like
+  `JAVA_TOOL_OPTIONS`.
 - When a shared MSBuild file imports something that depends on the project, the server judges every
   project below the workspace root. One private project then makes NuGet names private for the whole
   workspace, when you pass no `path` or name a shared file.

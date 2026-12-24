@@ -132,9 +132,7 @@ impl TyposquatGate {
     }
 
     fn matches(&self, other: &HashSet<(PackageName, TyposquatSourceEligibility)>) -> bool {
-        self.0
-            .as_ref()
-            .map_or_else(|| other.is_empty(), |set| set == other)
+        self.0.as_ref().map_or(other.is_empty(), |set| set == other)
     }
 
     #[cfg(test)]
