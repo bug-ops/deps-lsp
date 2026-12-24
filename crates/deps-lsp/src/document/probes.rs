@@ -179,7 +179,9 @@ pub(crate) fn collect_osv_fix_probe_targets(doc: &super::state::DocumentState) -
         let cached = doc.signals.cached_versions.get(key.normalized());
         let Ok((_fix, version_native)) = resolve_verified_fix(
             dv,
-            FixTargetContext::new(latest).with_registry(cached),
+            FixTargetContext::new(latest)
+                .with_registry(cached)
+                .with_declared(dep.version_requirement()),
             formatter,
         ) else {
             return;

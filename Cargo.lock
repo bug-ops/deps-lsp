@@ -858,6 +858,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "deps-formal-tests"
+version = "8.0.0"
+dependencies = [
+ "deps-bundler",
+ "deps-core",
+ "deps-maven",
+ "deps-nuget",
+ "proptest",
+ "serde_json",
+]
+
+[[package]]
 name = "deps-github-actions"
 version = "8.0.0"
 dependencies = [

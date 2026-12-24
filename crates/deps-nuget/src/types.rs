@@ -167,6 +167,14 @@ impl deps_core::Dependency for NuGetDependency {
 
     fn rewrite_restriction(&self) -> Option<deps_core::RewriteRestriction> {
         use deps_core::RewriteRestriction;
+        // No version and no property reference: the central file owns it.
+        if self.management == PackageManagement::Central
+            && self.version_requirement.is_none()
+            && self.indirect_version.is_none()
+            && self.rewrite_restriction != Some(RewriteRestriction::VersionSelector)
+        {
+            return Some(RewriteRestriction::CentralVersion);
+        }
         match (self.version_site, self.rewrite_restriction) {
             // A superseded version is not even checked, wherever it is written.
             (

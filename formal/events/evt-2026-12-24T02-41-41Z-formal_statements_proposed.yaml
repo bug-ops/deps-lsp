@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-24T02-41-41Z-formal_statements_proposed
+created: "2026-12-24T02:41:41Z"
+package: Deps
+commit: "4d5afd5da44be2b6d46b885d326fb43546329cec"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-001, VORD-002, VORD-003, VORD-004, VORD-005]
+statement_files: [Deps/Spec/Latest.lean, Deps/Spec/Maven.lean, Deps/Spec/NuGet.lean, Deps/Spec/Order.lean, Deps/Spec/RubyGems.lean, Deps/Spec/Tag.lean]
+statements_sha256: "67e22b7ca401da26b0ef17d029861af7fe9165df4f22a8a322c19841736094da"

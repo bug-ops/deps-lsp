@@ -212,7 +212,7 @@ user- or machine-level file can send every package of an ecosystem to another so
 Bundler, Dart, Composer, Maven and Gradle, for example through `PIP_INDEX_URL`, `PUB_HOSTED_URL`, a
 Maven `settings.xml` mirror or a Gradle init script, `deps-cli`,
 `deps-lsp` and `check_manifest` of [`deps-mcp`](mcp.md) do not ask a public registry about those
-packages. Except in the PyPI case below, they have no version data and count as unchecked:
+packages. Unless [your own index](#operator-index) can be queried, they have no version data and count as unchecked:
 `--fail-on unchecked` fails on them. Each setting is named once, without its value:
 
 ```text
@@ -226,21 +226,39 @@ For PyPI, the same applies to a `PIP_CONSTRAINT`, `PIP_REQUIREMENT` or `UV_CONST
 or a relative file found neither in the project directory nor above it. Use an absolute path to a
 readable file.
 
-<a id="operator-index"></a>**Your own PyPI index.** When your settings do nothing but replace PyPI
-with one index, `deps-cli` and `deps-lsp` ask that index for versions instead of leaving the packages
-unchecked. `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX` and `index-url` under `[global]` in
-your user `pip.conf` qualify.
-[Your own package index](ecosystems/pypi.md#your-own-package-index) lists the conditions.
-`deps-mcp` never queries such an index.
+A file that may name an index but cannot be read, with no setting of yours involved, does not stop
+the lookup. It gets a [note](ecosystems/pypi.md#indexes-declared-in-other-files) instead.
 
-These packages still are not sent to OSV, so they appear in the "registry not verified as a public
-mirror" note and `--fail-on unchecked` fails on them. If the index gives no data, the notice says
-which setting named it:
+<a id="operator-index"></a>**Your own index or mirror.** When your settings do nothing but replace a
+public registry with one index, `deps-cli` and `deps-lsp` ask that index for versions instead of
+leaving the packages unchecked:
+
+| Ecosystem | Setting | Details |
+|---|---|---|
+| PyPI | `PIP_INDEX_URL`, `UV_INDEX_URL`, pip, uv, PDM and Pipenv settings | [Your own package index](ecosystems/pypi.md#your-own-package-index) |
+| Dart | `PUB_HOSTED_URL` | [Dart](ecosystems/dart.md#your-own-mirror) |
+| Composer | your global `config.json` | [Composer](ecosystems/composer.md#your-own-mirror) |
+| Bundler | a mirror for rubygems.org | [Bundler](ecosystems/bundler.md#your-own-mirror) |
+| Maven | `settings.xml` mirror, `MAVEN_REPO_CENTRAL` | [Maven](ecosystems/maven-gradle.md#your-own-mirror) |
+
+Gradle has no such setting, and `deps-mcp` never queries these indexes.
+
+- The URL must use `https`, with no user name or password, query, fragment or `$`.
+- Access is anonymous: no credentials are read or sent, and a redirect to another origin is refused.
+- These packages are not sent to OSV, so they appear in the "registry not verified as a public
+  mirror" note and `--fail-on unchecked` fails on them.
+- `update` cannot apply the release cooldown when the index reports no publish date, and says so
+  in the row's reason.
+
+If the index gives no data, the notice says which setting named it:
 
 ```text
 the PyPI index set by PIP_INDEX_URL returned no data for at least one package, which was not checked
 the PyPI index set by PIP_INDEX_URL refused anonymous access (credentials are not used), so packages were not checked
 ```
+
+In the editor, public name search follows the operator's registry settings; see
+[Package-Name Completion](cross-ecosystem/conventions.md#package-name-completion).
 
 ### GitHub token in CI
 
@@ -555,6 +573,12 @@ explicit choice.
   `outdated` against the same eligible version, see
   [Release-Age Holds](cross-ecosystem/version-diagnostics.md#release-age-holds).
 
+  Some indexes report no publish date, such as a Bundler or Maven mirror
+  [set by your own settings](#operator-index). `update` then writes the version and adds
+  `(release cooldown not checked: the package index reports no publish date)` to the row's reason,
+  in table and JSON output. Check the release date yourself, or do not merge the change until the
+  cooldown has passed.
+
   For npm and Deno, the fallback edit keeps the requirement operator (`^`, `~`, `=`). When a
   `^` range would still admit the newer version that was withheld (because it is cooling down or
   flagged), `update` retries once with an exact pin of the fallback version instead of skipping
@@ -622,17 +646,31 @@ explicit choice.
 
   A fix is never written over a version spelled as a property or variable reference, or with XML
   character references (Maven, Gradle, NuGet). Edit the definition by hand. Such a fix is usually
-  listed as `skipped`, and the run exits `1`, with one exception. A NuGet property reference in a
-  project without a lock file is not checked: the run can report `No eligible updates` and exit
-  `0`, with the dependency named in the "no concrete version" notice. `deps-cli check` notes that
-  vulnerability data was not checked for it, but `--fail-on unchecked` does not fail on this case.
+  listed as `skipped`, and the run exits `1`.
+
+  NuGet reads a property that the same file
+  [defines once](ecosystems/nuget.md#versions-held-in-a-property), so its value is checked like a
+  literal. When the value stays unknown and the project has no lock file, the dependency is not
+  checked: the run can report `No eligible updates` and exit `0`, with the dependency named in the
+  "no concrete version" notice. `deps-cli check` notes that vulnerability data was not checked for
+  it, but `--fail-on unchecked` does not fail on this case.
+
+  A NuGet version set only in `Directory.Packages.props` (Central Package Management) cannot be
+  fixed through the project file. The row is `skipped` with
+  ``the version is set centrally: edit the `PackageVersion` entry in Directory.Packages.props`` and
+  the run exits `1`. `--lockfile regenerate` does not change this.
+
+  For Maven and Gradle, a fix keeps the `-jre` or `-android` build of the dependency, taken from the
+  declared version or, without one, from the registry's latest release. If the advisory names
+  `32.0.0-android` and you use a `-jre` build, the fix is `32.0.0-jre`, or else the smallest higher
+  `-jre` release on the same compatibility line.
 
   A floating version or range held in a property can already allow the fix:
 
   - **Maven, Gradle:** the fix is listed as `requires-lockfile-update`, not `skipped`.
-  - **NuGet:** `deps-cli` does not read the property's value, so with a `packages.lock.json` the fix
-    is always listed as `skipped`, even for a value such as `12.*`. In that case the property needs
-    no edit: update the lock file yourself with `dotnet restore --force-evaluate`.
+  - **NuGet:** with a `packages.lock.json`, the fix is listed as `skipped`, even for a value such as
+    `12.*`. In that case the property needs no edit: update the lock file yourself with
+    `dotnet restore --force-evaluate`.
 
   A GitHub Actions fix whose called workflow or action path is known to be missing at the target tag
   is instead listed as `skipped` (`the called file or path does not exist at the target tag`), with

@@ -31,8 +31,9 @@ use deps_core::native_cooldown::{
 };
 use toml_span::value::Table;
 
-use crate::config::UnreadDeclarations;
+use crate::config::{IndexDeclaration, UnreadDeclarations};
 use crate::parser::uv_index_declarations;
+use deps_core::operator_routing::UnreadSource;
 
 const UV_TOML: &str = "uv.toml";
 const PYPROJECT_TOML: &str = "pyproject.toml";
@@ -71,16 +72,19 @@ struct UvIndex {
     setting: Option<Setting>,
 }
 
-/// Whether a `pyproject.toml` declares where every dependency of a workspace member comes from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a `pyproject.toml` declares about where the dependencies of a workspace member come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemberIndexes {
-    /// It does not.
-    #[default]
-    Silent,
-    /// `[tool.uv]` does.
-    Declared,
+    /// What its `[tool.uv]` says.
+    Declared(IndexDeclaration),
     /// The file cannot be understood, so it may declare anything.
     Unknown,
+}
+
+impl Default for MemberIndexes {
+    fn default() -> Self {
+        Self::Declared(IndexDeclaration::Silent)
+    }
 }
 
 /// The release-age keys of one `uv.toml` or `pyproject.toml`.
@@ -146,9 +150,7 @@ impl UvLayer {
         self.configures_uv = true;
         let (declares, bound) = uv_index_declarations(uv);
         self.bound_names = bound;
-        if declares {
-            self.member_indexes = MemberIndexes::Declared;
-        }
+        self.member_indexes = MemberIndexes::Declared(declares);
         if let Some(workspace) = uv.get("workspace") {
             match workspace.as_table() {
                 Some(workspace) => {
@@ -502,8 +504,7 @@ impl UvConfigCache {
     /// declarations are read by the parser.
     ///
     /// Every root that may have the member counts, up to the first that certainly does, and an
-    /// ancestor `pyproject.toml` that cannot be understood, met before that, may declare
-    /// anything.
+    /// ancestor `pyproject.toml` that cannot be understood, met before that, is reported unread.
     pub(crate) fn workspace_declarations(
         &self,
         manifest_dir: &Path,
@@ -516,10 +517,13 @@ impl UvConfigCache {
         for dir in dirs_below_home(manifest_dir).into_iter().skip(1) {
             let path = dir.join(PYPROJECT_TOML);
             let layer = self.layer(&path);
-            found.everything |= layer.as_ref().map_or_else(
+            let unreadable = layer.as_ref().map_or_else(
                 || may_exist(&path),
                 |layer| layer.member_indexes == MemberIndexes::Unknown,
             );
+            if unreadable {
+                found.unread.insert(UnreadSource::file(&path));
+            }
             found.inputs.push(path);
             let Some(layer) = layer.filter(|layer| layer.declares_workspace) else {
                 continue;
@@ -531,7 +535,9 @@ impl UvConfigCache {
             let Some(membership) = membership else {
                 continue;
             };
-            found.everything |= layer.member_indexes == MemberIndexes::Declared;
+            if let MemberIndexes::Declared(declaration) = layer.member_indexes {
+                found.everything = found.everything.max(declaration);
+            }
             found.names.extend(layer.bound_names.iter().cloned());
             if membership == Membership::Certain {
                 break;

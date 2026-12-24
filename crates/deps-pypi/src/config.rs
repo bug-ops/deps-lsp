@@ -32,7 +32,7 @@
 //! `specs/033-pypi-private-index-support/plan.md` §1/§3 for the design review this module
 //! implements.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::types::PypiIndexRoute;
@@ -42,6 +42,8 @@ use deps_core::net_policy::HostClass;
 use deps_core::net_policy::{
     RedactedUrl, RegistryAccessPolicy, RegistryUrlKind, ValidatedRegistryUrl,
 };
+use deps_core::operator_routing::UnreadSource;
+use deps_core::operator_routing::is_public_pypi_index;
 use deps_core::parser::DependencySource;
 use deps_core::{BlockedSourceClass, RejectedSourceClass};
 
@@ -228,33 +230,77 @@ struct CaseBChain {
     implicit_public_fallback: bool,
 }
 
-/// Whether a manifest itself says where a registry dependency comes from, whatever it names:
-/// an index option, source table or source binding, pypi.org and "no index" included.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a file says about where a registry dependency comes from, ordered so that the strongest
+/// of several declarations is their maximum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum IndexDeclaration {
-    /// Nothing in the manifest does, so the operator's index may answer for it.
+    /// Nothing says so, and the operator's index may answer for it.
     #[default]
     Silent,
-    /// The manifest does, and tools let it override the operator's settings.
-    Declared,
+    /// The public index is named. Tools let it override the operator's settings.
+    Public,
+    /// Another index, or a page of files, is asked beside the default one.
+    Adds,
+    /// Another index takes the default one's place, there is no index at all, or the
+    /// declaration cannot be read.
+    Replaces,
+}
+
+impl IndexDeclaration {
+    /// The declaration of an index in place of the default one.
+    pub(crate) fn in_place_of_default(url: &str) -> Self {
+        Self::of_url(url, Self::Replaces)
+    }
+
+    /// The declaration of an index beside the default one.
+    pub(crate) fn beside_default(url: &str) -> Self {
+        Self::of_url(url, Self::Adds)
+    }
+
+    fn of_url(url: &str, moved: Self) -> Self {
+        if is_public_pypi_index(url) {
+            Self::Public
+        } else {
+            moved
+        }
+    }
 }
 
 /// Index declarations around a manifest that its parser does not read: included requirements
-/// files and uv workspace roots (#2644).
+/// files, uv workspace roots (#2644) and `hatch.toml`.
 #[derive(Debug, Default)]
 pub(crate) struct UnreadDeclarations {
-    /// Every dependency is declared.
-    pub(crate) everything: bool,
-    /// PEP 503-normalized names of the dependencies declared one by one.
+    /// What is declared about every dependency.
+    pub(crate) everything: IndexDeclaration,
+    /// The PEP 503-normalized names bound to a source one by one.
     pub(crate) names: HashSet<String>,
+    /// The manifest's own lines hold a source option, which keeps it from moving to an
+    /// operator's index even where its parser records no declaration.
+    pub(crate) manifest_names_a_source: bool,
     /// The files looked at, existing or not.
     pub(crate) inputs: Vec<PathBuf>,
+    /// What may name an index and was not read, which declares nothing.
+    pub(crate) unread: BTreeSet<UnreadSource>,
 }
 
 impl UnreadDeclarations {
-    /// Whether the dependency with this PEP 503-normalized name is declared.
-    pub(crate) fn covers(&self, name: &str) -> bool {
-        self.everything || self.names.contains(name)
+    /// What is declared about the dependency with this PEP 503-normalized name. A name bound
+    /// one by one comes from elsewhere.
+    pub(crate) fn declaration_for(&self, name: &str) -> IndexDeclaration {
+        if self.names.contains(name) {
+            IndexDeclaration::Replaces
+        } else {
+            self.everything
+        }
+    }
+
+    /// Adds what `other` found.
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.everything = self.everything.max(other.everything);
+        self.names.extend(other.names);
+        self.manifest_names_a_source |= other.manifest_names_a_source;
+        self.inputs.extend(other.inputs);
+        self.unread.extend(other.unread);
     }
 }
 
@@ -456,14 +502,14 @@ impl PypiIndexConfig {
     }
 
     /// Records a declaration that adds no index to the chain.
-    pub(crate) const fn declare_without_index(&mut self) {
-        self.other_declarations = IndexDeclaration::Declared;
+    pub(crate) fn declare_without_index(&mut self, declaration: IndexDeclaration) {
+        self.other_declarations = self.other_declarations.max(declaration);
     }
 
     /// Records that the index chain is switched off.
-    pub(crate) const fn disable_index(&mut self) {
+    pub(crate) fn disable_index(&mut self) {
         self.no_index = true;
-        self.declare_without_index();
+        self.declare_without_index(IndexDeclaration::Replaces);
     }
 
     /// Adds a PDM source's package rule.
@@ -522,7 +568,7 @@ impl PypiIndexConfig {
         let unresolved = |named| PackageRoute {
             source: DependencySource::UnresolvedRepository,
             index_route: None,
-            declaration: IndexDeclaration::Declared,
+            declaration: IndexDeclaration::Replaces,
             named,
             uses_index: false,
         };
@@ -531,7 +577,7 @@ impl PypiIndexConfig {
             Origin::Public => PackageRoute {
                 source: DependencySource::Registry,
                 index_route: None,
-                declaration: IndexDeclaration::Declared,
+                declaration: IndexDeclaration::Public,
                 named: None,
                 uses_index: false,
             },
@@ -551,18 +597,37 @@ impl PypiIndexConfig {
         }
     }
 
-    /// Whether the manifest says where a dependency bound to `named_source`, or to none,
+    /// What the manifest says about where a dependency bound to `named_source`, or to none,
     /// comes from.
     pub(crate) fn declaration_for(&self, named_source: Option<&str>) -> IndexDeclaration {
-        if named_source.is_some()
-            || self.primary.is_some()
-            || !self.extras.is_empty()
-            || self.tail_hop.is_some()
-        {
-            IndexDeclaration::Declared
-        } else {
-            self.other_declarations
-        }
+        let public = |entry: &Result<PypiIndexUrl, InvalidEntry>| {
+            entry
+                .as_ref()
+                .is_ok_and(|url| is_public_pypi_index(url.as_str()))
+        };
+        let level = |entry: &Result<PypiIndexUrl, InvalidEntry>, moved| {
+            if public(entry) {
+                IndexDeclaration::Public
+            } else {
+                moved
+            }
+        };
+        let replaces = |entry| level(entry, IndexDeclaration::Replaces);
+        let named = named_source.map(|name| {
+            self.named_sources
+                .get(name)
+                .map_or(IndexDeclaration::Replaces, replaces)
+        });
+        named
+            .into_iter()
+            .chain(self.primary.as_ref().map(replaces))
+            .chain(self.tail_hop.as_ref().map(replaces))
+            .chain(
+                self.extras
+                    .iter()
+                    .map(|entry| level(entry, IndexDeclaration::Adds)),
+            )
+            .fold(self.other_declarations, Ord::max)
     }
 
     /// Whether the manifest declares a named source called `name` (normalized).

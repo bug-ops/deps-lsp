@@ -443,6 +443,36 @@ An `includeBuild("..")` in a sample project's `pluginManagement` can still scan 
 repository when that build's settings file cannot be read or computes its projects, which can
 exhaust the budgets and stop every public lookup for the sample.
 
+## Your Own Mirror
+
+`deps-cli` and `deps-lsp` ask your Maven mirror instead of Maven Central when it is named by
+`MAVEN_REPO_CENTRAL`, or by `~/.m2/settings.xml` or, on Linux and macOS, `/etc/maven/settings.xml`:
+
+```xml
+<settings>
+  <mirrors>
+    <mirror>
+      <id>corp</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven.corp.example/repository/central</url>
+    </mirror>
+  </mirrors>
+</settings>
+```
+
+It is queried anonymously over `https`, under the
+[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+
+The settings file qualifies when exactly one mirror moves repositories elsewhere, it is not blocked,
+its `mirrorOf` is `*`, `external:*` or `central`, and no other repository is declared. `<servers>`
+credentials are not read, so a mirror that needs them gives no data.
+
+A mirror of `central`, and `MAVEN_REPO_CENTRAL`, serve only artifacts that come from Maven Central.
+Google Maven groups such as `androidx.*` are not asked there and stay unchecked. An unreadable
+`MAVEN_REPO_CENTRAL` means no mirror is used.
+
+Gradle has no equivalent: init scripts are code, so packages they reroute stay unchecked.
+
 ## Version Completion (Maven)
 
 Version completion is offered for a self-closing `<version/>` tag, not just `<version>X</version>`

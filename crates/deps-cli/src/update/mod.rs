@@ -209,8 +209,9 @@ pub struct PlannedUpdateItem {
     /// `--security-only` row without a verified fix, which reports no verdict of its own.
     pub osv_sibling_match: Option<deps_core::lsp_helpers::SiblingMatchNote>,
     /// The release-age note of this item: the package manager's own hold that kept `latest`
-    /// out (spec 099, on [`SkipReason::WithinNativeCooldown`] items), or, under
-    /// `--security-only`, what is known about the age of the written fix target.
+    /// out (spec 099, on [`SkipReason::WithinNativeCooldown`] items), that the cooldown could not
+    /// be checked for a default-mode target of another index, or, under `--security-only`, what
+    /// is known about the age of the written fix target.
     pub release_age_note: Option<ReleaseAgeNote>,
     /// The dependency's role in its manifest; `None` when unknown.
     pub dependency_kind: Option<deps_core::DependencyKind>,
@@ -303,6 +304,32 @@ pub enum LockfileState {
     /// The tool resolved it to this newer in-range version, which the cooldown holds, so the
     /// lock file was not moved to it.
     HeldByCooldown(HeldRelease),
+}
+
+/// [`ReleaseAgeNote::NoPublishDate`] when the cooldown is on and `target` of `dep`, looked up at
+/// an index other than the default registry, has no publish date to check it against.
+///
+/// The default registries are left out: an ecosystem whose registry dates nothing has no cooldown
+/// to report as skipped.
+fn undated_release_note(
+    dep: &dyn deps_core::Dependency,
+    key: &PackageKey,
+    analysis: &ManifestAnalysis,
+    target: &ConcreteVersion,
+    freshness: deps_core::FreshnessSettings,
+) -> Option<ReleaseAgeNote> {
+    // `--cooldown 0` asks for no check, so there is none to report as skipped.
+    freshness.cooldown().filter(|window| window.as_secs() > 0)?;
+    if !matches!(
+        dep.source(),
+        deps_core::parser::DependencySource::AlternateRegistry { .. }
+    ) {
+        return None;
+    }
+    let versions = analysis.cached_versions.get(key.normalized())?;
+    (versions.published_at_of(target).is_none()
+        && versions.missing_publish_time_of(target).is_none())
+    .then_some(ReleaseAgeNote::NoPublishDate)
 }
 
 /// The published versions of `key` that the cooldown holds at `analysis.now`, by the
@@ -433,6 +460,9 @@ pub enum ReleaseAgeNote {
     },
     /// A window applies, but the version's publish time was lost (`--security-only`).
     PublishTimeUnknown,
+    /// The cooldown is on, but the index serving the dependency, such as an operator mirror,
+    /// reports no publish date, so the version is written unchecked.
+    NoPublishDate,
     /// The version is still inside the freshness cooldown (`--security-only`).
     InsideCooldown {
         /// Seconds since publication; `None` when only deps.dev/GOSSIP knows.
@@ -563,6 +593,8 @@ pub enum NotEditable {
     InlineAlias,
     /// The version is not written at the reported declaration.
     VersionElsewhere,
+    /// The version is set by central package management, in `Directory.Packages.props`.
+    CentralVersion,
 }
 
 /// Why a default-mode candidate was skipped.
@@ -968,6 +1000,9 @@ impl PlannedUpdateItem {
             NotEditable::VersionElsewhere => {
                 "the version is not written in this declaration (it is shared by a list of packages, declared in an imported file, or known from the lock file only): edit it where it is declared"
             }
+            NotEditable::CentralVersion => {
+                "the version is set centrally: edit the `PackageVersion` entry in Directory.Packages.props"
+            }
             NotEditable::InlineAlias => {
                 "the requirement is an inline alias (`A as B`) and is not rewritten: edit it by hand"
             }
@@ -1135,6 +1170,9 @@ impl PlannedUpdateItem {
             Some(ReleaseAgeNote::PublishTimeUnknown) => {
                 reason.push_str(" (publish time could not be checked)");
             }
+            Some(ReleaseAgeNote::NoPublishDate) => reason.push_str(
+                " (release cooldown not checked: the package index reports no publish date)",
+            ),
             Some(ReleaseAgeNote::InsideCooldown {
                 published_age_secs: Some(age),
             }) => reason.push_str(&format!(
@@ -2002,15 +2040,20 @@ fn osv_verdict_details(
 }
 
 /// Records, on a default-mode `Applied` item, the versions the cooldown holds that the
-/// package manager could still resolve past its target (#2115), so a regeneration rejects them.
+/// package manager could still resolve past its target (#2115), so a regeneration rejects them,
+/// and says so when the target's age cannot be checked at all.
 fn with_cooldown_held(
     mut item: PlannedUpdateItem,
     dep: Option<&dyn FormattedDependency<'_>>,
     analysis: &ManifestAnalysis,
     freshness: deps_core::FreshnessSettings,
 ) -> PlannedUpdateItem {
-    if let (Some(dep), Outcome::Applied { .. }) = (dep, &item.outcome) {
+    if let (Some(dep), Outcome::Applied { target, .. }) = (dep, &item.outcome) {
         let key = PackageKey::new(dep.dependency().name(), analysis.parse_result.formatter());
+        if item.release_age_note.is_none() {
+            item.release_age_note =
+                undated_release_note(dep.dependency(), &key, analysis, target, freshness);
+        }
         item.lockfile_fix
             .record_cooldown(analysis, &key, freshness, HeldEdit::Skip);
     }

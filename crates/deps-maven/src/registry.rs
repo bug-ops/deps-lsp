@@ -7,14 +7,16 @@ use crate::types::{ArtifactInfo, MavenVersion};
 use crate::version::compare_versions;
 use bytes::Bytes;
 use dashmap::DashMap;
+use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex};
 use deps_core::{
-    DependencySource, DepsError, EgressTier, ErrorOrigin, HttpCache, PublishTime, RegistryEndpoint,
-    Result,
+    DepsError, EgressTier, ErrorOrigin, HttpCache, PublishTime, RegistryEndpoint, Result,
     error::LookupBudget,
     lsp_helpers::warn_rejected_value,
     maven_coordinate_path,
     net_policy::{RedactedUrl, redact_parse_error_for_log},
 };
+use deps_core::{EcosystemId, FetchDeadline, not_found_or};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use serde::Deserialize;
@@ -136,7 +138,7 @@ const GOOGLE_GROUP_ROOTS: &[&str] = &[
 /// Whether `group_id` is Google-Maven-hosted: equal to one of [`GOOGLE_GROUP_ROOTS`], or a
 /// dotted sub-package of one (`root.anything`) — deliberately not a plain `starts_with`
 /// against a dot-suffixed root, which would silently reject the bare root group itself.
-fn is_google_group(group_id: &str) -> bool {
+pub(crate) fn is_google_group(group_id: &str) -> bool {
     GOOGLE_GROUP_ROOTS.iter().any(|root| {
         group_id
             .strip_prefix(root)
@@ -401,6 +403,13 @@ fn attach_publish_times(versions: &mut [MavenVersion], times: &HashMap<String, P
     }
 }
 
+/// A repository the operator puts in the place of Central.
+#[derive(Clone)]
+struct Mirror {
+    base: String,
+    access: OperatorEndpoint,
+}
+
 /// Registry client implementing [`deps_core::Registry`] for Maven coordinates.
 ///
 /// Google-hosted groups resolve against Google Maven, everything else against Maven Central.
@@ -420,6 +429,10 @@ pub struct MavenCentralRegistry {
     /// itself clones its contents, not a shared handle) so every `Clone` of this
     /// registry shares one map, matching `cache`'s sharing semantics.
     recent_search_failures: Arc<DashMap<String, tokio::time::Instant>>,
+    /// The clients of the mirrors the operator's settings name.
+    indexes: OperatorClients<Self>,
+    /// The mirror this client asks for every coordinate, `None` for the public repositories.
+    mirror: Option<Mirror>,
     /// Replaces [`MAVEN_REPO_BASE`] so a mock server can stand in for Maven Central.
     #[cfg(test)]
     central_base: Option<String>,
@@ -461,11 +474,93 @@ impl MavenCentralRegistry {
             cache,
             build_tool,
             recent_search_failures: Arc::new(DashMap::new()),
+            indexes: OperatorClients::new(),
+            mirror: None,
             #[cfg(test)]
             central_base: None,
             #[cfg(test)]
             portal_base: None,
         }
+    }
+
+    /// Registers the operator's `index`, a mirror of Central, and returns the key a source
+    /// names it by. `reporter` hears of every lookup that gives no data.
+    ///
+    /// `None` when the table of clients is full.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{IndexVariable, OperatorIndex, OperatorRoutes};
+    /// use deps_core::{EcosystemId, HttpCache};
+    /// use deps_maven::MavenCentralRegistry;
+    ///
+    /// let env = MapEnv::new().with_var("MAVEN_REPO_CENTRAL", "https://maven.corp.example");
+    /// let index = OperatorIndex::from_env(&env, IndexVariable::MavenRepoCentral).unwrap();
+    /// let reporter = OperatorRoutes::default().index_reporter(EcosystemId::Maven, &index);
+    /// let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
+    ///
+    /// assert!(registry.register_operator_index(&index, reporter).is_some());
+    /// ```
+    #[must_use]
+    pub fn register_operator_index(
+        &self,
+        index: &OperatorIndex,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        self.indexes
+            .register(EcosystemId::Maven, index, reporter, |url, access| Self {
+                mirror: Some(Mirror {
+                    base: url.to_string(),
+                    access,
+                }),
+                ..Self::with_build_tool(Arc::clone(&self.cache), self.build_tool)
+            })
+    }
+
+    fn own_endpoint(&self, name: &deps_core::PackageName) -> RegistryEndpoint {
+        if let Some(mirror) = &self.mirror {
+            return RegistryEndpoint::from_base_str(&mirror.base, EgressTier::Baseline);
+        }
+        // A coordinate `route` rejects fails locally, so it is not re-checked.
+        name.as_str().split_once(':').map_or(
+            RegistryEndpoint::Unresolved,
+            |(group_id, artifact_id)| {
+                MavenRoute::of(self.build_tool, group_id, artifact_id).endpoint()
+            },
+        )
+    }
+
+    /// [`Self::get_metadata`] from `mirror`. Only coordinates it stands in for are given its
+    /// source.
+    async fn mirror_metadata(
+        &self,
+        mirror: &Mirror,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<(Vec<MavenVersion>, Option<String>, Option<String>)> {
+        let Some((_, coordinate_path)) = route(self.build_tool, name)? else {
+            return Ok((vec![], None, None));
+        };
+        let url = format!("{}/{coordinate_path}/maven-metadata.xml", mirror.base);
+        mirror
+            .access
+            .observe(
+                deadline,
+                |(versions, ..): &(Vec<MavenVersion>, _, _)| !versions.is_empty(),
+                async {
+                    let data = mirror
+                        .access
+                        .get(&self.cache, &url, None)
+                        .await
+                        .map_err(|e| not_found_or(e, name, CONFIGURED_INDEX, &[]))?;
+                    let (versions, release) = parse_metadata_xml(&data)?;
+                    Ok((versions, release, None))
+                },
+            )
+            .await
     }
 
     /// Points the Maven Central base at `base` (a mock server) for tests.
@@ -537,7 +632,11 @@ impl MavenCentralRegistry {
     async fn get_metadata(
         &self,
         name: &str,
+        deadline: Option<FetchDeadline>,
     ) -> Result<(Vec<MavenVersion>, Option<String>, Option<String>)> {
+        if let Some(mirror) = &self.mirror {
+            return self.mirror_metadata(mirror, name, deadline).await;
+        }
         // Hoisted once (code-review S3): the loop below can redact `name` more than once.
         let redacted_name = deps_core::net_policy::redact_declaration_key(name);
         let urls: Vec<String> = metadata_urls(self.build_tool, name)?
@@ -643,7 +742,17 @@ impl MavenCentralRegistry {
         name: &str,
         freshness: deps_core::FreshnessSettings,
     ) -> Result<Vec<MavenVersion>> {
-        let (mut versions, release, base) = self.get_metadata(name).await?;
+        self.versions_before(name, freshness, None).await
+    }
+
+    /// [`Self::get_versions_with`] for a caller that gives up at `deadline`.
+    async fn versions_before(
+        &self,
+        name: &str,
+        freshness: deps_core::FreshnessSettings,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<Vec<MavenVersion>> {
+        let (mut versions, release, base) = self.get_metadata(name, deadline).await?;
         if freshness.is_enabled()
             && let Some(base) = base.as_deref().filter(|b| self.serves_publish_times(b))
         {
@@ -676,7 +785,7 @@ impl MavenCentralRegistry {
     /// Returns an error if fetching or parsing the artifact's metadata fails.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name), version = ?req), level = "debug")]
     pub async fn get_latest_matching(&self, name: &str, req: &str) -> Result<Option<MavenVersion>> {
-        let (versions, release, _base) = self.get_metadata(name).await?;
+        let (versions, release, _base) = self.get_metadata(name, None).await?;
         // For Maven MVP: exact string match, or latest stable if req is empty/wildcard
         if deps_core::is_existence_wildcard_str(req) {
             return Ok(pick_wildcard_latest(&versions, release.as_deref()));
@@ -1257,7 +1366,11 @@ fn parse_search_response(data: &[u8], limit: usize) -> Result<Vec<ArtifactInfo>>
 
 impl deps_core::Registry for MavenCentralRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
-    deps_core::impl_registry_versions_method!(fetch_versions);
+    deps_core::impl_operator_index_methods!(|client, query| client.versions_before(
+        query.name.as_str(),
+        query.freshness,
+        query.deadline
+    ));
 
     fn get_latest_matching<'a>(
         &'a self,
@@ -1271,20 +1384,6 @@ impl deps_core::Registry for MavenCentralRegistry {
                 .await?;
             Ok(version.map(|v| Box::new(v) as Box<dyn deps_core::Version>))
         })
-    }
-
-    fn endpoint_for(
-        &self,
-        name: &deps_core::PackageName,
-        _source: &DependencySource,
-    ) -> RegistryEndpoint {
-        // A coordinate `route` rejects fails locally, so it is not re-checked.
-        name.as_str().split_once(':').map_or(
-            RegistryEndpoint::Unresolved,
-            |(group_id, artifact_id)| {
-                MavenRoute::of(self.build_tool, group_id, artifact_id).endpoint()
-            },
-        )
     }
 
     fn search_raw<'a>(

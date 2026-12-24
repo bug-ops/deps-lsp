@@ -3,15 +3,17 @@
 use std::ops::Bound;
 
 use crate::types::MavenDependency;
+use deps_core::edit::FixCandidates;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
-    RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
+    RequirementResolution, RewriteTarget, VersionGrammar, bare_meaning,
     format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
     requirement_contains_template_placeholder,
 };
 use deps_core::{
-    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, is_safe_maven_coordinate_segment,
+    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
+    is_safe_maven_coordinate_segment,
 };
 
 /// [`EcosystemFormatter`](deps_core::lsp_helpers::EcosystemFormatter) implementation for Maven.
@@ -357,9 +359,16 @@ impl DiagnosticMessages for MavenFormatter {}
 
 impl DiagnosticPolicy for MavenFormatter {}
 
-impl SourcePolicy for MavenFormatter {}
-
-impl OsvNaming for MavenFormatter {}
+impl OsvNaming for MavenFormatter {
+    fn preferred_fix_build<'v>(
+        &self,
+        target: &str,
+        declared: Option<&VersionReq>,
+        candidates: &FixCandidates<'v>,
+    ) -> Option<&'v ConcreteVersion> {
+        crate::flavour::preferred_build(target, declared, candidates)
+    }
+}
 
 impl DependencyFormatter for MavenFormatter {
     type Dep = MavenDependency;

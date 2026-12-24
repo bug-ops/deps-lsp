@@ -5,7 +5,7 @@
 //! `requirements.txt`/`constraints.txt` files (pip's requirements file
 //! format).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "lsp-responses")]
 use tower_lsp_server::ls_types::{CompletionItem, DocumentLink, Range, Uri};
@@ -21,13 +21,15 @@ use deps_core::{
 };
 
 use deps_core::ecosystem::{DynamicWatch, DynamicWatchScope};
-use deps_core::operator_routing::OperatorRoute;
-use deps_core::operator_routing::pip_files::PipIncludes;
+use deps_core::operator_routing::UnreadSource;
+use deps_core::operator_routing::pip_files::{PipIncludes, PipOrigin, PipSource};
+use deps_core::operator_routing::{IndexReach, OperatorRoute};
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
 
 use crate::config::{IndexDeclaration, UnreadDeclarations};
 use crate::formatter::PypiFormatter;
+use crate::hatch::{self, HatchFiles};
 use crate::native::UvConfigCache;
 use crate::parser::PypiParser;
 use crate::registry::{PypiRegistry, is_public_registry_url};
@@ -96,6 +98,7 @@ pub struct PypiEcosystem {
     /// configuration so a toggle applies to the next parse.
     native_cooldown: Arc<AtomicToggle<NativeCooldownMode>>,
     uv_config: UvConfigCache,
+    hatch_files: HatchFiles,
     operator_routes: deps_core::operator_routing::OperatorRoutes,
 }
 
@@ -137,6 +140,7 @@ impl PypiEcosystem {
             policy,
             native_cooldown: Arc::new(AtomicToggle::new(NativeCooldownMode::default())),
             uv_config: UvConfigCache::default(),
+            hatch_files: HatchFiles::default(),
             operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
         }
     }
@@ -186,11 +190,21 @@ impl PypiEcosystem {
         }
     }
 
-    /// Applies the operator's settings to the dependencies that would ask pypi.org. Where they
-    /// only replace the default index, a plain dependency moves to the operator's one; every
-    /// other such dependency becomes unresolved (#2614, #2631). Plain means the manifest
-    /// declares nothing about it: a declared chain reaching pypi.org and pypi.org itself stay
-    /// where the manifest put them, as does a name the manifest keeps off every index.
+    /// Applies the operator's settings, and the index declarations the parser does not read, to
+    /// the dependencies that would ask pypi.org.
+    ///
+    /// Where the settings only replace the default index, a plain dependency of a manifest
+    /// their tool reads moves to the operator's one; every other such dependency becomes
+    /// unresolved (#2614, #2631, #2641). Plain means nothing declares anything about it: a
+    /// declared chain reaching pypi.org and pypi.org itself stay where the manifest put them,
+    /// as does a name the manifest keeps off every index. Only Pipenv's mirror also replaces
+    /// a public source a Pipfile names.
+    ///
+    /// Without a setting, a dependency whose declarations outside its parser name another index
+    /// is not asked anywhere (#2660): one of the default source when they add or replace it, and
+    /// a chain reaching pypi.org only by the implicit fallback when they replace it. What could
+    /// not be read declares nothing and is noticed; with a setting it keeps packages
+    /// unresolved.
     fn apply_operator_routing(
         &self,
         result: &mut crate::parser::ParseResult,
@@ -198,33 +212,42 @@ impl PypiEcosystem {
         content: &str,
         uri: &Url,
     ) {
-        let public_chains: HashSet<&str> = result
+        let public_chains: HashMap<&str, ChainReach> = result
             .resolved_chains
             .iter()
-            .filter(|chain| {
-                chain.implicit_public_fallback || chain.hops.iter().any(is_public_registry_url)
+            .filter_map(|chain| {
+                let reach = if chain.hops.iter().any(is_public_registry_url) {
+                    ChainReach::Declared
+                } else if chain.implicit_public_fallback {
+                    ChainReach::ImplicitFallback
+                } else {
+                    return None;
+                };
+                Some((chain.key.as_str(), reach))
             })
-            .map(|chain| chain.key.as_str())
             .collect();
-        let reaches_public = |dep: &crate::types::PypiDependency| match &dep.source {
-            DependencySource::Registry => true,
+        let reaches_public = |source: &DependencySource| match source {
+            DependencySource::Registry => Some(ChainReach::Declared),
             DependencySource::AlternateRegistry { index, .. } => {
-                public_chains.contains(index.as_str())
+                public_chains.get(index.as_str()).copied()
             }
-            // Left unresolved by the manifest itself: the operator's setting is still reported.
-            DependencySource::UnresolvedRepository => {
-                dep.index_declaration == IndexDeclaration::Declared
-            }
-            _ => false,
+            _ => None,
         };
-        if !result.dependencies.iter().any(reaches_public) {
+        // Left unresolved by the manifest itself: the operator's setting is still reported.
+        let unresolved_by_manifest = |dep: &crate::types::PypiDependency| {
+            dep.source == DependencySource::UnresolvedRepository
+                && dep.index_declaration != IndexDeclaration::Silent
+        };
+        if !result
+            .dependencies
+            .iter()
+            .any(|dep| reaches_public(&dep.source).is_some() || unresolved_by_manifest(dep))
+        {
             return;
         }
         let ecosystem = deps_core::EcosystemId::Pypi;
         let route = self.operator_routes.judge_manifest(ecosystem, uri);
-        let Some(setting) = route.setting() else {
-            return;
-        };
+        let setting = route.setting();
         let operator_index = match &route {
             OperatorRoute::Index(index) => PypiRegistry::register_operator_index(
                 &self.registry,
@@ -234,41 +257,71 @@ impl PypiEcosystem {
             ),
             OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
         };
-        let movable = |dep: &crate::types::PypiDependency| {
-            dep.source == DependencySource::Registry
-                && dep.index_declaration == IndexDeclaration::Silent
+        let unread = self.unread_declarations(kind, content, uri);
+        let moves = |reach: IndexReach| match &route {
+            OperatorRoute::Index(index) => index.reaches().any(|found| found == reach),
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) => false,
         };
-        let unread = if operator_index.is_some() && result.dependencies.iter().any(movable) {
-            self.unread_declarations(kind, content, uri)
-        } else {
-            UnreadDeclarations::default()
+        let movable = match &route {
+            OperatorRoute::Index(index) => index.reaches().any(|reach| reads(reach, kind)),
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) => false,
         };
-        let mut unresolved = false;
+        // Pipenv's mirror takes the place of pypi.org even where a Pipfile names it.
+        let replaces_public_sources =
+            moves(IndexReach::Pipenv) && matches!(kind, PypiManifestKind::Pipfile);
+        let mut unresolved_by_setting = false;
+        let mut looked_up_publicly = false;
         for dependency in &mut result.dependencies {
-            if !reaches_public(dependency) {
+            if unresolved_by_manifest(dependency) {
+                unresolved_by_setting |= setting.is_some();
                 continue;
             }
-            match (
-                &operator_index,
-                &dependency.source,
-                dependency.index_declaration,
-            ) {
-                (Some(key), DependencySource::Registry, IndexDeclaration::Silent)
-                    if !unread.covers(&crate::name::normalize(dependency.name.as_str())) =>
-                {
-                    dependency.source = DependencySource::AlternateRegistry {
-                        index: key.clone(),
-                        mirrors_public_registry: false,
-                    };
-                    dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
-                }
-                _ => {
-                    dependency.source = DependencySource::UnresolvedRepository;
-                    unresolved = true;
-                }
+            let Some(reach) = reaches_public(&dependency.source) else {
+                continue;
+            };
+            let declared =
+                unread.declaration_for(&crate::name::normalize(dependency.name.as_str()));
+            let default_source = dependency.source == DependencySource::Registry;
+            let declarable = if replaces_public_sources {
+                dependency.index_declaration <= IndexDeclaration::Public
+            } else {
+                default_source && dependency.index_declaration == IndexDeclaration::Silent
+            };
+            if let Some(key) = &operator_index
+                && movable
+                && declarable
+                && declared == IndexDeclaration::Silent
+                && !unread.manifest_names_a_source
+                && unread.unread.is_empty()
+            {
+                dependency.source = DependencySource::AlternateRegistry {
+                    index: key.clone(),
+                    mirrors_public_registry: false,
+                };
+                dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
+                continue;
+            }
+            let dropped_by_declaration = match reach {
+                _ if default_source => declared >= IndexDeclaration::Adds,
+                ChainReach::ImplicitFallback => declared == IndexDeclaration::Replaces,
+                ChainReach::Declared => false,
+            };
+            if setting.is_some() || dropped_by_declaration {
+                dependency.source = DependencySource::UnresolvedRepository;
+                unresolved_by_setting |= setting.is_some();
+            } else {
+                looked_up_publicly = true;
             }
         }
-        if unresolved {
+        // With a setting, what was not read keeps packages unresolved, and the setting is noticed.
+        if setting.is_none() && looked_up_publicly {
+            for source in &unread.unread {
+                self.operator_routes.note_unread(ecosystem, source.clone());
+            }
+        }
+        if let Some(setting) = setting
+            && unresolved_by_setting
+        {
             self.operator_routes.note_rerouted(ecosystem, setting);
         }
         result.dynamic_watches = unread
@@ -284,8 +337,9 @@ impl PypiEcosystem {
             .collect();
     }
 
-    /// The index declarations for the manifest's dependencies that its parser does not read:
-    /// those of included requirements files, and of the uv workspace root (#2644).
+    /// The index declarations for the manifest's dependencies that its parser turns into no
+    /// chain: those of included requirements files, of the uv workspace root (#2644), of
+    /// `hatch.toml` (#2651) and of `[tool.hatch]`.
     fn unread_declarations(
         &self,
         kind: PypiManifestKind,
@@ -294,22 +348,21 @@ impl PypiEcosystem {
     ) -> UnreadDeclarations {
         let path = deps_core::lockfile::resolve_manifest_file_path(uri);
         match kind {
-            PypiManifestKind::Requirements => {
-                let mut includes = PipIncludes::default();
-                let everything = includes
-                    .walk(path.as_deref(), content, &mut |_| Some(()))
-                    .is_some();
-                UnreadDeclarations {
-                    everything,
-                    inputs: includes.included().to_vec(),
-                    ..UnreadDeclarations::default()
-                }
+            PypiManifestKind::Requirements => included_declarations(path.as_deref(), content),
+            PypiManifestKind::PyProject => {
+                let mut found = path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .map(|dir| {
+                        let mut found = self.uv_config.workspace_declarations(dir, content);
+                        found.merge(self.hatch_files.declarations(dir));
+                        found
+                    })
+                    .unwrap_or_default();
+                // The buffer's own tables are read for unsaved text too.
+                found.merge(hatch::manifest_declaration(content));
+                found
             }
-            PypiManifestKind::PyProject => path
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .map(|dir| self.uv_config.workspace_declarations(dir, content))
-                .unwrap_or_default(),
             PypiManifestKind::Pipfile => UnreadDeclarations::default(),
         }
     }
@@ -356,6 +409,66 @@ impl PypiEcosystem {
             deps_core::ecosystem_registry::manifest_pattern_matches(basename, pattern)
         })
     }
+}
+
+/// Whether the tool a setting of this reach belongs to reads manifests of this kind.
+const fn reads(reach: IndexReach, kind: PypiManifestKind) -> bool {
+    match (reach, kind) {
+        (IndexReach::Every, _)
+        | (IndexReach::UvConfig, PypiManifestKind::PyProject | PypiManifestKind::Requirements)
+        | (IndexReach::Pdm, PypiManifestKind::PyProject)
+        | (IndexReach::Pipenv, PypiManifestKind::Pipfile) => true,
+        (IndexReach::CentralRepository, _)
+        | (IndexReach::UvConfig, PypiManifestKind::Pipfile)
+        | (IndexReach::Pdm, PypiManifestKind::Requirements | PypiManifestKind::Pipfile)
+        | (IndexReach::Pipenv, PypiManifestKind::PyProject | PypiManifestKind::Requirements) => {
+            false
+        }
+    }
+}
+
+/// How a source reaches pypi.org.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainReach {
+    /// The default source, or a chain that names pypi.org as a hop.
+    Declared,
+    /// Only by the fallback appended after a chain's own indexes.
+    ImplicitFallback,
+}
+
+/// What the files a requirements file includes declare. A source option of the file itself is
+/// noted only as present: its parser reads what it says.
+fn included_declarations(path: Option<&std::path::Path>, content: &str) -> UnreadDeclarations {
+    let mut includes = PipIncludes::default();
+    let mut found = UnreadDeclarations::default();
+    let _: Option<()> = includes.walk_with_origin(path, content, &mut |origin, source| {
+        let declared = match source {
+            PipSource::Index(url) => IndexDeclaration::in_place_of_default(url),
+            PipSource::ExtraIndex(url) => IndexDeclaration::beside_default(url),
+            PipSource::FindLinks => IndexDeclaration::Adds,
+            PipSource::NoIndex => IndexDeclaration::Replaces,
+            PipSource::UnreadInclude(target) => {
+                found.unread.insert(UnreadSource::new(target));
+                return None;
+            }
+            PipSource::UnknownOption => {
+                match origin {
+                    PipOrigin::Walked => found.manifest_names_a_source = true,
+                    PipOrigin::Included(file) => {
+                        found.unread.insert(UnreadSource::file(file));
+                    }
+                }
+                return None;
+            }
+        };
+        match origin {
+            PipOrigin::Walked => found.manifest_names_a_source = true,
+            PipOrigin::Included(_) => found.everything = found.everything.max(declared),
+        }
+        None
+    });
+    found.inputs = includes.included().to_vec();
+    found
 }
 
 impl deps_core::ecosystem::private::Sealed for PypiEcosystem {}
@@ -1678,6 +1791,85 @@ dependencies = []
         }
     }
 
+    /// What cannot be read declares nothing: without an operator setting the lookup stays and
+    /// the source is noticed; under one the package stays unresolved.
+    #[tokio::test]
+    async fn what_cannot_be_read_stops_lookups_only_under_a_setting() {
+        use deps_core::operator_routing::{OperatorNoticeCause, OperatorRoutes, OperatorRouting};
+
+        const PEP621: &str = "[project]\ndependencies = [\"requests>=2\"]\n";
+        let requirements = "requirements.txt";
+        let member = "app/pyproject.toml";
+        let hatch_shape = format!("{PEP621}[tool.hatch]\nenvs = 1\n");
+        let cases: [&[(&str, &str)]; 7] = [
+            &[(requirements, "-c https://host.invalid/pins.txt\nrequests\n")],
+            &[(requirements, "-r ${BASE}/x.txt\nrequests\n")],
+            &[(requirements, "-r base\nrequests\n"), ("base/a.txt", "")],
+            &[
+                (requirements, "-r base.txt\nrequests\n"),
+                ("base.txt", "--fancy-option x\n"),
+            ],
+            &[(member, PEP621), ("pyproject.toml", "not = [toml")],
+            &[(member, PEP621), ("hatch.toml", "not = [toml")],
+            &[("pyproject.toml", &hatch_shape)],
+        ];
+
+        for files in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for (file, content) in files {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            let (manifest, content) = files[0];
+            let uri = Url::from_file_path(dir.path().join(manifest)).unwrap();
+            let parsed_under = async |routing: Option<Arc<dyn OperatorRouting>>| {
+                let routes = routing.map_or_else(OperatorRoutes::default, |routing| {
+                    OperatorRoutes::new(routing).with_index_queries()
+                });
+                let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+                    .with_operator_routing(routes.clone());
+                let parsed = ecosystem.parse(content, &uri).await.unwrap();
+                let causes: Vec<_> = routes
+                    .take_notices()
+                    .iter()
+                    .map(deps_core::operator_routing::OperatorNotice::cause)
+                    .collect();
+                (parsed.dependencies[0].source.clone(), causes)
+            };
+
+            let (source, causes) = parsed_under(None).await;
+            assert_eq!(source, DependencySource::Registry, "{files:?}");
+            assert_eq!(causes, [OperatorNoticeCause::SourceUnread], "{files:?}");
+
+            for routing in [
+                Arc::new(MovedDefault) as Arc<dyn OperatorRouting>,
+                Arc::new(ReplacedDefault),
+            ] {
+                let (source, causes) = parsed_under(Some(routing)).await;
+                assert_eq!(source, DependencySource::UnresolvedRepository, "{files:?}");
+                assert_eq!(causes, [OperatorNoticeCause::Rerouted], "{files:?}");
+            }
+        }
+    }
+
+    /// The buffer's own Hatch environments declare for text that is not a file too.
+    #[tokio::test]
+    async fn an_untitled_pyproject_keeps_its_hatch_declarations() {
+        let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()));
+        let uri = Url::parse("untitled:pyproject.toml").unwrap();
+        let content = "[project]\ndependencies = [\"requests>=2\"]\n\n\
+             [tool.hatch.envs.default.env-vars]\n\
+             UV_INDEX_URL = \"https://pypi.corp.invalid/simple\"\n";
+
+        let parsed = ecosystem.parse(content, &uri).await.unwrap();
+
+        assert_eq!(
+            parsed.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+    }
+
     /// Options that name no source leave a plain dependency to the operator index.
     #[tokio::test]
     async fn options_naming_no_source_leave_the_operator_index_in_use() {
@@ -1750,7 +1942,7 @@ dependencies = []
     }
 
     #[tokio::test]
-    async fn a_relative_include_of_an_unsaved_document_is_a_declaration() {
+    async fn an_unsaved_document_with_a_relative_include_is_unresolved_under_a_setting() {
         let routes = deps_core::operator_routing::OperatorRoutes::new(Arc::new(ReplacedDefault))
             .with_index_queries();
         let ecosystem =
@@ -2731,6 +2923,7 @@ dependencies = []
                 policy: Arc::new(deps_core::net_policy::RegistryAccessPolicy::default()),
                 native_cooldown: Arc::new(AtomicToggle::new(NativeCooldownMode::default())),
                 uv_config: UvConfigCache::default(),
+                hatch_files: HatchFiles::default(),
                 operator_routes: deps_core::operator_routing::OperatorRoutes::default(),
             }
         }

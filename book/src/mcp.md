@@ -494,8 +494,8 @@ Some cases are stricter than you might expect:
 If one of these is the only thing that makes a package private, do not pass its name to these two
 tools. `check_manifest` and `suggest_update` do not apply this full check: they look packages up as
 `deps-cli` does, which includes your [operator settings](cli.md#operator-registry-settings). One
-difference: they never query [your own PyPI index](cli.md#operator-index), and report its packages
-as unchecked.
+difference: they never query [your own index or mirror](cli.md#operator-index), and report its
+packages as unchecked.
 
 `exactness` says how closely the content is tied to the version:
 
@@ -574,7 +574,7 @@ run at once; further calls wait.
 
 ## Configuration
 
-`deps-mcp` uses the same [`deps.toml`](cli.md#configuration-deps-toml) as `deps-cli`, loaded once
+`deps-mcp` uses the same [`deps.toml`](cli.md#configuration-depstoml) as `deps-cli`, loaded once
 at startup.
 
 - A `deps.toml` found in the workspace root changes only the severity settings.

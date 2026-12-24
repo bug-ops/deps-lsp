@@ -217,7 +217,8 @@ WHEN this feature ships THE SYSTEM SHALL leave the four existing tools, `deps-ls
 - name-only lookups (`resolve_latest`, `library_docs`) do not send a private module to `proxy.golang.org`; `resolve_latest` fails as `registry_unavailable` when the `GOPROXY` chain may not be used;
 - an existing but unreadable `$GOENV` forbids public lookup, also for `go.mod` analysis in `deps-lsp`, `deps-cli` and `check_manifest`;
 - outside Go, `resolve_latest` fails as `private_source` for a name that project or operator configuration routes elsewhere, or whose routing cannot be determined (NFR-SEC-007, #2600). This includes users behind a corporate mirror, for whom public packages are refused too.
-- `deps-lsp`, `deps-cli` and `check_manifest` report packages that an operator setting redirects as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting ([[109-mcp-server/spec#FR-020|109 FR-020]], #2614; approved by the user). Exception: `deps-lsp` and `deps-cli` look up PyPI packages at a sole operator index instead ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631).
+- `deps-lsp`, `deps-cli` and `check_manifest` report packages that an operator setting redirects as unchecked, which `--fail-on unchecked` counts, with a notice naming the setting ([[109-mcp-server/spec#FR-020|109 FR-020]], #2614; approved by the user). Exception: `deps-lsp` and `deps-cli` look up PyPI, Dart, Composer, Bundler and Maven packages at a sole operator index instead ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631, #2640);
+- public name search follows the operator's registry settings in Dart, Composer, Bundler, Maven and Gradle (#2640).
 
 **Priority**: must
 
@@ -400,7 +401,7 @@ None. Resolved by the user:
 
 | Issue | Limitation |
 |-------|------------|
-| #2640 | Operator-configured indexes are not queried for ecosystems other than PyPI ([[109-mcp-server/spec#FR-020|109 FR-020]], #2631) |
+| #2640 (rest) | Operator indexes are queried anonymously, and only as a sole replacement, for PyPI, Dart, Composer, Bundler and Maven; not for Gradle and not by `deps-mcp`, and an index that needs credentials gives no data ([[109-mcp-server/spec#FR-020|109 FR-020]]) |
 | #2641 | Other PyPI operator settings than a sole replacement index stay unresolved |
 
 #2606 is resolved, and #2636 and #2637 are reflected in NFR-SEC-002. #2614-#2617, #2622-#2624, #2626 and #2627 are resolved by [[110-mcp-library-docs/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].

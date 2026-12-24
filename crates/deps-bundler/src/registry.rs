@@ -4,7 +4,9 @@
 
 use crate::types::{BundlerVersion, GemInfo};
 use crate::version::{compare_versions, version_matches_requirement};
-use deps_core::{HttpCache, Result};
+use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex};
+use deps_core::{DepsError, EcosystemId, FetchDeadline, HttpCache, Result, SafePathSegment};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -50,6 +52,18 @@ fn gem_info_url(base: &str, name: &str) -> String {
     format!("{base}/gems/{}.json", urlencoding::encode(name))
 }
 
+/// A mirror without the compact index answers 404 for gems it serves, so that does not say the
+/// gem does not exist.
+fn mirror_miss(error: DepsError, name: &str) -> DepsError {
+    match error.http_status() {
+        Some(404) => DepsError::IndexEntryMissing {
+            package: name.into(),
+            registry: CONFIGURED_INDEX,
+        },
+        _ => error,
+    }
+}
+
 /// Client for interacting with rubygems.org registry.
 #[derive(Clone)]
 pub struct RubyGemsRegistry {
@@ -60,6 +74,10 @@ pub struct RubyGemsRegistry {
     /// `NpmRegistry::with_public_base_for_test`, #1038).
     api_base: Cow<'static, str>,
     endpoint: deps_core::CachedEndpoint,
+    /// The clients of the mirrors the operator's settings name.
+    indexes: OperatorClients<Self>,
+    /// How this client's mirror is asked, `None` for rubygems.org.
+    operator: Option<OperatorEndpoint>,
 }
 
 impl RubyGemsRegistry {
@@ -70,7 +88,49 @@ impl RubyGemsRegistry {
             cache,
             api_base: Cow::Borrowed(RUBYGEMS_API_BASE),
             endpoint: deps_core::CachedEndpoint::new(),
+            indexes: OperatorClients::new(),
+            operator: None,
         }
+    }
+
+    /// Registers the operator's `index`, a mirror of rubygems.org, and returns the key a source
+    /// names it by. A mirror is asked through its compact index, `/info/<gem>`. `reporter`
+    /// hears of every lookup that gives no data.
+    ///
+    /// `None` when the table of clients is full.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use deps_bundler::RubyGemsRegistry;
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{OperatorIndex, OperatorRoutes};
+    /// use deps_core::{EcosystemId, HttpCache};
+    ///
+    /// let env = MapEnv::new().with_var("BUNDLE_MIRROR__ALL", "https://gems.corp.example");
+    /// let name = &OperatorEnvName::discovered(&env, "BUNDLE_MIRROR__", "ALL")[0];
+    /// let index = OperatorIndex::from_bundle_mirror(&env, name).unwrap();
+    /// let reporter = OperatorRoutes::default().index_reporter(EcosystemId::Bundler, &index);
+    /// let registry = RubyGemsRegistry::new(Arc::new(HttpCache::new()));
+    ///
+    /// assert!(registry.register_operator_index(&index, reporter).is_some());
+    /// ```
+    #[must_use]
+    pub fn register_operator_index(
+        &self,
+        index: &OperatorIndex,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        self.indexes
+            .register(EcosystemId::Bundler, index, reporter, |url, access| Self {
+                cache: Arc::clone(&self.cache),
+                api_base: Cow::Owned(url.to_string()),
+                endpoint: deps_core::CachedEndpoint::new(),
+                indexes: OperatorClients::new(),
+                operator: Some(access),
+            })
     }
 
     /// Test-only: constructs a registry client with `api_base` pointed at a mock server
@@ -84,6 +144,8 @@ impl RubyGemsRegistry {
             cache,
             api_base: Cow::Owned(api_base),
             endpoint: deps_core::CachedEndpoint::new(),
+            indexes: OperatorClients::new(),
+            operator: None,
         }
     }
 
@@ -95,9 +157,53 @@ impl RubyGemsRegistry {
     /// matching rubygems.org's `versions.json` shape.
     #[tracing::instrument(skip_all, fields(package = %deps_core::net_policy::redact_declaration_key(name)), level = "debug")]
     pub async fn get_versions(&self, name: &str) -> Result<Vec<BundlerVersion>> {
-        let url = versions_url(&self.api_base, name);
-        let data = self.cache.get_cached(&url).await?;
-        parse_versions_response(&data, name)
+        self.versions_before(name, None).await
+    }
+
+    /// [`Self::get_versions`] for a caller that gives up at `deadline`.
+    async fn versions_before(
+        &self,
+        name: &str,
+        deadline: Option<FetchDeadline>,
+    ) -> Result<Vec<BundlerVersion>> {
+        let Some(operator) = &self.operator else {
+            let url = versions_url(&self.api_base, name);
+            let data = self.cache.get_cached(&url).await?;
+            return parse_versions_response(&data, name);
+        };
+        let segment = SafePathSegment::checked_or_reject(
+            name,
+            name,
+            "compact index request URL",
+            CONFIGURED_INDEX,
+        )?;
+        let url = format!(
+            "{}/info/{}",
+            self.api_base,
+            urlencoding::encode(segment.as_str())
+        );
+        operator
+            .observe(
+                deadline,
+                |versions: &Vec<BundlerVersion>| !versions.is_empty(),
+                async {
+                    let data = operator
+                        .get(&self.cache, &url, None)
+                        .await
+                        .map_err(|e| mirror_miss(e, name))?;
+                    Ok(parse_compact_index(&data))
+                },
+            )
+            .await
+    }
+
+    fn own_endpoint(&self, _name: &deps_core::PackageName) -> deps_core::RegistryEndpoint {
+        self.endpoint.get_or_compute(|| {
+            deps_core::RegistryEndpoint::from_base_str(
+                &self.api_base,
+                deps_core::EgressTier::Baseline,
+            )
+        })
     }
 
     /// Finds the latest version matching the given requirement.
@@ -212,6 +318,33 @@ fn parse_versions_response(data: &[u8], _gem_name: &str) -> Result<Vec<BundlerVe
     Ok(versions)
 }
 
+/// The versions of a compact index `/info/<gem>` file, newest first: it holds no yanked one
+/// and no publish date. Anything else answers none.
+fn parse_compact_index(data: &[u8]) -> Vec<BundlerVersion> {
+    let Some(lines) = std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| text.strip_prefix("---"))
+    else {
+        return Vec::new();
+    };
+    // A line per version and platform: `1.0.0-java dependencies|requirements`.
+    let numbers: std::collections::BTreeSet<&str> = lines
+        .lines()
+        .filter_map(|line| line.split([' ', '-']).next())
+        .filter(|number| number.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    let mut versions: Vec<BundlerVersion> = numbers
+        .into_iter()
+        .map(|number| BundlerVersion {
+            number: number.into(),
+            prerelease: number.contains(|c: char| c.is_ascii_alphabetic()),
+            published_at: None,
+        })
+        .collect();
+    versions.sort_by(|a, b| compare_versions(b.number.as_str(), a.number.as_str()));
+    versions
+}
+
 #[derive(Deserialize)]
 struct SearchEntry {
     name: String,
@@ -306,18 +439,7 @@ impl deps_core::Metadata for GemInfo {
 impl deps_core::Registry for RubyGemsRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
 
-    fn endpoint_for(
-        &self,
-        _name: &deps_core::PackageName,
-        _source: &deps_core::DependencySource,
-    ) -> deps_core::RegistryEndpoint {
-        self.endpoint.get_or_compute(|| {
-            deps_core::RegistryEndpoint::from_base_str(
-                &self.api_base,
-                deps_core::EgressTier::Baseline,
-            )
-        })
-    }
+    deps_core::impl_operator_index_methods!();
 
     fn get_latest_matching<'a>(
         &'a self,
@@ -371,6 +493,24 @@ impl deps_core::Registry for RubyGemsRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deps_core::error::FetchFailure;
+    use std::assert_matches;
+
+    #[test]
+    fn a_mirror_miss_is_not_an_unknown_gem() {
+        let status = |status| DepsError::HttpStatus {
+            url: "https://gems.corp.invalid/info/rake".into(),
+            status,
+        };
+
+        let missed = mirror_miss(status(404), "rake");
+        assert!(!missed.is_not_found());
+        assert_matches!(missed.fetch_failure(), FetchFailure::Actionable(_));
+        assert_matches!(
+            mirror_miss(status(500), "rake"),
+            DepsError::HttpStatus { status: 500, .. }
+        );
+    }
 
     #[test]
     fn test_gem_url() {

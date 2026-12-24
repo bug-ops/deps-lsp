@@ -12,7 +12,7 @@
 //! diagnostics.
 
 use super::{ParseResult, PypiParser, RequirementRef, SourceMap};
-use crate::config::PypiIndexConfig;
+use crate::config::{IndexDeclaration, PypiIndexConfig};
 use crate::error::Result;
 use crate::types::{PypiDependencySection, PypiDependencySource};
 use deps_core::RewriteRestriction;
@@ -360,8 +360,8 @@ fn collect_index_config(
             continue;
         }
 
-        if trimmed.split_whitespace().any(declares_index) {
-            config.declare_without_index();
+        if let Some(declaration) = trimmed.split_whitespace().filter_map(declared_by).max() {
+            config.declare_without_index(declaration);
         }
         if trimmed.split_whitespace().any(disables_index) {
             config.disable_index();
@@ -392,12 +392,12 @@ fn disables_index(token: &str) -> bool {
     token.starts_with("--no-i") && "--no-index".starts_with(token)
 }
 
-/// Whether an option-line token may say where packages come from: anything not known to name
-/// no source. Attached short values (`-ihttps://...`) and quoted options count too.
-fn declares_index(token: &str) -> bool {
+/// What an option-line token may say about where packages come from: anything not known to
+/// name no source counts, and attached short values (`-ihttps://...`) and quoted options too.
+fn declared_by(token: &str) -> Option<IndexDeclaration> {
     let token = token.trim_start_matches(['"', '\'']);
     if !token.starts_with('-') || token == "-" {
-        return false;
+        return None;
     }
     let name = if token.starts_with("--") {
         token.split('=').next()
@@ -405,8 +405,12 @@ fn declares_index(token: &str) -> bool {
         token.get(..2)
     };
     let name = name.unwrap_or(token).trim_end_matches(['"', '\'']);
-    !PIP_OPTIONS_NAMING_NO_SOURCE.contains(&name)
-        && !matches!(name, "-r" | "--requirement" | "-c" | "--constraint")
+    match name {
+        "-r" | "--requirement" | "-c" | "--constraint" => None,
+        name if PIP_OPTIONS_NAMING_NO_SOURCE.contains(&name) => None,
+        "--extra-index-url" | "-f" | "--find-links" => Some(IndexDeclaration::Adds),
+        _ => Some(IndexDeclaration::Replaces),
+    }
 }
 
 /// Extracts the target path/URL text and its byte offset within `text` for a

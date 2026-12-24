@@ -3,15 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+use deps_core::config_trust::{OperatorEnvName, OperatorEnvVar};
 use deps_core::fs_probe::config_ancestors;
-use deps_core::operator_routing::OperatorSetting;
+use deps_core::operator_routing::{
+    IndexFile, IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting,
+};
 use serde_json::Value;
 
 #[cfg(feature = "nuget")]
 use super::msbuild;
 use super::{
-    ConfigFile, Evidence, Finding, Project, RoutingOracle, check_files, finding, is_public_url,
-    read_config, unknown_if, variable, verdict,
+    ConfigFile, ConfigSource, Evidence, Finding, Project, RoutingOracle, agreed, check_files,
+    finding, is_public_url, read_config, route_of, unknown_if, variable, verdict,
 };
 
 const RUBYGEMS: [&str; 2] = ["https://rubygems.org", "https://www.rubygems.org"];
@@ -37,6 +40,57 @@ pub(super) fn bundler(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence
     )
 }
 
+/// Where Bundler's settings send gems: to the mirror that stands in for rubygems.org, else
+/// away from the public registry.
+pub(super) fn bundler_route(oracle: &RoutingOracle, dir: Option<&Path>) -> OperatorRoute {
+    route_of(bundler_operator(oracle, dir), || {
+        bundler_mirror(oracle, dir)
+    })
+}
+
+/// The one mirror every Bundler setting names for rubygems.org. A mirror of anything else, a
+/// `FALLBACK_TIMEOUT`, which lets rubygems.org be asked too, or anything unreadable, unusable
+/// or in disagreement answers `None`.
+fn bundler_mirror(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorIndex> {
+    let mut declared = Vec::new();
+    for name in OperatorEnvName::discovered(oracle.env.as_ref(), MIRROR_PREFIX, "") {
+        let Some(value) = oracle.var(name.as_str()).ok()? else {
+            continue;
+        };
+        let key = name.as_str().strip_prefix(MIRROR_PREFIX)?;
+        if mirrors_rubygems(key, &value)? {
+            declared.push(OperatorIndex::from_bundle_mirror(
+                oracle.env.as_ref(),
+                &name,
+            )?);
+        }
+    }
+    for source in bundle_sources(oracle, dir).ok()? {
+        let content = match read_config(source.path()) {
+            ConfigFile::Missing => continue,
+            ConfigFile::Unreadable => return None,
+            ConfigFile::Text(content) => content,
+        };
+        for (key, value) in mirror_lines(&content) {
+            let value = value?;
+            if mirrors_rubygems(key, value)? {
+                declared.push(source.index(IndexFile::BundleConfig, value)?);
+            }
+        }
+    }
+    agreed(declared)
+}
+
+/// Whether the mirror setting of `key`, the part after `BUNDLE_MIRROR__`, puts `value` in the
+/// place of rubygems.org. `None` for a setting about anything else.
+fn mirrors_rubygems(key: &str, value: &str) -> Option<bool> {
+    if is_public_url(value, &RUBYGEMS) {
+        return Some(false);
+    }
+    let key = key.trim_end_matches('/').to_ascii_uppercase();
+    matches!(key.as_str(), "ALL" | "HTTPS://RUBYGEMS__ORG").then_some(true)
+}
+
 /// The operator's mirrors, in the environment and in `.bundle/config` files.
 pub(super) fn bundler_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
     let mirrors = oracle
@@ -54,8 +108,10 @@ pub(super) fn bundler_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Fi
             finding(OperatorSetting::BundleMirrorVariable, evidence)
         });
     mirrors.or_else(|| {
-        let evidence = bundle_configs(oracle, dir)
-            .map_or_else(|unknown| unknown, |files| check_files(files, bundle_config));
+        let evidence = bundle_sources(oracle, dir).map_or_else(
+            |unknown| unknown,
+            |sources| check_files(paths(&sources), bundle_config),
+        );
         finding(OperatorSetting::BundleConfig, evidence)
     })
 }
@@ -72,18 +128,29 @@ fn other_gemfile(oracle: &RoutingOracle, dir: &Path) -> Evidence {
     Evidence::first(
         std::iter::once_with(|| named_manifest(oracle, "BUNDLE_GEMFILE", gemfile)).chain(
             std::iter::once_with(|| {
-                bundle_configs(oracle, Some(dir))
-                    .map_or_else(|unknown| unknown, |files| check_files(files, configured))
+                bundle_sources(oracle, Some(dir)).map_or_else(
+                    |unknown| unknown,
+                    |sources| check_files(paths(&sources), configured),
+                )
             }),
         ),
     )
 }
 
-fn bundle_configs(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<PathBuf>, Evidence> {
-    let mut files: Vec<PathBuf> = dir
+/// The configuration files Bundler may read. Only the user's own can name a mirror to use.
+fn bundle_sources(
+    oracle: &RoutingOracle,
+    dir: Option<&Path>,
+) -> Result<Vec<ConfigSource>, Evidence> {
+    let user = oracle
+        .home
+        .as_ref()
+        .map(|home| home.join(".bundle").join("config"));
+    let mut project: Vec<PathBuf> = dir
         .into_iter()
         .flat_map(config_ancestors)
         .map(|dir| dir.join(".bundle").join("config"))
+        .filter(|path| user.as_ref().is_none_or(|user| user.as_path() != path))
         .collect();
     // Bundler expands a `~`, and reads a relative path from the project.
     if let Some(app) = oracle.var("BUNDLE_APP_CONFIG")? {
@@ -96,16 +163,21 @@ fn bundle_configs(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<Path
             None if Path::new(&app).is_absolute() => Some(PathBuf::from(app)),
             None => dir.map(|dir| dir.join(app)),
         };
-        files.push(app.ok_or(Evidence::Unknown)?.join("config"));
+        project.push(app.ok_or(Evidence::Unknown)?.join("config"));
     }
-    files.extend(
+    let mut sources: Vec<ConfigSource> = project.into_iter().map(ConfigSource::Other).collect();
+    sources.extend(
         oracle
-            .var_path("BUNDLE_USER_HOME")?
-            .map(|dir| dir.join("config")),
+            .env_path(OperatorEnvVar::BundleUserHome)?
+            .map(|home| oracle.named_by_variable(home.join("config"), dir)),
     );
-    files.extend(oracle.var_path("BUNDLE_USER_CONFIG")?);
-    files.extend(oracle.in_home(".bundle/config"));
-    Ok(files)
+    sources.extend(
+        oracle
+            .env_path(OperatorEnvVar::BundleUserConfig)?
+            .map(|file| oracle.named_by_variable(file, dir)),
+    );
+    sources.extend(user.map(ConfigSource::Usable));
+    Ok(sources)
 }
 
 /// The manifest variable `name` points a tool at, instead of the usual one.
@@ -120,16 +192,31 @@ fn named_manifest(oracle: &RoutingOracle, name: &str, check: fn(&str) -> Evidenc
     }
 }
 
-/// A `.bundle/config`: YAML lines such as `BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/: "url"`.
+/// The mirror settings of a `.bundle/config`, YAML lines such as
+/// `BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/: "url"`: each a key after `BUNDLE_MIRROR__` with
+/// its value, `None` when the line holds none.
+fn mirror_lines(content: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
+    const QUOTES: [char; 2] = ['"', '\''];
+    content.lines().filter_map(|line| {
+        let setting = line
+            .trim()
+            .trim_start_matches(QUOTES)
+            .strip_prefix(MIRROR_PREFIX)?;
+        Some(match setting.rsplit_once(": ") {
+            Some((key, value)) => (
+                key.trim_end_matches(QUOTES),
+                Some(value.trim_matches(QUOTES)),
+            ),
+            None => (setting, None),
+        })
+    })
+}
+
 fn bundle_config(content: &str) -> Evidence {
-    let mirrored = content.lines().any(|line| {
-        let line = line.trim().trim_start_matches(['"', '\'']);
-        line.starts_with(MIRROR_PREFIX)
-            && !line.rsplit_once(": ").is_some_and(|(_, mirror)| {
-                is_public_url(mirror.trim_matches(['"', '\'']), &RUBYGEMS)
-            })
-    });
-    Evidence::rerouted_if(mirrored)
+    Evidence::rerouted_if(
+        mirror_lines(content)
+            .any(|(_, mirror)| !mirror.is_some_and(|mirror| is_public_url(mirror, &RUBYGEMS))),
+    )
 }
 
 /// A `source` of the whole Gemfile. The gems of a `source ... do` block are the parser's.
@@ -172,8 +259,11 @@ fn statement(statement: &str) -> Evidence {
     }
 }
 
-pub(super) fn dart_operator(oracle: &RoutingOracle) -> Finding {
-    finding(variable("PUB_HOSTED_URL"), dart(oracle))
+/// Where `PUB_HOSTED_URL`, the only setting that moves pub.dev, sends packages.
+pub(super) fn dart_route(oracle: &RoutingOracle) -> OperatorRoute {
+    route_of(finding(variable("PUB_HOSTED_URL"), dart(oracle)), || {
+        OperatorIndex::from_env(oracle.env.as_ref(), IndexVariable::PubHostedUrl)
+    })
 }
 
 pub(super) fn dart(oracle: &RoutingOracle) -> Evidence {
@@ -185,30 +275,158 @@ pub(super) fn dart(oracle: &RoutingOracle) -> Evidence {
 
 pub(super) fn composer(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     let manifests = project.manifests.iter().map(|m| repositories(&m.content));
-    Evidence::first(manifests.chain(std::iter::once_with(|| verdict(composer_operator(oracle)))))
+    Evidence::first(manifests.chain(std::iter::once_with(|| {
+        verdict(composer_operator(oracle, Some(&project.dir)))
+    })))
+}
+
+/// Where Composer's settings send packages: to the repository that does nothing but replace
+/// Packagist, else away from the public registry.
+pub(super) fn composer_route(oracle: &RoutingOracle, dir: Option<&Path>) -> OperatorRoute {
+    route_of(composer_operator(oracle, dir), || {
+        composer_repository(oracle, dir)
+    })
 }
 
 /// The manifest `COMPOSER` names, and the operator's global `config.json`.
-pub(super) fn composer_operator(oracle: &RoutingOracle) -> Finding {
+pub(super) fn composer_operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
     let named = named_manifest(oracle, "COMPOSER", repositories);
     finding(variable("COMPOSER"), named).or_else(|| {
-        let evidence = composer_configs(oracle)
-            .map_or_else(|unknown| unknown, |files| check_files(files, repositories));
+        let evidence = composer_configs(oracle, dir).map_or_else(
+            |unknown| unknown,
+            |sources| check_files(paths(&sources), repositories),
+        );
         finding(OperatorSetting::ComposerConfig, evidence)
     })
 }
 
-/// `config.json` of `COMPOSER_HOME` and of its per-system defaults.
-fn composer_configs(oracle: &RoutingOracle) -> Result<Vec<PathBuf>, Evidence> {
-    let mut homes: Vec<PathBuf> = Vec::new();
-    homes.extend(oracle.var_path("COMPOSER_HOME")?);
-    homes.extend(oracle.in_home(".composer"));
-    homes.extend(oracle.config_home()?.map(|config| config.join("composer")));
-    homes.extend(oracle.var_path("APPDATA")?.map(|dir| dir.join("Composer")));
-    Ok(homes
+/// The repository every `config.json` that moves Packagist names in its place. Anything
+/// unreadable, unusable or in disagreement answers `None`.
+fn composer_repository(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorIndex> {
+    if named_manifest(oracle, "COMPOSER", repositories) != Evidence::Default {
+        return None;
+    }
+    let mut declared = Vec::new();
+    for source in composer_configs(oracle, dir).ok()? {
+        let content = match read_config(source.path()) {
+            ConfigFile::Missing => continue,
+            ConfigFile::Unreadable => return None,
+            ConfigFile::Text(content) => content,
+        };
+        if let Packagist::Replaced(url) = packagist_replacement(&content)? {
+            declared.push(source.index(IndexFile::ComposerConfig, &url)?);
+        }
+    }
+    agreed(declared)
+}
+
+/// `config.json` of the one directory Composer takes as its global home: `COMPOSER_HOME`,
+/// else the first existing of its defaults, the XDG one only on a system that uses XDG.
+fn composer_configs(
+    oracle: &RoutingOracle,
+    dir: Option<&Path>,
+) -> Result<Vec<ConfigSource>, Evidence> {
+    if let Some(home) = oracle.env_path(OperatorEnvVar::ComposerHome)? {
+        return Ok(vec![
+            oracle.named_by_variable(home.join("config.json"), dir),
+        ]);
+    }
+    let uses_xdg = !oracle.var_names("XDG_").is_empty() || oracle.system("etc/xdg").is_dir();
+    let xdg = if uses_xdg {
+        oracle.user_config(dir, "composer", "config.json")?
+    } else {
+        None
+    };
+    let dot = oracle
+        .home
+        .as_ref()
+        .map(|home| ConfigSource::Usable(home.join(".composer").join("config.json")));
+    let app_data = oracle
+        .env_path(OperatorEnvVar::AppData)?
+        .map(|data| oracle.under_variable(data.join("Composer").join("config.json"), dir));
+    // Composer reads `%APPDATA%` on Windows and nowhere else, where it is normally unset.
+    let candidates = if cfg!(windows) {
+        [app_data, xdg, dot]
+    } else {
+        [xdg, dot, app_data]
+    };
+    Ok(candidates
         .into_iter()
-        .map(|home| home.join("config.json"))
+        .flatten()
+        .find(|source| source.path().parent().is_some_and(Path::is_dir))
+        .into_iter()
         .collect())
+}
+
+fn paths(sources: &[ConfigSource]) -> impl Iterator<Item = PathBuf> {
+    sources.iter().map(|source| source.path().to_path_buf())
+}
+
+/// What a `config.json` does to Packagist.
+#[derive(Debug)]
+enum Packagist {
+    Untouched,
+    Replaced(String),
+}
+
+const PACKAGIST_KEYS: [&str; 2] = ["packagist", "packagist.org"];
+
+/// The one repository `repositories` of `content` puts in the place of Packagist, by
+/// redefining its key or by turning it off and adding one. `None` for any other change.
+fn packagist_replacement(content: &str) -> Option<Packagist> {
+    // `{"packagist.org": false}`, the entry that turns a repository off.
+    let switch = |entry: &Value| {
+        let (key, value) = entry
+            .as_object()
+            .filter(|object| object.len() == 1)?
+            .iter()
+            .next()?;
+        (PACKAGIST_KEYS.contains(&key.as_str()) && *value == Value::Bool(false)).then_some(())
+    };
+    let root = deps_core::parse_json_checked::<Value>(content.as_bytes()).ok()?;
+    let entries: Vec<(Option<&str>, &Value)> = match root.get("repositories") {
+        None | Some(Value::Null) => return Some(Packagist::Untouched),
+        Some(Value::Array(entries)) => entries.iter().map(|entry| (None, entry)).collect(),
+        Some(Value::Object(entries)) => entries
+            .iter()
+            .map(|(key, entry)| (Some(key.as_str()), entry))
+            .collect(),
+        Some(_) => return None,
+    };
+    let mut off = false;
+    let mut redefined = Vec::new();
+    let mut added = Vec::new();
+    for (key, entry) in entries {
+        let is_packagist = key.is_some_and(|key| PACKAGIST_KEYS.contains(&key));
+        if switch(entry).is_some() || (is_packagist && *entry == Value::Bool(false)) {
+            off = true;
+        } else if is_packagist {
+            redefined.push(entry);
+        } else {
+            added.push(entry);
+        }
+    }
+    let url = |entry: &Value| {
+        (entry.get("type").and_then(Value::as_str) == Some("composer"))
+            .then(|| entry.get("url").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_string)
+    };
+    let replacement = match (off, redefined.as_slice(), added.as_slice()) {
+        (false, [entry], []) | (true, [], [entry]) => url(entry)?,
+        (false, [], added) => {
+            return added
+                .iter()
+                .all(|entry| url(entry).is_some_and(|url| is_public_url(&url, &PACKAGIST)))
+                .then_some(Packagist::Untouched);
+        }
+        _ => return None,
+    };
+    Some(if is_public_url(&replacement, &PACKAGIST) {
+        Packagist::Untouched
+    } else {
+        Packagist::Replaced(replacement)
+    })
 }
 
 /// Whether `repositories` of a `composer.json` or `config.json` holds anything but Packagist,

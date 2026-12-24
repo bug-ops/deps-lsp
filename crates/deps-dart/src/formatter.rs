@@ -231,7 +231,11 @@ impl DiagnosticPolicy for DartFormatter {
     }
 }
 
-impl SourcePolicy for DartFormatter {}
+impl SourcePolicy for DartFormatter {
+    fn resolves_alternate_registry(&self) -> bool {
+        true
+    }
+}
 
 impl OsvNaming for DartFormatter {}
 

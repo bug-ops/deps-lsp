@@ -26,6 +26,10 @@ target
 # mdBook build output
 book/book/
 
+# Lake build output (formal/, spec 111)
+formal/.lake/
+formal/.gate/
+
 # Secrets
 *.key
 *.pem

@@ -508,6 +508,29 @@ impl ActiveItems {
     }
 }
 
+/// A version that is exactly one `$(Name)`, resolved once the whole file is read.
+struct PropertyReference {
+    /// The case-folded property name.
+    name: String,
+    /// Range of the reference text.
+    range: Range,
+}
+
+impl PropertyReference {
+    /// `None` unless `version` is one plain reference: no concatenation, no property function.
+    fn parse(version: &str, range: Range) -> Option<Self> {
+        let name = version.strip_circumfix("$(", ")")?;
+        let is_name = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        is_name.then(|| Self {
+            name: name.to_ascii_lowercase(),
+            range,
+        })
+    }
+}
+
 /// Collects what the elements of one MSBuild file declare, under the shared budget.
 struct Collected<'a> {
     content: &'a str,
@@ -522,6 +545,8 @@ struct Collected<'a> {
     budget: deps_core::DependencyBudget,
     /// Separate from `budget`, so a notice never displaces a dependency.
     invalid_budget: deps_core::InvalidDeclarationBudget,
+    /// Indices in `self.dependencies` whose version is a property reference.
+    references: Vec<(usize, PropertyReference)>,
 }
 
 impl Collected<'_> {
@@ -637,7 +662,9 @@ impl Collected<'_> {
                 force_multiple_constraints,
             );
             if shared_version {
-                deps.iter_mut().for_each(NuGetDependency::report_on_name);
+                for (dep, _) in &mut deps {
+                    dep.report_on_name();
+                }
             }
             let key = (kind, name.to_lowercase());
             match action {
@@ -647,11 +674,14 @@ impl Collected<'_> {
         }
     }
 
-    fn admit(&mut self, key: (ItemKind, String), deps: Vec<NuGetDependency>) {
+    fn admit(&mut self, key: (ItemKind, String), deps: Vec<ParsedDependency>) {
         let active = self.active_by_name.entry(key).or_default();
-        for dep in deps {
+        for (dep, reference) in deps {
             if let Some(dep) = self.budget.admit(dep) {
-                active.indices.push(self.dependencies.len());
+                let index = self.dependencies.len();
+                active.indices.push(index);
+                self.references
+                    .extend(reference.map(|reference| (index, reference)));
                 self.dependencies.push(dep);
             }
         }
@@ -660,7 +690,7 @@ impl Collected<'_> {
     fn update(
         &mut self,
         key: (ItemKind, String),
-        mut deps: Vec<NuGetDependency>,
+        mut deps: Vec<ParsedDependency>,
         is_unconditional: bool,
     ) {
         if is_unconditional {
@@ -678,13 +708,28 @@ impl Collected<'_> {
                 .entry(key.clone())
                 .or_default()
                 .mark_pending(&mut self.dependencies);
-            for dep in &mut deps {
+            for (dep, _) in &mut deps {
                 dep.rewrite_restriction =
                     Some(deps_core::RewriteRestriction::OneOfMultipleConstraints);
             }
             self.admit(key.clone(), deps);
             if let Some(active) = self.active_by_name.get_mut(&key) {
                 active.marked_upto = active.indices.len();
+            }
+        }
+    }
+
+    /// Fills in the value of every reference to a property `properties` knows.
+    fn resolve_references(&mut self, properties: &PropertyTracker) {
+        for (index, reference) in std::mem::take(&mut self.references) {
+            if let Some(value) = properties.literal(&reference.name)
+                && let Some(dep) = self.dependencies.get_mut(index)
+            {
+                dep.version_requirement = Some(value.into());
+                dep.version_range = Some(reference.range);
+                if dep.version_site == crate::types::VersionSite::Elsewhere {
+                    dep.report_on_name();
+                }
             }
         }
     }
@@ -709,63 +754,153 @@ fn parse_central_management(raw: &str) -> Option<PackageManagement> {
     }
 }
 
-/// Tracks `<ManagePackageVersionsCentrally>` elements inside `<PropertyGroup>` blocks.
-#[derive(Default)]
-struct CpmPropertyTracker {
-    property_group_depth: usize,
-    open: Option<ElementText>,
-    value: Option<PackageManagement>,
+/// Whether an element applies on every evaluation: neither it nor an ancestor carries a
+/// `Condition` or is a `Target` or `Choose` branch.
+#[derive(Clone, Copy)]
+enum Applies {
+    Always,
+    Conditionally,
 }
 
-impl CpmPropertyTracker {
+impl Applies {
+    fn of(e: &BytesStart<'_>, in_conditional_scope: bool) -> Self {
+        if in_conditional_scope || has_condition(e) {
+            Self::Conditionally
+        } else {
+            Self::Always
+        }
+    }
+}
+
+/// What a file says about one property.
+enum PropertyDefinition {
+    /// Exactly one definition, which always applies and holds a plain literal.
+    Literal(String),
+    /// Anything else: the value depends on the evaluation.
+    Unknown,
+}
+
+/// A property element being read.
+struct OpenProperty {
+    name: String,
+    text: ElementText,
+    applies: Applies,
+    /// Elements open inside it; a value with markup is not a plain literal.
+    depth: usize,
+    has_markup: bool,
+}
+
+/// Tracks the properties the `<PropertyGroup>` blocks of one file define, among them
+/// `<ManagePackageVersionsCentrally>`.
+///
+/// MSBuild property names are case-insensitive. A value is known only with exactly one
+/// definition, which always applies and is a plain literal. A redefinition in an imported file
+/// (`Directory.Packages.props`, `Directory.Build.targets`, or the project that imports a props
+/// file) is not seen.
+#[derive(Default)]
+struct PropertyTracker {
+    property_group_depth: usize,
+    open: Option<OpenProperty>,
+    definitions: std::collections::HashMap<String, PropertyDefinition>,
+    manage_centrally: Option<PackageManagement>,
+}
+
+impl PropertyTracker {
     /// The item type `tag` declares; inside a `<PropertyGroup>` it only names a property.
     fn item_kind(&self, tag: &str) -> Option<ItemKind> {
         ItemKind::from_tag(tag).filter(|_| self.property_group_depth == 0)
     }
 
-    fn on_empty(&mut self, tag: &str) {
-        if self.property_group_depth > 0 && name_is(tag, "ManagePackageVersionsCentrally") {
-            self.value = None;
+    /// The value of the property named `name` (case-folded), when it is known.
+    fn literal(&self, name: &str) -> Option<&str> {
+        match self.definitions.get(name)? {
+            PropertyDefinition::Literal(value) => Some(value),
+            PropertyDefinition::Unknown => None,
         }
     }
 
-    fn on_start(&mut self, tag: &str) {
-        if name_is(tag, "PropertyGroup") {
+    fn define(&mut self, name: String, definition: PropertyDefinition) {
+        self.definitions
+            .entry(name)
+            .and_modify(|existing| *existing = PropertyDefinition::Unknown)
+            .or_insert(definition);
+    }
+
+    fn on_empty(&mut self, tag: &str) {
+        if let Some(open) = self.open.as_mut() {
+            open.has_markup = true;
+        } else if self.property_group_depth > 0 {
+            if name_is(tag, "ManagePackageVersionsCentrally") {
+                self.manage_centrally = None;
+            }
+            self.define(tag.to_ascii_lowercase(), PropertyDefinition::Unknown);
+        }
+    }
+
+    fn on_start(&mut self, tag: &str, applies: Applies) {
+        if let Some(open) = self.open.as_mut() {
+            open.depth += 1;
+            open.has_markup = true;
+        } else if name_is(tag, "PropertyGroup") {
             self.property_group_depth += 1;
-        } else if self.property_group_depth > 0 && name_is(tag, "ManagePackageVersionsCentrally") {
-            self.open = Some(ElementText::open());
+        } else if self.property_group_depth > 0 {
+            self.open = Some(OpenProperty {
+                name: tag.to_ascii_lowercase(),
+                text: ElementText::open(),
+                applies,
+                depth: 0,
+                has_markup: false,
+            });
         }
     }
 
     fn on_text(&mut self, content: &str, raw: &str) {
         if let Some(open) = self.open.as_mut() {
-            open.push_fragment(content, raw, raw);
-        }
-    }
-
-    fn on_cdata(&mut self, content: &str, raw: &str) {
-        if let Some(open) = self.open.as_mut() {
-            open.push_fragment(content, raw, raw);
+            open.text.push_fragment(content, raw, raw);
         }
     }
 
     fn on_general_ref(&mut self, raw: &str, start: usize, end: usize) {
         if let Some(open) = self.open.as_mut() {
-            open.push_reference(raw, start, end);
+            open.text.push_reference(raw, start, end);
         }
     }
 
     fn on_end(&mut self, tag: &str) {
-        if name_is(tag, "PropertyGroup") {
-            self.property_group_depth = self.property_group_depth.saturating_sub(1);
-        } else if name_is(tag, "ManagePackageVersionsCentrally")
-            && let Some(open) = self.open.take()
+        if let Some(open) = self.open.as_mut()
+            && open.depth > 0
         {
-            self.value = match open.close() {
-                Some(Ok(field)) => parse_central_management(&field.into_value()),
-                Some(Err(_)) | None => None,
-            };
+            open.depth -= 1;
+        } else if let Some(open) = self.open.take() {
+            self.close(open);
+        } else if name_is(tag, "PropertyGroup") {
+            self.property_group_depth = self.property_group_depth.saturating_sub(1);
         }
+    }
+
+    fn close(&mut self, open: OpenProperty) {
+        let value = open
+            .text
+            .close()
+            .and_then(std::result::Result::ok)
+            .map(FieldText::into_value);
+        if open
+            .name
+            .eq_ignore_ascii_case("ManagePackageVersionsCentrally")
+        {
+            self.manage_centrally = value.as_deref().and_then(parse_central_management);
+        }
+        let literal = value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !is_msbuild_reference(value));
+        let definition = match (open.applies, literal) {
+            (Applies::Always, Some(value)) if !open.has_markup => {
+                PropertyDefinition::Literal(value.to_owned())
+            }
+            (Applies::Always | Applies::Conditionally, _) => PropertyDefinition::Unknown,
+        };
+        self.define(open.name, definition);
     }
 }
 
@@ -774,16 +909,19 @@ impl CpmPropertyTracker {
 pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<PackageManagement> {
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
-    let mut tracker = CpmPropertyTracker::default();
+    let mut tracker = PropertyTracker::default();
 
     loop {
         let text_pos = reader.buffer_position();
         let event = reader.read_event().ok()?;
         match event {
             Event::Empty(ref e) => tracker.on_empty(e.local_name().as_ref()),
-            Event::Start(ref e) => tracker.on_start(e.local_name().as_ref()),
+            // Only the last value counts here, whatever its condition.
+            Event::Start(ref e) => {
+                tracker.on_start(e.local_name().as_ref(), Applies::Conditionally);
+            }
             Event::Text(ref e) => tracker.on_text(content, e.trim()),
-            Event::CData(ref e) => tracker.on_cdata(content, e.trim()),
+            Event::CData(ref e) => tracker.on_text(content, e.trim()),
             Event::GeneralRef(ref e) => {
                 let end = reader.buffer_position() as usize;
                 tracker.on_general_ref(e.as_ref(), text_pos as usize, end);
@@ -794,7 +932,7 @@ pub(crate) fn parse_manage_package_versions_centrally(content: &str) -> Option<P
         }
     }
 
-    tracker.value
+    tracker.manage_centrally
 }
 
 fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseResult> {
@@ -806,7 +944,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
     let mut metadata_depth = 0usize;
     let mut scope_stack: Vec<bool> = Vec::new();
     let mut conditional_ancestors = 0usize;
-    let mut cpm_tracker = CpmPropertyTracker::default();
+    let mut properties = PropertyTracker::default();
     let mut collected = Collected {
         content,
         line_table: &line_table,
@@ -818,6 +956,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         invalid_budget: deps_core::InvalidDeclarationBudget::new(
             deps_core::MAX_DEPENDENCIES_PER_DOCUMENT,
         ),
+        references: Vec::new(),
     };
 
     let mut imports = Vec::new();
@@ -834,7 +973,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         match event {
             Event::Empty(ref e) => {
                 let local = e.local_name();
-                if let Some(kind) = cpm_tracker.item_kind(local.as_ref()) {
+                if let Some(kind) = properties.item_kind(local.as_ref()) {
                     let mut accum = accum_from_attrs(content, e, kind);
                     accum.in_metadata_scope |= metadata_depth > 0;
                     accum.has_condition |= conditional_ancestors > 0;
@@ -854,7 +993,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 } else {
                     let conditional = conditional_ancestors > 0;
                     record_import(&mut imports, content, &line_table, e, conditional);
-                    cpm_tracker.on_empty(local.as_ref());
+                    properties.on_empty(local.as_ref());
                 }
             }
             Event::Start(ref e) => {
@@ -862,7 +1001,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 if is_metadata_scope(local.as_ref()) {
                     metadata_depth += 1;
                 }
-                if let Some(kind) = cpm_tracker.item_kind(local.as_ref()) {
+                if let Some(kind) = properties.item_kind(local.as_ref()) {
                     let mut accum = accum_from_attrs(content, e, kind);
                     accum.in_metadata_scope |= metadata_depth > 0;
                     accum.has_condition |= conditional_ancestors > 0;
@@ -880,7 +1019,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 } else {
                     let conditional = conditional_ancestors > 0;
                     record_import(&mut imports, content, &line_table, e, conditional);
-                    cpm_tracker.on_start(local.as_ref());
+                    properties.on_start(local.as_ref(), Applies::of(e, conditional));
                 }
                 let conditional = is_conditional_scope(local.as_ref(), e);
                 scope_stack.push(conditional);
@@ -891,7 +1030,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 if let Some(open) = open_version_child(&mut current) {
                     open.text.push_fragment(content, raw, raw);
                 } else {
-                    cpm_tracker.on_text(content, raw);
+                    properties.on_text(content, raw);
                 }
             }
             Event::CData(ref e) => {
@@ -899,7 +1038,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 if let Some(open) = open_version_child(&mut current) {
                     open.text.push_fragment(content, raw, raw);
                 } else {
-                    cpm_tracker.on_cdata(content, raw);
+                    properties.on_text(content, raw);
                 }
             }
             Event::GeneralRef(ref e) => {
@@ -907,7 +1046,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                 if let Some(open) = open_version_child(&mut current) {
                     open.text.push_reference(e.as_ref(), text_pos as usize, end);
                 } else {
-                    cpm_tracker.on_general_ref(e.as_ref(), text_pos as usize, end);
+                    properties.on_general_ref(e.as_ref(), text_pos as usize, end);
                 }
             }
             Event::End(ref e) => {
@@ -930,7 +1069,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
                         collected.push(accum);
                     }
                 } else {
-                    cpm_tracker.on_end(local.as_ref());
+                    properties.on_end(local.as_ref());
                 }
             }
             Event::Eof => break,
@@ -938,6 +1077,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         }
     }
 
+    collected.resolve_references(&properties);
     let dependencies = collected.take_kept_dependencies();
     Ok(NuGetParseResult {
         dependencies,
@@ -947,7 +1087,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         rejected_registries: Vec::new(),
         dependency_truncation: collected.budget.truncation(),
         invalid_declarations: collected.invalid_declarations,
-        manage_package_versions_centrally: cpm_tracker.value,
+        manage_package_versions_centrally: properties.manage_centrally,
         root_range: root_range.unwrap_or_default(),
         imports,
     })
@@ -1092,7 +1232,8 @@ fn invalid_element(
 
 /// One dependency per usable version candidate, plus one unresolved dependency when any
 /// candidate is empty, undecodable or an unresolvable MSBuild reference (or none was given).
-/// The unresolved one is marked as a property reference when any such candidate is one.
+/// The unresolved one is marked as a property reference when any such candidate is one, and
+/// carries the reference to resolve when it stands for that one candidate alone.
 fn finalize_dep(
     content: &str,
     line_table: &LineOffsetTable,
@@ -1100,7 +1241,7 @@ fn finalize_dep(
     name_span: (usize, usize),
     fields: &[VersionField],
     force_multiple_constraints: bool,
-) -> Vec<NuGetDependency> {
+) -> Vec<ParsedDependency> {
     let name_range = span_to_range(content, line_table, name_span);
     let resolved: Vec<VersionCandidate> = fields
         .iter()
@@ -1108,11 +1249,14 @@ fn finalize_dep(
         .collect();
     let (usable, unresolved): (Vec<_>, Vec<_>) = resolved
         .into_iter()
-        .partition(|(version, ..)| version.is_some());
-    let unresolved = (!unresolved.is_empty()).then(|| {
-        let indirect = unresolved.into_iter().find_map(|(.., indirect)| indirect);
-        (None, None, indirect)
-    });
+        .partition(|candidate| candidate.version.is_some());
+    let unresolved = match <[VersionCandidate; 1]>::try_from(unresolved) {
+        Ok([single]) => Some(single),
+        Err(several) => (!several.is_empty()).then(|| VersionCandidate {
+            indirect: several.into_iter().find_map(|candidate| candidate.indirect),
+            ..VersionCandidate::default()
+        }),
+    };
 
     let candidates: Vec<_> = usable.into_iter().chain(unresolved).collect();
     let rewrite_restriction = (force_multiple_constraints || candidates.len() > 1)
@@ -1120,20 +1264,21 @@ fn finalize_dep(
 
     candidates
         .into_iter()
-        .map(
-            |(version_requirement, version_range, indirect_version)| NuGetDependency {
+        .map(|candidate| {
+            let dependency = NuGetDependency {
                 name: name.into(),
                 name_range,
-                version_requirement: version_requirement.map(Into::into),
-                version_range,
+                version_requirement: candidate.version.map(Into::into),
+                version_range: candidate.range,
                 source: deps_core::parser::DependencySource::Registry,
                 feed_route: None,
                 rewrite_restriction,
                 version_site: crate::types::VersionSite::Literal,
                 management: PackageManagement::Direct,
-                indirect_version,
-            },
-        )
+                indirect_version: candidate.indirect,
+            };
+            (dependency, candidate.reference)
+        })
         .collect()
 }
 
@@ -1143,7 +1288,8 @@ fn finalize_dep(
 /// `version_requirement: None` rather than a bogus or unresolved-looking requirement (spec
 /// §3, deferred scope) — matching the `packages.config` path's `version=""` guard in
 /// `parse_package_element` above. A property reference (`$(V)`) is still marked as such, so a
-/// writer can tell it from a missing version.
+/// writer can tell it from a missing version; a plain one is resolved afterwards
+/// ([`PropertyTracker`]).
 fn resolve_version_field(
     content: &str,
     line_table: &LineOffsetTable,
@@ -1152,19 +1298,26 @@ fn resolve_version_field(
     match version {
         VersionField::Text(v, span) if !v.trim().is_empty() && !is_msbuild_reference(v) => {
             let span = trimmed_span(content, *span, v.trim());
-            (
-                Some(v.trim().to_string()),
-                Some(span_to_range(content, line_table, span)),
-                indirect_version_at(content, span, v.trim()),
-            )
+            VersionCandidate {
+                version: Some(v.trim().to_string()),
+                range: Some(span_to_range(content, line_table, span)),
+                indirect: indirect_version_at(content, span, v.trim()),
+                reference: None,
+            }
         }
-        VersionField::Text(v, span) if is_msbuild_reference(v) => (
-            None,
-            None,
-            indirect_version_at(content, *span, v.trim())
-                .filter(|indirect| *indirect == deps_core::IndirectVersion::Property),
-        ),
-        _ => (None, None, None),
+        VersionField::Text(v, span) if is_msbuild_reference(v) => {
+            let span = trimmed_span(content, *span, v.trim());
+            VersionCandidate {
+                indirect: indirect_version_at(content, span, v.trim())
+                    .filter(|indirect| *indirect == deps_core::IndirectVersion::Property),
+                reference: PropertyReference::parse(
+                    v.trim(),
+                    span_to_range(content, line_table, span),
+                ),
+                ..VersionCandidate::default()
+            }
+        }
+        _ => VersionCandidate::default(),
     }
 }
 
@@ -1178,12 +1331,17 @@ fn trimmed_span(content: &str, span: (usize, usize), value: &str) -> (usize, usi
         .map_or(span, |range| (range.start, range.end))
 }
 
-/// A version field's resolved requirement text, its range and how it is spelled.
-type VersionCandidate = (
-    Option<String>,
-    Option<Range>,
-    Option<deps_core::IndirectVersion>,
-);
+/// What one version field declares.
+#[derive(Default)]
+struct VersionCandidate {
+    version: Option<String>,
+    range: Option<Range>,
+    indirect: Option<deps_core::IndirectVersion>,
+    reference: Option<PropertyReference>,
+}
+
+/// A dependency and the property reference still to resolve in it.
+type ParsedDependency = (NuGetDependency, Option<PropertyReference>);
 
 fn indirect_version_at(
     content: &str,
@@ -1885,6 +2043,84 @@ mod tests {
         assert_eq!(result.dependencies[0].name, "Serilog");
         assert!(result.dependencies[0].version_requirement.is_none());
         assert!(result.dependencies[0].version_range.is_none());
+    }
+
+    /// The requirement of the one `PackageReference Version="$(V)"` under `properties`.
+    fn referenced(properties: &str) -> Option<String> {
+        let xml = format!(
+            "<Project>{properties}<ItemGroup><PackageReference Include=\"A\" Version=\"$(V)\" />\
+             </ItemGroup></Project>"
+        );
+        let result = parse_project_file(&xml, &test_uri()).unwrap();
+        let dep = &result.dependencies[0];
+        assert_eq!(
+            dep.indirect_version,
+            Some(deps_core::IndirectVersion::Property),
+            "{properties}"
+        );
+        dep.version_requirement
+            .as_ref()
+            .map(|requirement| requirement.as_str().to_owned())
+    }
+
+    /// #2650: one unconditional literal definition is the value, whatever the casing.
+    #[test]
+    fn a_property_with_one_literal_definition_is_resolved() {
+        for properties in [
+            "<PropertyGroup><V>12.*</V></PropertyGroup>",
+            "<PropertyGroup><v> 12.* </v></PropertyGroup>",
+            "<PropertyGroup><V><![CDATA[12.*]]></V></PropertyGroup>",
+            "<PropertyGroup><V>12&#46;*</V></PropertyGroup>",
+        ] {
+            assert_eq!(
+                referenced(properties).as_deref(),
+                Some("12.*"),
+                "{properties}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_property_whose_value_depends_on_the_evaluation_stays_unresolved() {
+        for properties in [
+            "",
+            "<PropertyGroup><V/></PropertyGroup>",
+            "<PropertyGroup><V></V></PropertyGroup>",
+            "<PropertyGroup><V>1.0</V><v>2.0</v></PropertyGroup>",
+            "<PropertyGroup><V>1.0</V></PropertyGroup><PropertyGroup><V>2.0</V></PropertyGroup>",
+            "<PropertyGroup><V Condition=\"'$(X)' == ''\">1.0</V></PropertyGroup>",
+            "<PropertyGroup Condition=\"'$(X)' == ''\"><V>1.0</V></PropertyGroup>",
+            "<Choose><When Condition=\"true\"><PropertyGroup><V>1.0</V></PropertyGroup></When></Choose>",
+            "<Choose><Otherwise><PropertyGroup><V>1.0</V></PropertyGroup></Otherwise></Choose>",
+            "<Target Name=\"T\"><PropertyGroup><V>1.0</V></PropertyGroup></Target>",
+            "<PropertyGroup><V>$(W)</V></PropertyGroup>",
+            "<PropertyGroup><V>@(W)</V></PropertyGroup>",
+            "<PropertyGroup><V>%(W)</V></PropertyGroup>",
+            "<PropertyGroup><V>1.<b/>0</V></PropertyGroup>",
+            "<PropertyGroup><V><b>1.0</b></V></PropertyGroup>",
+        ] {
+            assert_eq!(referenced(properties), None, "{properties}");
+        }
+    }
+
+    /// The reference span is what findings anchor on, also for a definition below the item.
+    #[test]
+    fn a_resolved_reference_keeps_the_reference_span() {
+        let xml = "<Project><ItemGroup><PackageReference Include=\"A\" Version=\"$(V)\" />\
+                   <PackageReference Include=\"B\" Version=\"$(V).1\" />\
+                   <PackageReference Include=\"C;D\" Version=\"$(V)\" /></ItemGroup>\
+                   <PropertyGroup><V>1.0</V></PropertyGroup></Project>";
+        let result = parse_project_file(xml, &test_uri()).unwrap();
+        let [a, b, c, d] = result.dependencies.as_slice() else {
+            panic!("{:?}", result.dependencies);
+        };
+        let range = a.version_range.unwrap();
+        assert_eq!(range.end.character - range.start.character, 4);
+        assert_eq!(b.version_requirement, None);
+        for shared in [c, d] {
+            assert_eq!(shared.version_requirement, Some("1.0".into()));
+            assert_eq!(shared.version_range, Some(shared.name_range));
+        }
     }
 
     fn marks_of(version_xml: &str) -> Vec<(bool, Option<deps_core::IndirectVersion>)> {

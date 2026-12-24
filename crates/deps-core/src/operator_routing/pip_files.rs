@@ -185,15 +185,19 @@ pub fn strip_comment(line: &str) -> &str {
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PipSource<'a> {
-    /// The value of `-i`, `--index-url` or `--extra-index-url`.
+    /// The value of `-i` or `--index-url`: an index in place of the default one.
     Index(&'a str),
-    /// `-f`, `--find-links` or `--no-index`.
-    OtherSource,
+    /// The value of `--extra-index-url`: an index beside the default one.
+    ExtraIndex(&'a str),
+    /// `-f` or `--find-links`: packages taken from a page or directory beside the index.
+    FindLinks,
+    /// `--no-index`: no index at all.
+    NoIndex,
     /// Text that may name a source in a way this does not read.
     UnknownOption,
     /// A `-r` or `-c` file that was not read: remote, on a network share, variable-named,
-    /// unreadable or over a bound.
-    UnreadInclude,
+    /// unreadable or over a bound. Holds the target as written, which may carry credentials.
+    UnreadInclude(&'a str),
 }
 
 /// Shows an index URL redacted.
@@ -204,10 +208,35 @@ impl fmt::Debug for PipSource<'_> {
                 .debug_tuple("Index")
                 .field(&RedactedUrl::new(url))
                 .finish(),
-            Self::OtherSource => f.write_str("OtherSource"),
+            Self::ExtraIndex(url) => f
+                .debug_tuple("ExtraIndex")
+                .field(&RedactedUrl::new(url))
+                .finish(),
+            Self::FindLinks => f.write_str("FindLinks"),
+            Self::NoIndex => f.write_str("NoIndex"),
             Self::UnknownOption => f.write_str("UnknownOption"),
-            Self::UnreadInclude => f.write_str("UnreadInclude"),
+            Self::UnreadInclude(target) => f
+                .debug_tuple("UnreadInclude")
+                .field(&RedactedUrl::new(target))
+                .finish(),
         }
+    }
+}
+
+/// Where a [`PipSource`] is written, relative to the file walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipOrigin<'a> {
+    /// In the walked text itself.
+    Walked,
+    /// In the file at this path, which it includes.
+    Included(&'a Path),
+}
+
+impl<'a> PipOrigin<'a> {
+    /// The origin of the text of `path`, `depth` includes away from the walked one.
+    fn at(path: Option<&'a Path>, depth: usize) -> Self {
+        path.filter(|_| depth > 0)
+            .map_or(Self::Walked, Self::Included)
     }
 }
 
@@ -231,7 +260,9 @@ impl PipIncludes {
     /// use deps_core::operator_routing::pip_files::{PipIncludes, PipSource};
     ///
     /// let mut includes = PipIncludes::default();
-    /// let found = includes.walk(None, "-r base.txt", &mut |source| Some(source == PipSource::UnreadInclude));
+    /// let found = includes.walk(None, "-r ${BASE}/a.txt", &mut |source| {
+    ///     Some(source == PipSource::UnreadInclude("${BASE}/a.txt"))
+    /// });
     /// assert_eq!(found, Some(true));
     /// ```
     pub fn walk<T>(
@@ -239,6 +270,29 @@ impl PipIncludes {
         path: Option<&Path>,
         content: &str,
         judge: &mut impl FnMut(PipSource<'_>) -> Option<T>,
+    ) -> Option<T> {
+        self.walk_with_origin(path, content, &mut |_, source| judge(source))
+    }
+
+    /// [`Self::walk`] that also says whether each source is written in `content` itself or in a
+    /// file it includes. A `-r` or `-c` line of `content` that cannot be followed is reported
+    /// with [`PipOrigin::Walked`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::operator_routing::pip_files::{PipIncludes, PipOrigin, PipSource};
+    ///
+    /// let found = PipIncludes::default().walk_with_origin(None, "--no-index", &mut |origin, source| {
+    ///     Some((origin == PipOrigin::Walked, source == PipSource::NoIndex))
+    /// });
+    /// assert_eq!(found, Some((true, true)));
+    /// ```
+    pub fn walk_with_origin<T>(
+        &mut self,
+        path: Option<&Path>,
+        content: &str,
+        judge: &mut impl FnMut(PipOrigin<'_>, PipSource<'_>) -> Option<T>,
     ) -> Option<T> {
         if let Some(path) = path {
             self.seen.insert(path.to_path_buf());
@@ -263,10 +317,11 @@ impl PipIncludes {
         path: Option<&Path>,
         content: &str,
         depth: usize,
-        judge: &mut impl FnMut(PipSource<'_>) -> Option<T>,
+        judge: &mut impl FnMut(PipOrigin<'_>, PipSource<'_>) -> Option<T>,
     ) -> Option<T> {
+        let origin = PipOrigin::at(path, depth);
         if has_other_line_break(content)
-            && let Some(found) = judge(PipSource::UnknownOption)
+            && let Some(found) = judge(origin, PipSource::UnknownOption)
         {
             return Some(found);
         }
@@ -282,26 +337,29 @@ impl PipIncludes {
         path: Option<&Path>,
         line: &str,
         depth: usize,
-        judge: &mut impl FnMut(PipSource<'_>) -> Option<T>,
+        judge: &mut impl FnMut(PipOrigin<'_>, PipSource<'_>) -> Option<T>,
     ) -> Option<T> {
+        let origin = PipOrigin::at(path, depth);
         // pip expands `${VAR}` before it looks for options, and takes a line starting with a
         // quote or `\` for a requirement, which it then rejects.
         if line.starts_with("${") || line.starts_with(['\\', '"', '\'']) {
-            return judge(PipSource::UnknownOption);
+            return judge(origin, PipSource::UnknownOption);
         }
         if !line.starts_with('-') {
             return None;
         }
         let Some(words) = shell_words(line) else {
-            return judge(PipSource::UnknownOption);
+            return judge(origin, PipSource::UnknownOption);
         };
         let mut words = words.iter().map(String::as_str);
         while let Some(word) = words.next() {
             let (option, inline) = split_option(word);
             let mut value = || inline.or_else(|| words.next()).unwrap_or_default();
             let found = match option {
-                "-i" | "--index-url" | "--extra-index-url" => judge(PipSource::Index(value())),
-                "-f" | "--find-links" | "--no-index" => judge(PipSource::OtherSource),
+                "-i" | "--index-url" => judge(origin, PipSource::Index(value())),
+                "--extra-index-url" => judge(origin, PipSource::ExtraIndex(value())),
+                "-f" | "--find-links" => judge(origin, PipSource::FindLinks),
+                "--no-index" => judge(origin, PipSource::NoIndex),
                 "-r" | "--requirement" | "-c" | "--constraint" => {
                     self.include(path, value(), depth, judge)
                 }
@@ -312,7 +370,7 @@ impl PipIncludes {
                         && !PIP_OPTIONS_NAMING_NO_SOURCE.contains(&other))
                         || other.starts_with("${") =>
                 {
-                    judge(PipSource::UnknownOption)
+                    judge(origin, PipSource::UnknownOption)
                 }
                 _ => None,
             };
@@ -328,35 +386,36 @@ impl PipIncludes {
         from: Option<&Path>,
         target: &str,
         depth: usize,
-        judge: &mut impl FnMut(PipSource<'_>) -> Option<T>,
+        judge: &mut impl FnMut(PipOrigin<'_>, PipSource<'_>) -> Option<T>,
     ) -> Option<T> {
+        let origin = PipOrigin::at(from, depth);
         if is_url(target)
             || is_network_share(target)
             || target.contains('$')
             || depth >= MAX_INCLUDE_DEPTH
         {
-            return judge(PipSource::UnreadInclude);
+            return judge(origin, PipSource::UnreadInclude(target));
         }
         let joined = from
             .and_then(Path::parent)
             .map_or_else(|| PathBuf::from(target), |dir| dir.join(target));
         let Some(path) = lexically_normalize(&joined) else {
-            return judge(PipSource::UnreadInclude);
+            return judge(origin, PipSource::UnreadInclude(target));
         };
         if !self.seen.insert(path.clone()) {
             return None;
         }
         self.included.push(path.clone());
         if self.seen.len() > MAX_FILES || self.included_bytes > MAX_INCLUDED_BYTES {
-            return judge(PipSource::UnreadInclude);
+            return judge(origin, PipSource::UnreadInclude(target));
         }
         match read_config(&path) {
             ConfigFile::Missing => None,
-            ConfigFile::Unreadable => judge(PipSource::UnreadInclude),
+            ConfigFile::Unreadable => judge(origin, PipSource::UnreadInclude(target)),
             ConfigFile::Text(content) => {
                 self.included_bytes += content.len();
                 if self.included_bytes > MAX_INCLUDED_BYTES {
-                    return judge(PipSource::UnreadInclude);
+                    return judge(origin, PipSource::UnreadInclude(target));
                 }
                 self.text(Some(&path), &content, depth + 1, judge)
             }
@@ -447,7 +506,10 @@ mod tests {
     fn sources(path: Option<&Path>, content: &str) -> Vec<String> {
         let mut found = Vec::new();
         let stopped: Option<()> = PipIncludes::default().walk(path, content, &mut |source| {
-            found.push(format!("{source:?}"));
+            found.push(match source {
+                PipSource::UnreadInclude(_) => "UnreadInclude".to_string(),
+                other => format!("{other:?}"),
+            });
             None
         });
         assert_eq!(stopped, None);
@@ -463,10 +525,14 @@ mod tests {
             "# comment \\\n--no-index",
             "--pre --no-index # trailing",
             "--trusted-host x \"--no-index\"",
-            "-f ./wheels",
         ] {
-            assert_eq!(sources(None, content), ["OtherSource"], "{content:?}");
+            assert_eq!(sources(None, content), ["NoIndex"], "{content:?}");
         }
+        assert_eq!(sources(None, "-f ./wheels"), ["FindLinks"]);
+        assert_eq!(
+            sources(None, "--extra-index-url https://r.example/simple"),
+            [r#"ExtraIndex("https://r.example/simple")"#]
+        );
         for content in [
             "--trusted-host x \"--index-url=https://r.example/simple\"",
             "--index-url 'https://r.example/simple'",
@@ -519,11 +585,7 @@ mod tests {
             "-r a\\ b.txt",
             "-r missing.txt\n-r a.txt",
         ] {
-            assert_eq!(
-                sources(Some(&root), content),
-                ["OtherSource"],
-                "{content:?}"
-            );
+            assert_eq!(sources(Some(&root), content), ["NoIndex"], "{content:?}");
         }
         assert_eq!(sources(Some(&root), "-r missing.txt"), [""; 0]);
         for content in [
@@ -540,7 +602,7 @@ mod tests {
         }
         assert_eq!(sources(None, "-r a.txt"), ["UnreadInclude"]);
         let absolute = format!("-r '{}'", dir.path().join("a.txt").display());
-        assert_eq!(sources(None, &absolute), ["OtherSource"]);
+        assert_eq!(sources(None, &absolute), ["NoIndex"]);
     }
 
     #[test]
@@ -579,15 +641,12 @@ mod tests {
             "\u{1f}# comment \\\n--no-index",
             "\u{a0}--no-index\u{1f}# comment",
         ] {
-            assert_eq!(sources(None, content), ["OtherSource"], "{content:?}");
+            assert_eq!(sources(None, content), ["NoIndex"], "{content:?}");
         }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "--no-index").unwrap();
         let root = dir.path().join("requirements.txt");
-        assert_eq!(
-            sources(Some(&root), "-r a.txt\u{1f}# comment"),
-            ["OtherSource"]
-        );
+        assert_eq!(sources(Some(&root), "-r a.txt\u{1f}# comment"), ["NoIndex"]);
     }
 
     #[test]
@@ -600,7 +659,7 @@ mod tests {
         ] {
             let mut includes = PipIncludes::default();
             let found = includes.walk(None, content, &mut |source| {
-                Some(source == PipSource::UnreadInclude)
+                Some(matches!(source, PipSource::UnreadInclude(_)))
             });
             assert_eq!(found, Some(true), "{content:?}");
             assert!(includes.included().is_empty(), "{content:?}");
@@ -616,7 +675,7 @@ mod tests {
         std::fs::write(dir.path().join("c.txt"), "--no-index").unwrap();
         let root = dir.path().join("requirements.txt");
 
-        assert_eq!(sources(Some(&root), "-r a.txt\n-r c.txt"), ["OtherSource"]);
+        assert_eq!(sources(Some(&root), "-r a.txt\n-r c.txt"), ["NoIndex"]);
         assert_eq!(
             sources(Some(&root), "-r a.txt\n-r b.txt\n-r c.txt"),
             ["UnreadInclude"]
@@ -634,7 +693,7 @@ mod tests {
         let mut includes = PipIncludes::default();
 
         let found = includes.walk(Some(&root), "-r 0.txt", &mut |source| {
-            Some(source == PipSource::UnreadInclude)
+            Some(matches!(source, PipSource::UnreadInclude(_)))
         });
 
         assert_eq!(found, Some(true));

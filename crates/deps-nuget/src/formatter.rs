@@ -3,14 +3,17 @@
 use crate::types::{NuGetDependency, NuGetFeedRoute};
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
-    NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
-    RequirementMatcher, RequirementResolution, RequirementRewriteShape, RewriteTarget,
-    SourcePolicy, VersionGrammar, bare_meaning, classify_requirement_rewrite_shape, fit_segments,
-    format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
-    requirement_contains_template_placeholder,
+    NewerVersionFinding, OsvNaming, PackageNaming, PackageRendering, PinResolution,
+    RecognisedRequirement, RequirementMatcher, RequirementResolution, RequirementRewriteShape,
+    ResolvedPin, RewriteTarget, SourcePolicy, VersionGrammar, bare_meaning,
+    classify_requirement_rewrite_shape, fit_segments, format_version_replacing_by_shape,
+    grammar_candidates, grammar_matcher, requirement_contains_template_placeholder,
 };
 use deps_core::osv::NonPublicRoute;
-use deps_core::{ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq};
+use deps_core::pagination::ListCoverage;
+use deps_core::{
+    ConcreteVersion, Dependency, EcosystemId, InvalidPackageName, PackageName, VersionReq,
+};
 
 /// Maximum package ID length NuGet's client-side `PackageIdValidator` accepts.
 const MAX_PACKAGE_ID_LENGTH: usize = 100;
@@ -471,6 +474,21 @@ impl OsvNaming for NuGetFormatter {}
 impl DependencyFormatter for NuGetFormatter {
     type Dep = NuGetDependency;
 
+    /// `N*` is a floor, not a float (see `major_star_floor`), so without a lock file it is checked
+    /// at that floor, as `N0` itself is (#2649).
+    fn resolved_pin_version(&self, dep: &NuGetDependency) -> PinResolution {
+        match dep
+            .version_requirement()
+            .and_then(|requirement| crate::version::major_star_floor(requirement.as_str()))
+        {
+            Some(floor) => PinResolution::Resolved {
+                pin: ResolvedPin::most_specific(ConcreteVersion::from(floor)),
+                sibling_coverage: ListCoverage::Complete,
+            },
+            None => PinResolution::Unresolved,
+        }
+    }
+
     /// A package known from the lock file only is checked at that very version: the
     /// name-keyed lock lookup would show the newest of several target frameworks instead.
     fn manifest_requirement_is_resolved_version(&self, dep: &NuGetDependency) -> bool {
@@ -508,6 +526,35 @@ impl DependencyFormatter for NuGetFormatter {
 #[cfg(test)]
 mod tests {
     use deps_core::test_util::recognised;
+    /// #2649: only `N*` stands for a version; other floats stay unresolved.
+    #[test]
+    fn major_star_floor_is_the_resolved_pin() {
+        let pin = |requirement: &str| {
+            NuGetFormatter.resolved_pin_version(&NuGetDependency {
+                name: PackageName::new("Newtonsoft.Json"),
+                name_range: deps_core::position::Range::default(),
+                version_requirement: Some(requirement.into()),
+                version_range: None,
+                source: deps_core::parser::DependencySource::Registry,
+                feed_route: None,
+                rewrite_restriction: None,
+                version_site: crate::types::VersionSite::Literal,
+                management: crate::types::PackageManagement::Direct,
+                indirect_version: None,
+            })
+        };
+        assert_eq!(
+            pin("1*"),
+            PinResolution::Resolved {
+                pin: ResolvedPin::most_specific("10".into()),
+                sibling_coverage: ListCoverage::Complete,
+            }
+        );
+        for other in ["10", "1.*", "1.0*", "*", "[1*, )"] {
+            assert_eq!(pin(other), PinResolution::Unresolved, "{other}");
+        }
+    }
+
     /// #2569: a floating pre-release pattern restores to the newest admitted version, above
     /// `latest`.
     #[test]

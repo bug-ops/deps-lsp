@@ -341,21 +341,16 @@ fn classify_vulnerable_dependency(
     // *before* the version_requirement/version_range/yanked checks below, exactly like the
     // pre-#1350 code did, so an unverified fix target is never misreported as
     // `RequiresLockfileUpdate`/`Unfixable(Yanked)` instead of `Unfixable(NoVerifiedFix)`.
-    let (fix, version_native) = match resolve_verified_fix(
-        dv,
-        FixTargetContext::new(latest).with_registry(cached),
-        formatter,
-    ) {
+    let fix_context = FixTargetContext::new(latest)
+        .with_registry(cached)
+        .with_declared(dep.version_requirement());
+    let (fix, version_native) = match resolve_verified_fix(dv, fix_context, formatter) {
         Ok(pair) => pair,
         Err(_) => {
             // #1779: the live fix-target check already rejected a commit pin's fix version with
             // no release tag (its candidate tags cannot be resolved), so name that cause here
             // when a complete tag list proves it, instead of the generic no-verified-fix.
-            if let Ok((fix, version_native)) = resolve_recommended_fix(
-                dv,
-                FixTargetContext::new(latest).with_registry(cached),
-                formatter,
-            ) {
+            if let Ok((fix, version_native)) = resolve_recommended_fix(dv, fix_context, formatter) {
                 let target = deps_core::ConcreteVersion::new(version_native);
                 if bound.commit_rewrite_for(&target) == CommitRewrite::NoReleaseTag {
                     return unfixable_item(
@@ -390,6 +385,20 @@ fn classify_vulnerable_dependency(
             dep,
             current,
             crate::update::SkipReason::WorkspaceReplacement,
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        );
+    }
+
+    // #2655: likewise, a central version has no range here and regenerating cannot move it.
+    if dep.rewrite_restriction() == Some(deps_core::RewriteRestriction::CentralVersion) {
+        return declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(
+                crate::update::NotEditable::CentralVersion,
+            ),
             &version_native,
             fix.advisory_ids,
             ignore_rule_overridden,
@@ -623,6 +632,16 @@ fn classify_vulnerable_dependency(
             current,
             crate::update::SkipReason::NotSafelyEditable(
                 crate::update::NotEditable::VersionElsewhere,
+            ),
+            &version_native,
+            fix.advisory_ids,
+            ignore_rule_overridden,
+        ),
+        Err(VulnFixSkip::CentralVersion) => declined_fix_item(
+            dep,
+            current,
+            crate::update::SkipReason::NotSafelyEditable(
+                crate::update::NotEditable::CentralVersion,
             ),
             &version_native,
             fix.advisory_ids,

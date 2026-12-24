@@ -8,7 +8,7 @@
 
 use super::pyproject::{IndexContext, TableDialect, parse_toml_document};
 use super::{ParseResult, PypiParser};
-use crate::config::PypiIndexConfig;
+use crate::config::{IndexDeclaration, PypiIndexConfig};
 use crate::error::Result;
 use crate::types::PypiDependencySection;
 use deps_core::lsp_helpers::LineOffsetTable;
@@ -107,24 +107,32 @@ impl PypiParser {
 }
 
 /// Registers every `[[source]]` entry as a named source and the first one as the primary
-/// index. An entry missing `name` or `url` is skipped: there is nothing to register it under.
+/// index. An entry missing `name` or `url` is not registered, there being nothing to register it
+/// under, but still counts as a declaration.
 fn collect_pipfile_sources(
     root: &Table<'_>,
     config: &mut PypiIndexConfig,
     policy: &RegistryAccessPolicy,
 ) {
-    let Some(sources) = root.get("source").and_then(Value::as_array) else {
+    let Some(sources) = root.get("source") else {
+        return;
+    };
+    let Some(sources) = sources.as_array() else {
+        config.declare_without_index(IndexDeclaration::Replaces);
         return;
     };
 
     let mut primary_set = false;
     for entry in sources {
-        let Some(table) = entry.as_table() else {
-            continue;
-        };
+        let table = entry.as_table();
+        let url = table.and_then(|table| table.get("url").and_then(Value::as_str));
+        config.declare_without_index(url.map_or(
+            IndexDeclaration::Replaces,
+            IndexDeclaration::in_place_of_default,
+        ));
         let (Some(name), Some(url)) = (
-            table.get("name").and_then(Value::as_str),
-            table.get("url").and_then(Value::as_str),
+            table.and_then(|table| table.get("name").and_then(Value::as_str)),
+            url,
         ) else {
             continue;
         };

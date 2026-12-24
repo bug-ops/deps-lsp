@@ -49,7 +49,35 @@ compared case-insensitively — no maintained Rust crate implements this scheme,
 hand-rolls its own comparator (the same pattern `deps-maven` uses for Maven's own scheme).
 
 Recognised floating versions include `13.0.*`, `13.0.5-*`, `14.0.1-beta*` and `1*-*`. A `*`
-directly after a number without `-*`, such as `1*`, is not recognised.
+directly after the major number without `-*` is not a float: NuGet reads `1*` as the minimum
+version `10`, and so does `deps-nuget`. Without a lock file, `1*` is therefore checked for
+vulnerabilities as `10`.
+
+## Versions Held in a Property
+
+A version written as exactly one `$(Name)` is read when the same file defines `Name` once:
+
+```xml
+<PropertyGroup>
+  <SerilogVersion>3.1.0</SerilogVersion>
+</PropertyGroup>
+<ItemGroup>
+  <PackageReference Include="Serilog" Version="$(SerilogVersion)" />
+</ItemGroup>
+```
+
+Here `3.1.0` is checked as outdated and for vulnerabilities, with findings on the reference. No
+update rewrites the reference or the property, so edit the definition by hand.
+
+The value stays unknown, and the dependency is not checked, when the property:
+
+- is defined more than once, or not in this file;
+- has a `Condition` on it or on an enclosing element, or sits inside `<Target>` or `<Choose>`;
+- is not a plain literal (it holds `$(`, `@(` or `%(`).
+
+A redefinition in another file is not seen: `Directory.Packages.props`, `Directory.Build.targets`,
+or a project that imports a props file and then sets the property itself. In that case the reported
+version can differ from the one MSBuild restores.
 
 An update keeps a stable floating version's wildcard and precision: `3.*` with a latest of
 5.0.0 becomes `5.*` and `1.1.*` becomes `1.2.*`. A bounded interval such as `[2.0.0,3.0.0)` has
@@ -221,6 +249,9 @@ still reaches `nuget.org` next to an extra feed. The skip is reported through th
 data not checked" stderr note of `deps-cli check` and `--fail-on unchecked`. A dependency
 routed by a `<packageSourceMapping>` group is private: it is not scanned either, and
 `--fail-on unchecked` fails on it.
+
+**Order inside one file**: `<clear/>` in `<packageSources>` applies where it stands. An `<add>` or
+`<remove>` before it in the same file has no effect, and those after it apply.
 
 **Additive by default**: a `NuGet.Config` with no `<clear/>` adds its declared
 sources alongside the implicit `api.nuget.org` source, matching `nuget.exe`'s

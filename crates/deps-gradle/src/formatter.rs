@@ -1,6 +1,7 @@
 //! Version formatting for Gradle ecosystem.
 
 use crate::types::GradleDependency;
+use deps_core::edit::FixCandidates;
 use deps_core::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, DiagnosticMessages, DiagnosticPolicy,
     OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement, RequirementMatcher,
@@ -9,7 +10,8 @@ use deps_core::lsp_helpers::{
     requirement_contains_template_placeholder,
 };
 use deps_core::{
-    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, is_safe_maven_coordinate_segment,
+    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
+    is_safe_maven_coordinate_segment,
 };
 
 /// [`EcosystemFormatter`](deps_core::lsp_helpers::EcosystemFormatter) implementation for Gradle.
@@ -403,7 +405,17 @@ impl DiagnosticPolicy for GradleFormatter {}
 
 impl SourcePolicy for GradleFormatter {}
 
-impl OsvNaming for GradleFormatter {}
+impl OsvNaming for GradleFormatter {
+    /// Gradle resolves Maven artifacts, so it picks their builds as Maven does.
+    fn preferred_fix_build<'v>(
+        &self,
+        target: &str,
+        declared: Option<&VersionReq>,
+        candidates: &FixCandidates<'v>,
+    ) -> Option<&'v ConcreteVersion> {
+        deps_maven::MavenFormatter.preferred_fix_build(target, declared, candidates)
+    }
+}
 
 impl DependencyFormatter for GradleFormatter {
     type Dep = GradleDependency;

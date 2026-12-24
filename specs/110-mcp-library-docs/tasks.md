@@ -38,6 +38,10 @@ related:
 - [x] T011: newest listed NuGet release within 6 requests (FR-007, NFR-PERF-001; #2622)
 - [x] T012: routing gaps in project files, Gradle subprojects and MSBuild (NFR-SEC-007; #2615, #2623, #2624, #2626, #2627)
 
+### Issue #2648
+
+- [x] T013: the #2648 tests (`acceptance_library_docs_blocks*.rs`, unit tests in `sanitize.rs`) pass as regression coverage of the sanitizer from PR #2679 (NFR-SEC-002)
+
 Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
 
 ## See Also

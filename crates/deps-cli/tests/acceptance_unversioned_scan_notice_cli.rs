@@ -13,10 +13,13 @@ use std::process::Output;
 const PROPERTY_ITEM: &str =
     "<PackageReference Include=\"Newtonsoft.Json\" Version=\"$(NjVersion)\" />";
 
+/// A conditional definition, so the value behind `$(NjVersion)` stays unknown.
+const NJ_PROPERTY: &str = "<NjVersion Condition=\"'$(Unset)' == ''\">12.0.1</NjVersion>";
+
 fn project(items: &str) -> String {
     format!(
         "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework>\
-         <NjVersion>12.0.1</NjVersion></PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"
+         {NJ_PROPERTY}</PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"
     )
 }
 
@@ -102,7 +105,7 @@ const UPDATE: &[&str] = &["update", "--security-only", "--dry-run"];
 #[tokio::test]
 async fn update_security_only_names_a_property_reference_without_a_lock_file() {
     let props = format!(
-        "<Project><PropertyGroup><NjVersion>12.0.1</NjVersion></PropertyGroup><ItemGroup>{}\
+        "<Project><PropertyGroup>{NJ_PROPERTY}</PropertyGroup><ItemGroup>{}\
          </ItemGroup></Project>",
         PROPERTY_ITEM.replace("PackageReference", "PackageVersion")
     );

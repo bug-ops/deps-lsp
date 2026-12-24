@@ -397,6 +397,146 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text:?}");
     }
 
+    /// #2648: reading Markdown blocks and links removes no less where a renderer shows an end
+    /// tag as text, or where a browser reads on past the removal.
+    #[test]
+    fn markdown_blocks_and_links_keep_hidden_text_removed() {
+        for raw in [
+            "x <span hidden>a \\</span> SECRET",
+            "x <p hidden>a<a<script></p>\n\nSECRET",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2648: a browser shows nothing after a `<template>` that nothing closes, whatever
+    /// Markdown or HTML block holds it.
+    #[test]
+    fn an_unclosed_template_hides_all_that_follows() {
+        for raw in [
+            "<template>\n\nSECRET",
+            "a <template> SECRET",
+            "> <template>\n\nSECRET",
+            "> a <template>\n> SECRET\n\nSECRET",
+            "> <template>\n> </blockquote>\n\nSECRET",
+            "- <template>\n- SECRET\n\nSECRET",
+            "1. a<template>\n\n   b\n\nSECRET",
+            "| <template> | SECRET |\n|---|---|\n\nSECRET",
+            "a | b\n--|--\n<template> | SECRET\n\nSECRET",
+            "# <template>\n\nSECRET",
+            "<template>\n===\n\nSECRET",
+            "*<template>* SECRET",
+            "[a <template>](/u) SECRET",
+            "> - <div><template></div>\n\nSECRET",
+            "<div hidden><template></div>\n\nSECRET",
+            "<template></template><template>\n\nSECRET",
+            "<template>\n\nSECRET `</template>` SECRET",
+            "<template>\n\n```\n</template>\n```\n\nSECRET",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+        for raw in [
+            "<p><template></p>SECRET",
+            "<blockquote><template></blockquote>SECRET",
+            "<table><tr><td><template></td></tr></table>SECRET",
+            "<p hidden><template></p>SECRET",
+            "<ul><li hidden><template></li><li>SECRET</li></ul>",
+            "<table><tr><td hidden><template></td><td>SECRET</td></tr></table>",
+            "<h1 hidden><template></h1>SECRET",
+        ] {
+            let text = clean(raw, DocFormat::Html);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+        for deep in ["> ".repeat(100), "- ".repeat(100)] {
+            let raw = format!("{deep}<template>\n\nSECRET");
+            let text = clean(&raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+        for raw in [
+            "`<template>`\n\nSHOWN",
+            "> ```\n> <template>\n> ```\n\nSHOWN",
+            "a \\<template> SHOWN",
+            "[x](<template>) SHOWN",
+            "> <template>x</template>\n\nSHOWN",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(text.contains("SHOWN"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2648: what a browser closes on its own around cells, tables and formatting elements
+    /// keeps hidden text removed.
+    #[test]
+    fn a_cell_or_formatting_element_a_browser_closes_itself_keeps_hidden_text_removed() {
+        for raw in [
+            "<table><tr><td><b></td><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td><i><b></td></b><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td><b></td></b></td><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td><div></td><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td><col><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td><td></td><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td></tbody><table></table><td hidden><div hidden></td>SECRET",
+            "<table><div><table></table><td hidden><div hidden></td>SECRET",
+            "<table><tr><td>`</table>`<table></table><td hidden><div hidden></td>SECRET",
+            "<p><b><p></p><form><p hidden>y</form>SECRET</b></p>",
+            "[x](<script>) <span hidden><d</span>SECRET",
+            "<div <script><span hidden><x</span>SECRET",
+            "<div><t<script><span hidden><d</span>SECRET",
+            "<span hidden>\n<d</span><t<script>SECRET",
+            "<li hidden>\\</li>\n<p hidden></li>SECRET",
+            "<form hidden><n\n</form><p hidden><n hidden></p>SECRET",
+            "n<table hidden></<v hidden></table><n hidden>\n</table>SECRET",
+            "<i hidden><i hidden><i hidden>\n><i hidden></i></i></i></i><li hidden><p hidden></li>SECRET",
+            "<a><form hidden><dt hidden>*4*</form>SECRET",
+            "<div><li hidden><p hidden>\n</li><span hidden>\n\n</span>SECRET",
+        ] {
+            let text = clean(raw, DocFormat::Markdown);
+            assert!(!text.contains("SECRET"), "{raw:?}: {text:?}");
+        }
+    }
+
+    /// #2648: sanitising stays linear in deeply nested containers and unclosed links.
+    #[test]
+    fn nested_containers_and_brackets_stay_linear() {
+        use crate::test_util::scaling::{ExpectedGrowth, assert_scaling};
+
+        type Shape = (&'static str, fn(usize) -> String);
+        let shapes: [Shape; 9] = [
+            ("list items on one line", |n| "- ".repeat(n)),
+            ("quotes on one line", |n| "> ".repeat(n)),
+            ("nested list, then blank lines", |n| {
+                format!("{}a\n{}", "- ".repeat(n), "\n".repeat(n))
+            }),
+            ("nested quote, then lazy lines", |n| {
+                format!("{}a\n{}", "> ".repeat(n), "b\n".repeat(n))
+            }),
+            ("nested footnotes, then lazy lines", |n| {
+                format!("{}a\n{}", "[^a]: ".repeat(n), "b\n".repeat(n))
+            }),
+            ("opening brackets", |n| "[".repeat(n)),
+            ("unclosed destinations", |n| "[a](".repeat(n)),
+            ("nested images", |n| {
+                format!("{}{}", "![".repeat(n), "](u)".repeat(n))
+            }),
+            ("nested emphasis", |n| {
+                format!("{}a{}", "*a **".repeat(n), "** a*".repeat(n))
+            }),
+        ];
+        for (label, shape) in shapes {
+            assert_scaling(
+                label,
+                ExpectedGrowth::Linearithmic,
+                8_000,
+                |count| format!("<b>x</b>\n\n{}", shape(count)),
+                |raw| clean(raw, DocFormat::Markdown),
+            );
+        }
+    }
+
     /// #2605: an element HTML lets end without an end tag does not swallow what follows it.
     #[test]
     fn a_hidden_element_ends_where_a_browser_ends_it() {

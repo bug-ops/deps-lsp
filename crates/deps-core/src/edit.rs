@@ -819,7 +819,8 @@ impl ReportOnlyReason {
             RewriteRestriction::VersionElsewhere => Some(Self::VersionElsewhere),
             RewriteRestriction::VersionSelector
             | RewriteRestriction::ReplacementPin
-            | RewriteRestriction::WorkspaceReplacement => None,
+            | RewriteRestriction::WorkspaceReplacement
+            | RewriteRestriction::CentralVersion => None,
         }
     }
 }
@@ -1847,6 +1848,9 @@ pub enum VulnFixSkip {
     /// A rewrite is needed, but the version is not written at this declaration
     /// ([`RewriteRestriction::VersionElsewhere`]), so no writer touches it.
     VersionElsewhere,
+    /// The version is set by central package management
+    /// ([`RewriteRestriction::CentralVersion`]), so it is edited in the central file.
+    CentralVersion,
     /// The declared requirement is in a syntax the ecosystem does not recognise (#2506), so it
     /// is never rewritten. Reported after every other reason.
     UnrecognisedRequirement,
@@ -1872,6 +1876,7 @@ pub enum VulnFixSkip {
 pub struct FixTargetContext<'a> {
     latest: Option<&'a crate::osv::UpgradeStatus>,
     registry: Option<&'a PackageVersions>,
+    declared: Option<&'a VersionReq>,
 }
 
 impl<'a> FixTargetContext<'a> {
@@ -1881,11 +1886,42 @@ impl<'a> FixTargetContext<'a> {
         Self {
             latest,
             registry: None,
+            declared: None,
         }
     }
 
+    /// Attaches the requirement the dependency declares, which decides which build of a
+    /// version the fix keeps (#2657, [`OsvNaming::preferred_fix_build`]).
+    ///
+    /// Every caller planning or verifying a fix for one dependency must pass the same value,
+    /// or they disagree on the target.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::VersionReq;
+    /// use deps_core::edit::FixTargetContext;
+    ///
+    /// let declared = VersionReq::new("32.0.0-android");
+    /// let ctx = FixTargetContext::default().with_declared(Some(&declared));
+    /// assert_eq!(ctx.declared(), Some(&declared));
+    /// ```
+    ///
+    /// [`OsvNaming::preferred_fix_build`]: crate::lsp_helpers::OsvNaming::preferred_fix_build
+    #[must_use]
+    pub const fn with_declared(mut self, declared: Option<&'a VersionReq>) -> Self {
+        self.declared = declared;
+        self
+    }
+
+    /// The requirement the dependency declares, when known.
+    #[must_use]
+    pub const fn declared(&self) -> Option<&'a VersionReq> {
+        self.declared
+    }
+
     /// Attaches the dependency's registry version data, used to steer past a deprecated
-    /// fix target (#1832).
+    /// fix target (#1832) and to pick among the builds of a version.
     #[must_use]
     pub const fn with_registry(mut self, registry: Option<&'a PackageVersions>) -> Self {
         self.registry = registry;
@@ -1967,11 +2003,18 @@ pub fn resolve_recommended_fix(
         .recommended_fix(ctx.latest())
         .ok_or(VulnFixSkip::NoRecommendedFix)?;
     let mut version_native = formatter.osv_version_to_native(&fix.version).into_string();
-    if let Some(steered) = ctx.registry().and_then(|registry| {
-        steer_past_deprecated(&version_native, registry, crate::PublishTime::now())
-    }) {
-        fix.version = formatter.osv_version(steered);
-        version_native = steered.as_str().to_owned();
+    if let Some(registry) = ctx.registry() {
+        let now = crate::PublishTime::now();
+        let undeprecated = steer_past_deprecated(&version_native, registry, now);
+        let target = undeprecated.map_or(version_native.as_str(), ConcreteVersion::as_str);
+        let candidates = FixCandidates::new(registry, now);
+        let steered = formatter
+            .preferred_fix_build(target, ctx.declared(), &candidates)
+            .or(undeprecated);
+        if let Some(steered) = steered {
+            fix.version = formatter.osv_version(steered);
+            steered.as_str().clone_into(&mut version_native);
+        }
     }
     if !is_safe_version_string(&version_native) {
         warn_rejected_value(
@@ -2014,6 +2057,80 @@ fn compatibility_line(version: &str) -> Option<(u64, Option<u64>)> {
     Some((0, Some(numbers.next()?.ok()?)))
 }
 
+/// The releases of one package that a fix may be moved to instead of the advisory's version.
+///
+/// A release qualifies when the registry flags it in no way, GOSSIP did not exclude it, it has
+/// left the default release cooldown, its publish time is not lost, and it is no newer than the
+/// registry `latest`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::ConcreteVersion;
+/// use deps_core::edit::FixCandidates;
+///
+/// fn android_build<'v>(
+///     candidates: &FixCandidates<'v>,
+///     target: &str,
+/// ) -> Option<&'v ConcreteVersion> {
+///     candidates
+///         .on_line_of(target)
+///         .find(|version| version.as_str().ends_with("-android"))
+/// }
+/// ```
+pub struct FixCandidates<'v> {
+    registry: &'v PackageVersions,
+    flagged: std::collections::HashSet<&'v str>,
+    now: crate::PublishTime,
+}
+
+impl<'v> FixCandidates<'v> {
+    fn new(registry: &'v PackageVersions, now: crate::PublishTime) -> Self {
+        Self {
+            registry,
+            flagged: registry
+                .yanked
+                .iter()
+                .map(|(version, _)| version.as_str())
+                .collect(),
+            now,
+        }
+    }
+
+    /// The registry `latest`.
+    #[must_use]
+    pub const fn latest(&self) -> &'v ConcreteVersion {
+        &self.registry.latest
+    }
+
+    /// The qualifying releases on the compatibility line of `target`: its major, plus the minor
+    /// for a `0.x` release. Empty when `target` has no readable line.
+    pub fn on_line_of(&self, target: &str) -> impl Iterator<Item = &'v ConcreteVersion> + '_ {
+        let line = compatibility_line(target);
+        self.registry.available.iter().filter(move |candidate| {
+            line.is_some()
+                && compatibility_line(candidate.as_str()) == line
+                && self.qualifies(candidate)
+        })
+    }
+
+    fn qualifies(&self, candidate: &ConcreteVersion) -> bool {
+        let version = candidate.as_str();
+        // A lost publish time cannot prove a release is old enough, so it counts as in cooldown.
+        let in_cooldown = self.registry.missing_publish_time_of(candidate).is_some()
+            || self
+                .registry
+                .published_at_of(candidate)
+                .is_some_and(|published_at| {
+                    crate::CooldownWindow::DEFAULT.contains(published_at.age_secs_from(self.now))
+                });
+        crate::osv::compare_version_strings(version, self.registry.latest.as_str()).is_le()
+            && !self.flagged.contains(version)
+            && self.registry.gossip_excluded_version.as_ref() != Some(candidate)
+            && !in_cooldown
+    }
+}
+
 /// The smallest registry version above a deprecated fix target that is still a fresh,
 /// installable release on the target's own compatibility line, or `None` when the target
 /// should stay as it is (#1832).
@@ -2037,35 +2154,13 @@ fn steer_past_deprecated<'v>(
     if !target_deprecated {
         return None;
     }
-    let line = compatibility_line(target_native)?;
-    let flagged: std::collections::HashSet<&str> = registry
-        .yanked
-        .iter()
-        .map(|(version, _)| version.as_str())
-        .collect();
     let target_is_plain = is_plain_release(target_native);
-    // A lost publish time cannot prove a release is old enough, so it counts as in cooldown.
-    let in_cooldown = |version: &ConcreteVersion| {
-        registry.missing_publish_time_of(version).is_some()
-            || registry
-                .published_at_of(version)
-                .is_some_and(|published_at| {
-                    crate::CooldownWindow::DEFAULT.contains(published_at.age_secs_from(now))
-                })
-    };
     let cmp = crate::osv::compare_version_strings;
-    registry
-        .available
-        .iter()
+    FixCandidates::new(registry, now)
+        .on_line_of(target_native)
         .filter(|candidate| {
             let version = candidate.as_str();
-            cmp(version, target_native).is_gt()
-                && cmp(version, registry.latest.as_str()).is_le()
-                && (!target_is_plain || is_plain_release(version))
-                && compatibility_line(version) == Some(line)
-                && !flagged.contains(version)
-                && registry.gossip_excluded_version.as_ref() != Some(*candidate)
-                && !in_cooldown(candidate)
+            cmp(version, target_native).is_gt() && (!target_is_plain || is_plain_release(version))
         })
         .min_by(|a, b| cmp(a.as_str(), b.as_str()))
 }
@@ -2376,6 +2471,7 @@ pub fn plan_verified_fix<F: DependencyFormatter>(
         }
         Some(RewriteRestriction::HashPinned) => return Err(VulnFixSkip::HashPinned),
         Some(RewriteRestriction::InlineAlias) => return Err(VulnFixSkip::InlineAlias),
+        Some(RewriteRestriction::CentralVersion) => return Err(VulnFixSkip::CentralVersion),
         Some(
             RewriteRestriction::OneOfMultipleConstraints
             | RewriteRestriction::ReplacementPin

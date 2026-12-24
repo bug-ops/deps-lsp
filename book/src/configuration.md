@@ -249,6 +249,11 @@ anonymous stops are silent. NuGet and Swift keep their anonymous fetches origin-
 A credential written into a registry URL itself (a query or path token) is not a header and is not
 confined, so the client sends no `Referer` and the URL is never handed to a redirect target.
 
+An index or mirror that your settings put **in place of** a public registry (PyPI, pub.dev,
+Packagist, rubygems.org, Maven Central) is a different rule, described in
+[Your own index or mirror](cli.md#operator-index). It is queried anonymously, and Gradle and
+`deps-mcp` have no such case.
+
 ### Proxies and guarded registry traffic
 
 Registry requests that the access policy guards (hosts declared by the workspace and pinned

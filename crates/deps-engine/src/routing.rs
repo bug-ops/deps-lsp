@@ -36,11 +36,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deps_core::config_trust::{OperatorEnvName, OperatorPath};
+use deps_core::config_trust::{
+    EnvPath, MachineFile, OperatorEnvName, OperatorEnvVar, OperatorPath, SystemRoot,
+};
 use deps_core::fs_probe::{self, ConfigFile, EntryKind, read_config};
+use deps_core::lsp_helpers::exemption::WorkspaceRoots;
 use deps_core::net_policy::EnvSource;
 use deps_core::operator_routing::{
-    OperatorRoute, OperatorRoutes, OperatorRouting, OperatorSetting,
+    IndexFile, OperatorIndex, OperatorRoute, OperatorRoutes, OperatorRouting, OperatorSetting,
 };
 use deps_core::{EcosystemId, PackageName};
 
@@ -164,6 +167,22 @@ const fn variable(name: &'static str) -> OperatorSetting {
     OperatorSetting::Variable(OperatorEnvName::fixed(name))
 }
 
+/// The route `found` amounts to: where a setting speaks against the public registry, the
+/// index `sole` finds those settings to replace it with, else nowhere public.
+fn route_of(found: Finding, sole: impl FnOnce() -> Option<OperatorIndex>) -> OperatorRoute {
+    let Some((setting, _)) = found else {
+        return OperatorRoute::Default;
+    };
+    sole().map_or(OperatorRoute::NotPublic(setting), OperatorRoute::Index)
+}
+
+/// The one index all of `declared` name, `None` when there is none or they disagree.
+fn agreed(declared: Vec<OperatorIndex>) -> Option<OperatorIndex> {
+    let mut declared = declared.into_iter();
+    let mut index = declared.next()?;
+    declared.all(|other| index.merge(&other)).then_some(index)
+}
+
 fn verdict(finding: Finding) -> Evidence {
     finding.map_or(Evidence::Default, |(_, evidence)| evidence)
 }
@@ -200,6 +219,50 @@ fn files_in(dir: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, E
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Where a file the environment points at lies relative to the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// Outside the project and its repository.
+    Outside,
+    /// Inside, so its content is the repository's word and not the operator's.
+    Inside,
+    /// There is no project directory to judge by.
+    Unjudgeable,
+}
+
+/// A configuration file a package manager reads.
+enum ConfigSource {
+    /// The operator's, whose index can be used.
+    Usable(OperatorPath),
+    /// Any other: an index it names only keeps the public one from being asked.
+    Other(PathBuf),
+}
+
+impl ConfigSource {
+    /// The index this file of kind `kind` names as `value`, `None` when it cannot be used.
+    fn index(&self, kind: IndexFile, value: &str) -> Option<OperatorIndex> {
+        match self {
+            Self::Usable(path) => OperatorIndex::from_file(path, kind, value),
+            Self::Other(_) => None,
+        }
+    }
+
+    fn when(usable: bool, path: OperatorPath) -> Self {
+        if usable {
+            Self::Usable(path)
+        } else {
+            Self::Other(path.as_path().to_path_buf())
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Usable(path) => path.as_path(),
+            Self::Other(path) => path,
+        }
+    }
 }
 
 /// Whether `value` is one of the `public` URLs, ignoring a trailing slash.
@@ -247,7 +310,7 @@ pub struct RoutingOracle {
     root: PathBuf,
     home: Option<OperatorPath>,
     env: Arc<dyn EnvSource + Send + Sync>,
-    system_root: PathBuf,
+    system_root: SystemRoot,
     #[cfg(any(feature = "npm", feature = "deno"))]
     npm_cache: deps_npm::config::NpmConfigCache,
     #[cfg(feature = "nuget")]
@@ -283,7 +346,7 @@ impl RoutingOracle {
             root,
             home,
             env,
-            system_root: PathBuf::from("/"),
+            system_root: SystemRoot::host(),
             #[cfg(any(feature = "npm", feature = "deno"))]
             npm_cache: deps_npm::config::NpmConfigCache::new(),
             #[cfg(feature = "nuget")]
@@ -311,7 +374,7 @@ impl RoutingOracle {
     #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
     #[must_use]
     pub fn with_system_root(mut self, system_root: PathBuf) -> Self {
-        self.system_root = system_root;
+        self.system_root = SystemRoot::for_test(system_root);
         self
     }
 
@@ -498,16 +561,67 @@ impl RoutingOracle {
         self.home().map(|home| home.join(relative))
     }
 
-    /// The per-user configuration directory: `XDG_CONFIG_HOME` or `~/.config`.
-    fn config_home(&self) -> Result<Option<PathBuf>, Evidence> {
-        Ok(self
-            .var_path("XDG_CONFIG_HOME")?
-            .or_else(|| self.in_home(".config")))
-    }
-
     /// The machine-wide file at `relative` from the system root.
     fn system(&self, relative: &str) -> PathBuf {
         self.system_root.join(relative)
+    }
+
+    /// The machine-wide `file`, whose index can be used when its path is absolute: a relative
+    /// one, as `/` is on Windows, resolves against whatever drive or directory is current.
+    fn machine(&self, file: MachineFile) -> ConfigSource {
+        let path = OperatorPath::machine(&self.system_root, file);
+        let usable = path.as_path().is_absolute();
+        ConfigSource::when(usable, path)
+    }
+
+    /// The directory or file variable `var` points at, judged like [`Self::var_path`].
+    fn env_path(&self, var: OperatorEnvVar) -> Result<Option<OperatorPath>, Evidence> {
+        match OperatorPath::from_env(self.env.as_ref(), var) {
+            EnvPath::Path(path) => Ok(Some(path)),
+            EnvPath::Unset => Ok(None),
+            EnvPath::Ignored => Err(Evidence::Unknown),
+        }
+    }
+
+    /// Where `path` lies relative to the project at `dir` and its repository.
+    fn placement(&self, path: &Path, dir: Option<&Path>) -> Placement {
+        let roots = WorkspaceRoots::new(dir.map(Path::to_path_buf), self.home.as_ref());
+        if roots.is_empty() {
+            Placement::Unjudgeable
+        } else if roots.contains(path) {
+            Placement::Inside
+        } else {
+            Placement::Outside
+        }
+    }
+
+    /// A file a variable names: usable only when it is known to lie outside the project.
+    fn named_by_variable(&self, path: OperatorPath, dir: Option<&Path>) -> ConfigSource {
+        let usable = self.placement(path.as_path(), dir) == Placement::Outside;
+        ConfigSource::when(usable, path)
+    }
+
+    /// A file under a variable's configuration directory: usable unless it lies inside the
+    /// project.
+    fn under_variable(&self, path: OperatorPath, dir: Option<&Path>) -> ConfigSource {
+        let usable = self.placement(path.as_path(), dir) != Placement::Inside;
+        ConfigSource::when(usable, path)
+    }
+
+    /// `app`'s `file` in the per-user configuration directory, `XDG_CONFIG_HOME` or `~/.config`.
+    fn user_config(
+        &self,
+        dir: Option<&Path>,
+        app: &'static str,
+        file: &'static str,
+    ) -> Result<Option<ConfigSource>, Evidence> {
+        Ok(match self.env_path(OperatorEnvVar::XdgConfigHome)? {
+            Some(config) => Some(self.under_variable(config.join(app).join(file), dir)),
+            None => self
+                .home
+                .as_ref()
+                .map(|home| ConfigSource::Usable(home.join(".config").join(app).join(file))),
+        })
     }
 }
 
@@ -582,10 +696,10 @@ impl OperatorRouting for OperatorConfig {
         let oracle = &self.oracle;
         let found = match ecosystem {
             EcosystemId::Pypi => return python::route(oracle, project),
-            EcosystemId::Bundler => packages::bundler_operator(oracle, project),
-            EcosystemId::Dart => packages::dart_operator(oracle),
-            EcosystemId::Composer => packages::composer_operator(oracle),
-            EcosystemId::Maven => jvm::maven_operator(oracle, project),
+            EcosystemId::Dart => return packages::dart_route(oracle),
+            EcosystemId::Bundler => return packages::bundler_route(oracle, project),
+            EcosystemId::Composer => return packages::composer_route(oracle, project),
+            EcosystemId::Maven => return jvm::maven_route(oracle, project),
             EcosystemId::Gradle => jvm::gradle_operator(oracle),
             // The Cargo, npm, Deno and NuGet parsers read the operator's configuration
             // themselves, Go applies `GOPRIVATE` and `GOPROXY` at lookup, and the others have
@@ -600,11 +714,12 @@ impl OperatorRouting for OperatorConfig {
             | EcosystemId::GitlabCi
             | EcosystemId::PreCommit => None,
         };
-        found.map_or(OperatorRoute::Default, |(setting, _)| {
-            OperatorRoute::NotPublic(setting)
-        })
+        route_of(found, || None)
     }
 }
 
+#[cfg(test)]
+#[cfg(feature = "pypi")]
+mod declaration_agreement;
 #[cfg(test)]
 mod tests;

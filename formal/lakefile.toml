@@ -1,0 +1,13 @@
+name = "deps"
+defaultTargets = ["Deps", "oracle"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "Deps"
+
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"

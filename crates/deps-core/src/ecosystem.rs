@@ -865,6 +865,10 @@ pub enum RewriteRestriction {
     /// packages, declared in another file, or known from a lock file only. The span merely
     /// anchors findings, so any write to it would corrupt the document.
     VersionElsewhere,
+    /// The declaration writes no version because central package management owns it (NuGet's
+    /// `Directory.Packages.props`): neither a rewrite of the declaration nor a lock file update
+    /// changes the version in use.
+    CentralVersion,
 }
 
 impl RewriteRestriction {
@@ -888,7 +892,10 @@ impl RewriteRestriction {
             | Self::HashPinned
             | Self::InlineAlias
             | Self::VersionElsewhere => true,
-            Self::VersionSelector | Self::ReplacementPin | Self::WorkspaceReplacement => false,
+            Self::VersionSelector
+            | Self::ReplacementPin
+            | Self::WorkspaceReplacement
+            | Self::CentralVersion => false,
         }
     }
 
@@ -911,7 +918,8 @@ impl RewriteRestriction {
             | Self::WorkspaceReplacement
             | Self::HashPinned
             | Self::InlineAlias
-            | Self::VersionElsewhere => true,
+            | Self::VersionElsewhere
+            | Self::CentralVersion => true,
         }
     }
 
@@ -938,7 +946,8 @@ impl RewriteRestriction {
             | Self::PeerRange
             | Self::HashPinned
             | Self::InlineAlias
-            | Self::VersionElsewhere => true,
+            | Self::VersionElsewhere
+            | Self::CentralVersion => true,
             Self::VersionSelector => false,
         }
     }

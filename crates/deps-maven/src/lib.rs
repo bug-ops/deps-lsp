@@ -12,12 +12,14 @@
 //! registry integration.
 
 pub mod ecosystem;
+mod flavour;
 pub mod formatter;
 pub mod interval;
 pub mod parser;
 pub mod pom;
 pub mod range;
 pub mod registry;
+mod source_policy;
 pub mod types;
 pub mod version;
 

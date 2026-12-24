@@ -14,16 +14,19 @@
 //! A notice names only which setting is responsible. The only value kept is the URL inside an
 //! [`OperatorIndex`], which no `Debug` or `Display` output shows.
 
+pub mod endpoint;
 pub mod pip_files;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use url::Url;
 
 use crate::config_trust::{OperatorEnvName, OperatorEnvValue, OperatorPath};
+use crate::lsp_helpers::truncate_for_diagnostic;
 use crate::net_policy::{EnvSource, OperatorRegistries, WorkspaceRegistryAccess, floor_block};
+use crate::redact::RedactedUrl;
 use crate::{DependencySource, DepsError, EcosystemId, FetchDeadline};
 
 /// Requirements-file options that do not say where packages come from, `-r` and `-c` aside.
@@ -60,6 +63,33 @@ pub const INDEX_VARS: [&str; 9] = [
     "PIPENV_PYPI_MIRROR",
     "PDM_PYPI_URL",
 ];
+
+/// The variables of [`INDEX_VARS`] that add an index beside the default one; the others put
+/// theirs in its place.
+pub const ADDING_INDEX_VARS: [&str; 3] = ["PIP_EXTRA_INDEX_URL", "UV_INDEX", "UV_EXTRA_INDEX_URL"];
+
+/// The addresses of the public `PyPI` simple index.
+const PUBLIC_PYPI_INDEXES: [&str; 2] =
+    ["https://pypi.org/simple", "https://pypi.python.org/simple"];
+
+/// Whether `value`, as a file or variable writes an index, is the public `PyPI` one. uv also
+/// writes an index as `name=url`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::operator_routing::is_public_pypi_index;
+///
+/// assert!(is_public_pypi_index("pypi=https://pypi.org/simple/"));
+/// assert!(!is_public_pypi_index("https://pypi.corp.example/simple"));
+/// ```
+#[must_use]
+pub fn is_public_pypi_index(value: &str) -> bool {
+    let url = without_index_name(value.trim()).trim_end_matches('/');
+    PUBLIC_PYPI_INDEXES
+        .iter()
+        .any(|public| url.eq_ignore_ascii_case(public))
+}
 
 /// What an operator's settings say about the packages of one ecosystem in one project.
 ///
@@ -103,7 +133,7 @@ impl OperatorRoute {
     }
 }
 
-/// An environment variable that can replace the default `PyPI` index with one URL.
+/// An environment variable that can replace an ecosystem's default registry with one URL.
 ///
 /// # Examples
 ///
@@ -120,11 +150,25 @@ pub enum IndexVariable {
     UvIndexUrl,
     /// `UV_DEFAULT_INDEX`, which uv also accepts as `name=url`.
     UvDefaultIndex,
+    /// `PDM_PYPI_URL`.
+    PdmPypiUrl,
+    /// `PIPENV_PYPI_MIRROR`.
+    PipenvPypiMirror,
+    /// `PUB_HOSTED_URL`.
+    PubHostedUrl,
+    /// `MAVEN_REPO_CENTRAL`.
+    MavenRepoCentral,
 }
 
 impl IndexVariable {
-    /// Every such variable.
-    pub const ALL: [Self; 3] = [Self::PipIndexUrl, Self::UvIndexUrl, Self::UvDefaultIndex];
+    /// The variables of the `PyPI` tools.
+    pub const PYPI: [Self; 5] = [
+        Self::PipIndexUrl,
+        Self::UvIndexUrl,
+        Self::UvDefaultIndex,
+        Self::PdmPypiUrl,
+        Self::PipenvPypiMirror,
+    ];
 
     /// The variable's name.
     #[must_use]
@@ -133,14 +177,90 @@ impl IndexVariable {
             Self::PipIndexUrl => "PIP_INDEX_URL",
             Self::UvIndexUrl => "UV_INDEX_URL",
             Self::UvDefaultIndex => "UV_DEFAULT_INDEX",
+            Self::PdmPypiUrl => "PDM_PYPI_URL",
+            Self::PipenvPypiMirror => "PIPENV_PYPI_MIRROR",
+            Self::PubHostedUrl => "PUB_HOSTED_URL",
+            Self::MavenRepoCentral => "MAVEN_REPO_CENTRAL",
+        }
+    }
+
+    const fn reach(self) -> IndexReach {
+        match self {
+            Self::PipIndexUrl | Self::UvIndexUrl | Self::UvDefaultIndex | Self::PubHostedUrl => {
+                IndexReach::Every
+            }
+            Self::MavenRepoCentral => IndexReach::CentralRepository,
+            Self::PdmPypiUrl => IndexReach::Pdm,
+            Self::PipenvPypiMirror => IndexReach::Pipenv,
         }
     }
 
     /// The URL texts in a value of this variable.
     fn extractor(self) -> for<'a> fn(&'a str) -> Vec<&'a str> {
         match self {
-            Self::PipIndexUrl | Self::UvIndexUrl => |value| vec![value.trim()],
+            Self::PipIndexUrl
+            | Self::UvIndexUrl
+            | Self::PdmPypiUrl
+            | Self::PipenvPypiMirror
+            | Self::PubHostedUrl
+            | Self::MavenRepoCentral => |value| vec![value.trim()],
             Self::UvDefaultIndex => |value| vec![without_index_name(value.trim())],
+        }
+    }
+}
+
+/// Which manifests of its ecosystem a setting moves to the index it names: what the tool
+/// reading the setting reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IndexReach {
+    /// Every manifest.
+    Every,
+    /// What uv's configuration files cover: `pyproject.toml` and requirements files.
+    UvConfig,
+    /// What PDM reads: `pyproject.toml`.
+    Pdm,
+    /// What Pipenv reads: a `Pipfile`, the public sources it names included.
+    Pipenv,
+    /// Only what Maven Central serves: the other repositories of a manifest are not moved.
+    CentralRepository,
+}
+
+/// The kinds of operator-owned configuration file that can name an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IndexFile {
+    /// A pip configuration file.
+    PipConfig,
+    /// A `uv.toml`.
+    UvConfig,
+    /// A PDM `config.toml`.
+    PdmConfig,
+    /// A Bundler configuration file.
+    BundleConfig,
+    /// A Composer `config.json`.
+    ComposerConfig,
+    /// A Maven `settings.xml`.
+    MavenSettings,
+}
+
+impl IndexFile {
+    const fn setting(self) -> OperatorSetting {
+        match self {
+            Self::PipConfig => OperatorSetting::PipConfig,
+            Self::UvConfig => OperatorSetting::UvConfig,
+            Self::PdmConfig => OperatorSetting::PdmConfig,
+            Self::BundleConfig => OperatorSetting::BundleConfig,
+            Self::ComposerConfig => OperatorSetting::ComposerConfig,
+            Self::MavenSettings => OperatorSetting::MavenSettings,
+        }
+    }
+
+    const fn reach(self) -> IndexReach {
+        match self {
+            Self::UvConfig => IndexReach::UvConfig,
+            Self::PdmConfig => IndexReach::Pdm,
+            Self::PipConfig | Self::BundleConfig | Self::ComposerConfig | Self::MavenSettings => {
+                IndexReach::Every
+            }
         }
     }
 }
@@ -194,6 +314,7 @@ pub struct OperatorIndex {
     setting: OperatorSetting,
     registries: OperatorRegistries,
     url: String,
+    reaches: BTreeSet<IndexReach>,
 }
 
 impl std::fmt::Debug for OperatorIndex {
@@ -216,19 +337,86 @@ impl OperatorIndex {
             registries: OperatorRegistries::declared_by_env(&value, variable.extractor()),
             setting: OperatorSetting::Variable(name),
             url,
+            reaches: BTreeSet::from([variable.reach()]),
         })
     }
 
-    /// The index the user's own pip configuration `file` names as `value`, under the rules of
+    /// The mirror the `BUNDLE_MIRROR__*` variable `name` of `env` names, under the rules of
     /// [`Self::from_env`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::OperatorIndex;
+    ///
+    /// let env = MapEnv::new().with_var("BUNDLE_MIRROR__ALL", "https://gems.corp.example/");
+    /// let names = OperatorEnvName::discovered(&env, "BUNDLE_MIRROR__", "ALL");
+    /// let index = OperatorIndex::from_bundle_mirror(&env, &names[0]).unwrap();
+    /// assert_eq!(index.expose_url(), "https://gems.corp.example");
+    /// ```
     #[must_use]
-    pub fn from_pip_config(file: &OperatorPath, value: &str) -> Option<Self> {
+    pub fn from_bundle_mirror(
+        env: &(impl EnvSource + ?Sized),
+        name: &OperatorEnvName,
+    ) -> Option<Self> {
+        let value = OperatorEnvValue::read(env, name)?;
+        let url = accepted_index_url(value.as_str().trim())?;
+        Some(Self {
+            registries: OperatorRegistries::declared_by_env(&value, |value| vec![value.trim()]),
+            setting: OperatorSetting::BundleMirrorVariable,
+            url,
+            reaches: BTreeSet::from([IndexReach::Every]),
+        })
+    }
+
+    /// The index the operator-owned configuration `file` of kind `kind` names as `value`,
+    /// under the rules of [`Self::from_env`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::{MachineFile, OperatorPath, SystemRoot};
+    /// use deps_core::operator_routing::{IndexFile, OperatorIndex, OperatorSetting};
+    ///
+    /// let file = OperatorPath::machine(&SystemRoot::host(), MachineFile::UvToml);
+    /// let index =
+    ///     OperatorIndex::from_file(&file, IndexFile::UvConfig, "https://pypi.corp.example/simple")
+    ///         .unwrap();
+    /// assert_eq!(index.setting(), &OperatorSetting::UvConfig);
+    /// ```
+    #[must_use]
+    pub fn from_file(file: &OperatorPath, kind: IndexFile, value: &str) -> Option<Self> {
         let url = accepted_index_url(value.trim())?;
         Some(Self {
             registries: OperatorRegistries::declared_in(file, [value.trim()]),
-            setting: OperatorSetting::PipConfig,
+            setting: kind.setting(),
             url,
+            reaches: BTreeSet::from([kind.reach()]),
         })
+    }
+
+    /// This index, moving `reach` only.
+    #[must_use]
+    pub fn with_reach(mut self, reach: IndexReach) -> Self {
+        self.reaches = BTreeSet::from([reach]);
+        self
+    }
+
+    /// Which manifests the settings naming this index move to it.
+    pub fn reaches(&self) -> impl Iterator<Item = IndexReach> {
+        self.reaches.iter().copied()
+    }
+
+    /// Adds the reach of `other` when it names the same index, and says whether it does.
+    #[must_use]
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let same = self.url == other.url;
+        if same {
+            self.reaches.extend(&other.reaches);
+        }
+        same
     }
 
     /// The setting that names the index.
@@ -248,12 +436,6 @@ impl OperatorIndex {
     pub fn expose_url(&self) -> &str {
         &self.url
     }
-
-    /// Whether `other` names the same index.
-    #[must_use]
-    pub fn same_url(&self, other: &Self) -> bool {
-        self.url == other.url
-    }
 }
 
 /// Why an [`OperatorNotice`] was raised.
@@ -265,6 +447,47 @@ pub enum OperatorNoticeCause {
     IndexReturnedNoData,
     /// The operator's index refused an anonymous request.
     IndexRefusedAccess,
+    /// A place that may name an index was not read; the packages were looked up without it.
+    SourceUnread,
+}
+
+/// A file, or a requirements include, that may name a package index and was not read.
+///
+/// Shows the name with any credentials redacted, shortened when very long.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::operator_routing::UnreadSource;
+///
+/// let source = UnreadSource::new("https://user:hunter2@r.example/constraints.txt");
+/// assert_eq!(source.to_string(), "https://***@r.example/constraints.txt");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UnreadSource(String);
+
+impl UnreadSource {
+    /// Longest name kept.
+    const MAX_CHARS: usize = 200;
+
+    /// The source named `name`, an include target as written.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let redacted = RedactedUrl::new(name).into_inner();
+        Self(truncate_for_diagnostic(&redacted, Self::MAX_CHARS).into_owned())
+    }
+
+    /// The file at `path`.
+    #[must_use]
+    pub fn file(path: &Path) -> Self {
+        Self::new(&path.to_string_lossy())
+    }
+}
+
+impl std::fmt::Display for UnreadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The setting that keeps packages off the public registry.
@@ -325,7 +548,8 @@ impl std::fmt::Display for OperatorSetting {
     }
 }
 
-/// One notice to show the operator: a setting kept packages of an ecosystem unchecked.
+/// One notice to show the operator: a setting kept packages of an ecosystem unchecked, or a
+/// place that may name an index was not read.
 ///
 /// # Examples
 ///
@@ -359,27 +583,54 @@ impl std::fmt::Display for OperatorSetting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorNotice {
     ecosystem: EcosystemId,
-    setting: OperatorSetting,
-    cause: OperatorNoticeCause,
+    subject: NoticeSubject,
+}
+
+/// What a notice is about.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum NoticeSubject {
+    Setting {
+        setting: OperatorSetting,
+        cause: SettingCause,
+    },
+    Unread(UnreadSource),
+}
+
+/// The causes a setting can raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingCause {
+    Rerouted,
+    IndexReturnedNoData,
+    IndexRefusedAccess,
 }
 
 impl OperatorNotice {
-    /// The ecosystem whose packages were not checked.
+    /// The ecosystem whose packages the notice is about.
     #[must_use]
     pub const fn ecosystem(&self) -> EcosystemId {
         self.ecosystem
     }
 
-    /// The setting responsible.
+    /// The setting responsible; `None` for [`OperatorNoticeCause::SourceUnread`].
     #[must_use]
-    pub const fn setting(&self) -> &OperatorSetting {
-        &self.setting
+    pub const fn setting(&self) -> Option<&OperatorSetting> {
+        match &self.subject {
+            NoticeSubject::Setting { setting, .. } => Some(setting),
+            NoticeSubject::Unread(_) => None,
+        }
     }
 
-    /// Why the packages were not checked.
+    /// Why the notice was raised.
     #[must_use]
     pub const fn cause(&self) -> OperatorNoticeCause {
-        self.cause
+        match &self.subject {
+            NoticeSubject::Setting { cause, .. } => match cause {
+                SettingCause::Rerouted => OperatorNoticeCause::Rerouted,
+                SettingCause::IndexReturnedNoData => OperatorNoticeCause::IndexReturnedNoData,
+                SettingCause::IndexRefusedAccess => OperatorNoticeCause::IndexRefusedAccess,
+            },
+            NoticeSubject::Unread(_) => OperatorNoticeCause::SourceUnread,
+        }
     }
 }
 
@@ -402,19 +653,28 @@ impl std::fmt::Display for OperatorNotice {
             EcosystemId::GitlabCi => "GitLab CI",
             EcosystemId::PreCommit => "pre-commit",
         };
-        let setting = &self.setting;
-        match self.cause {
-            OperatorNoticeCause::Rerouted => write!(
+        let (setting, cause) = match &self.subject {
+            NoticeSubject::Setting { setting, cause } => (setting, cause),
+            NoticeSubject::Unread(source) => {
+                return write!(
+                    f,
+                    "{source} was not read, so an index it may name is ignored and {packages} \
+                     packages were checked as without it"
+                );
+            }
+        };
+        match cause {
+            SettingCause::Rerouted => write!(
                 f,
                 "{setting} may send {packages} packages to another source, so they were not \
                  checked against public registries"
             ),
-            OperatorNoticeCause::IndexReturnedNoData => write!(
+            SettingCause::IndexReturnedNoData => write!(
                 f,
                 "the {packages} index set by {setting} returned no data for at least one \
                  package, which was not checked"
             ),
-            OperatorNoticeCause::IndexRefusedAccess => write!(
+            SettingCause::IndexRefusedAccess => write!(
                 f,
                 "the {packages} index set by {setting} refused anonymous access (credentials \
                  are not used), so packages were not checked"
@@ -441,22 +701,13 @@ pub trait OperatorRouting: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default)]
 struct Notices {
     pending: Vec<OperatorNotice>,
-    noted: HashSet<(OperatorSetting, OperatorNoticeCause)>,
+    noted: HashSet<NoticeSubject>,
 }
 
-fn record(
-    notices: &Mutex<Notices>,
-    ecosystem: EcosystemId,
-    setting: &OperatorSetting,
-    cause: OperatorNoticeCause,
-) {
+fn record(notices: &Mutex<Notices>, ecosystem: EcosystemId, subject: NoticeSubject) {
     let mut notices = notices.lock().unwrap_or_else(PoisonError::into_inner);
-    if notices.noted.insert((setting.clone(), cause)) {
-        notices.pending.push(OperatorNotice {
-            ecosystem,
-            setting: setting.clone(),
-            cause,
-        });
+    if notices.noted.insert(subject.clone()) {
+        notices.pending.push(OperatorNotice { ecosystem, subject });
     }
 }
 
@@ -517,7 +768,7 @@ enum LookupState {
     /// Not reported yet, cut off at the deadline when there is one.
     Pending(Option<FetchDeadline>),
     /// Reported, with what is left to record.
-    Finished(Option<OperatorNoticeCause>),
+    Finished(Option<SettingCause>),
 }
 
 impl IndexLookup<'_> {
@@ -528,15 +779,15 @@ impl IndexLookup<'_> {
 
     /// The index answered without any version.
     pub fn empty(mut self) {
-        self.state = LookupState::Finished(Some(OperatorNoticeCause::IndexReturnedNoData));
+        self.state = LookupState::Finished(Some(SettingCause::IndexReturnedNoData));
     }
 
     /// The lookup failed with `error`. An offline session asks nothing, so it records nothing.
     pub fn failed(mut self, error: &DepsError) {
         self.state = LookupState::Finished(match (error, error.http_status()) {
             (DepsError::Offline { .. }, _) => None,
-            (_, Some(401 | 403)) => Some(OperatorNoticeCause::IndexRefusedAccess),
-            _ => Some(OperatorNoticeCause::IndexReturnedNoData),
+            (_, Some(401 | 403)) => Some(SettingCause::IndexRefusedAccess),
+            _ => Some(SettingCause::IndexReturnedNoData),
         });
     }
 }
@@ -546,7 +797,7 @@ impl Drop for IndexLookup<'_> {
         let cause = match self.state {
             LookupState::Pending(deadline) => deadline
                 .filter(|deadline| deadline.has_passed())
-                .map(|_| OperatorNoticeCause::IndexReturnedNoData),
+                .map(|_| SettingCause::IndexReturnedNoData),
             LookupState::Finished(cause) => cause,
         };
         if let Some(cause) = cause {
@@ -554,8 +805,10 @@ impl Drop for IndexLookup<'_> {
             record(
                 &reporter.notices,
                 reporter.ecosystem,
-                &reporter.setting,
-                cause,
+                NoticeSubject::Setting {
+                    setting: reporter.setting.clone(),
+                    cause,
+                },
             );
         }
     }
@@ -660,9 +913,28 @@ impl OperatorRoutes {
         record(
             &self.notices,
             ecosystem,
-            setting,
-            OperatorNoticeCause::Rerouted,
+            NoticeSubject::Setting {
+                setting: setting.clone(),
+                cause: SettingCause::Rerouted,
+            },
         );
+    }
+
+    /// Records that `source` was not read and packages of `ecosystem` were looked up as if it
+    /// named no index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::EcosystemId;
+    /// use deps_core::operator_routing::{OperatorNoticeCause, OperatorRoutes, UnreadSource};
+    ///
+    /// let routes = OperatorRoutes::default();
+    /// routes.note_unread(EcosystemId::Pypi, UnreadSource::new("${BASE}/pins.txt"));
+    /// assert_eq!(routes.take_notices()[0].cause(), OperatorNoticeCause::SourceUnread);
+    /// ```
+    pub fn note_unread(&self, ecosystem: EcosystemId, source: UnreadSource) {
+        record(&self.notices, ecosystem, NoticeSubject::Unread(source));
     }
 
     /// Where lookups at `index` report that they gave no data.
@@ -694,6 +966,37 @@ impl OperatorRoutes {
     ) where
         S: From<DependencySource> + PartialEq + 'a,
     {
+        self.apply_with_index(ecosystem, manifest, sources, |_, _| None);
+    }
+
+    /// Like [`Self::apply`], for an ecosystem that looks packages up at an operator's index:
+    /// under an [`OperatorRoute::Index`] the registry sources become the
+    /// [`DependencySource::AlternateRegistry`] that `register` answers with for that index.
+    /// When it answers `None` they become unresolved, as under any other reroute.
+    ///
+    /// Blocking: it reads files.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::{DependencySource, EcosystemId};
+    /// use deps_core::operator_routing::OperatorRoutes;
+    ///
+    /// let routes = OperatorRoutes::default();
+    /// let mut source = DependencySource::Registry;
+    /// let manifest = url::Url::parse("untitled:pubspec.yaml").unwrap();
+    /// routes.apply_with_index(EcosystemId::Dart, &manifest, [&mut source], |_, _| None);
+    /// assert_eq!(source, DependencySource::Registry);
+    /// ```
+    pub fn apply_with_index<'a, S>(
+        &self,
+        ecosystem: EcosystemId,
+        manifest: &Url,
+        sources: impl IntoIterator<Item = &'a mut S>,
+        register: impl FnOnce(&OperatorIndex, IndexReporter) -> Option<String>,
+    ) where
+        S: From<DependencySource> + PartialEq + 'a,
+    {
         if self.routing.is_none() {
             return;
         }
@@ -709,10 +1012,22 @@ impl OperatorRoutes {
         let Some(setting) = route.setting() else {
             return;
         };
+        let key = match &route {
+            OperatorRoute::Index(index) => register(index, self.index_reporter(ecosystem, index)),
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
+        };
+        let moved = if let Some(index) = key {
+            DependencySource::AlternateRegistry {
+                index,
+                mirrors_public_registry: false,
+            }
+        } else {
+            self.note_rerouted(ecosystem, setting);
+            DependencySource::UnresolvedRepository
+        };
         for source in registry {
-            *source = S::from(DependencySource::UnresolvedRepository);
+            *source = S::from(moved.clone());
         }
-        self.note_rerouted(ecosystem, setting);
     }
 
     /// The notices not yet handed out; each setting is noticed once per cause for this handle
@@ -771,7 +1086,7 @@ mod tests {
 
         let notices = routes.take_notices();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].setting(), &OperatorSetting::PipConfig);
+        assert_eq!(notices[0].setting(), Some(&OperatorSetting::PipConfig));
         assert_eq!(notices[0].ecosystem(), EcosystemId::Pypi);
         assert!(clone.take_notices().is_empty());
     }

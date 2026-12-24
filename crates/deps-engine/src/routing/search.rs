@@ -513,6 +513,93 @@ mod tests {
         );
     }
 
+    #[cfg(all(
+        feature = "bundler",
+        feature = "composer",
+        feature = "dart",
+        feature = "gradle",
+        feature = "maven"
+    ))]
+    #[tokio::test]
+    async fn operator_settings_close_the_gate_of_each_registry_with_a_name_search() {
+        type Case<'a> = (
+            EcosystemId,
+            &'a str,
+            &'a str,
+            MapEnv,
+            Option<(&'a str, &'a str)>,
+        );
+        let cases: [Case<'_>; 5] = [
+            (
+                EcosystemId::Dart,
+                "pubspec.yaml",
+                "dependencies:\n  zzcorp: \"1.0.0\"\n",
+                MapEnv::new().with_var("PUB_HOSTED_URL", "https://mirror.corp.invalid"),
+                None,
+            ),
+            (
+                EcosystemId::Composer,
+                "composer.json",
+                "{\"require\": {\"corp/zzcorp\": \"1.0.0\"}}",
+                MapEnv::new(),
+                Some((
+                    ".composer/config.json",
+                    r#"{"repositories":{"packagist.org":false,"corp":{"type":"composer","url":"https://mirror.corp.invalid"}}}"#,
+                )),
+            ),
+            (
+                EcosystemId::Bundler,
+                "Gemfile",
+                "source \"https://rubygems.org\"\ngem \"zzcorp\", \"1.0.0\"\n",
+                MapEnv::new().with_var(
+                    "BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/",
+                    "https://mirror.corp.invalid/",
+                ),
+                None,
+            ),
+            (
+                EcosystemId::Maven,
+                "pom.xml",
+                "<project></project>",
+                MapEnv::new().with_var("MAVEN_REPO_CENTRAL", "https://mirror.corp.invalid/maven2"),
+                None,
+            ),
+            (
+                EcosystemId::Gradle,
+                "build.gradle",
+                "repositories {\n    mavenCentral()\n}\n",
+                MapEnv::new(),
+                Some((
+                    ".gradle/init.d/mirror.gradle",
+                    "allprojects { repositories { maven { url 'https://mirror.corp.invalid/maven2' } } }\n",
+                )),
+            ),
+        ];
+        for (ecosystem, file, content, env, home_file) in cases {
+            for rerouted in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let home = dir.path().join("home");
+                let project = dir.path().join("project");
+                std::fs::create_dir_all(&home).unwrap();
+                std::fs::create_dir_all(&project).unwrap();
+                if let Some((path, settings)) = home_file.filter(|_| rerouted) {
+                    let path = home.join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, settings).unwrap();
+                }
+                let env = if rerouted { env.clone() } else { MapEnv::new() };
+                let manifest = project.join(file);
+                std::fs::write(&manifest, content).unwrap();
+                let admitted =
+                    SearchSettings::new(Some(OperatorPath::for_test(home)), Arc::new(env))
+                        .gate(project, ecosystem, manifest, text(content), &[])
+                        .admit("zzcorp")
+                        .await;
+                assert_eq!(admitted.is_none(), rerouted, "{ecosystem:?}");
+            }
+        }
+    }
+
     #[cfg(feature = "swift")]
     #[tokio::test]
     async fn a_typed_address_of_another_host_is_not_searched_for() {
