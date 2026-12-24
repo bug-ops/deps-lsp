@@ -319,6 +319,11 @@ source down to zero — with or without an invalid entry left to name — is an
 explicit fail-closed state, never a silent fallback to `api.nuget.org` (the
 same issue #248/#502/#513 regression class Cargo/npm/PyPI already closed).
 
+**Unreadable configuration.** A `NuGet.Config` that exists but cannot be read, such as a dangling
+symlink or a directory in its place, is not treated as absent. Packages that would otherwise be
+looked up on `api.nuget.org` are left unchecked. This applies to repository files, and to your
+user-profile file when `registries.nuget_user_profile_sources` is on.
+
 **Proxies.** A feed your user-profile `NuGet.Config` declares (and a repository source whose URL
 equals one) is an [operator-owned registry](../configuration.md#operator-owned-registries): it
 follows your system proxy like `api.nuget.org`, fetched over the same origin-confined transport,
@@ -397,10 +402,9 @@ now closed, not accepted risk:
   adding one internal feed suppresses these signals for every dependency in
   the project, including ones still resolving from `api.nuget.org` via the
   implicit fallback hop.
-- `complete_package_names` stays source-blind and always queries
-  `api.nuget.org` — the typed string is a prefix, not a resolved private
-  package name, so this is safe but not feed-aware (mirrors npm's/PyPI's
-  identical choice).
+- Package-name completion searches only `api.nuget.org` and never a private
+  feed. It offers nothing when your configuration routes the name elsewhere; see
+  [Package-Name Completion](../cross-ecosystem/conventions.md#package-name-completion).
 
 ## Release-Freshness Coverage
 

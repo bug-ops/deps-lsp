@@ -4,13 +4,16 @@
 
 use crate::config::DepsConfig;
 use crate::document::{
-    DocumentUnavailable, PendingChange, ServerState, load_document, tracked_ecosystem,
+    DocumentRevision, DocumentUnavailable, LastParsed, PendingChange, ServerState, load_document,
+    tracked_ecosystem,
 };
 use deps_core::EcosystemId;
 use deps_core::completion::{
     COMPLETION_SEARCH_TIMEOUT, CompletionOrigin, is_valid_completion_prefix_len,
 };
+use deps_core::ecosystem::ParsedManifest;
 use deps_core::policy_config::{CheckState, OsvChecks};
+use deps_core::search_gate::SearchGate;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -35,6 +38,29 @@ fn withheld_response() -> CompletionResponse {
     CompletionResponse::List(CompletionList {
         is_incomplete: true,
         items: vec![],
+    })
+}
+
+/// What one completion request reads of its document.
+struct DocumentSnapshot {
+    ecosystem: EcosystemId,
+    content: String,
+    manifest: Option<Arc<dyn ParsedManifest>>,
+    last_parsed: Option<Arc<LastParsed>>,
+    revision: DocumentRevision,
+}
+
+/// A single shard acquisition, not one per field: a concurrent `didChange` between them could
+/// pair a `parse_result` with `content` from a different revision, and `generate_completions`
+/// correlates the two (#319 review). `with_document` makes releasing the guard structural, not
+/// a convention (#333).
+fn snapshot(state: &ServerState, uri: &Uri) -> Option<DocumentSnapshot> {
+    state.with_document(uri, |doc| DocumentSnapshot {
+        ecosystem: doc.ecosystem,
+        content: doc.content.clone(),
+        manifest: doc.manifest_arc(),
+        last_parsed: doc.last_parsed(),
+        revision: doc.revision(),
     })
 }
 
@@ -129,18 +155,14 @@ pub async fn handle_completion(
         return Some(withheld_response());
     }
 
-    // A single shard acquisition, not two separate ones for `content` and `parse_result`:
-    // a concurrent `didChange` between them could pair a `parse_result` with `content` from
-    // a different revision, and `generate_completions` correlates the two (#319 review).
-    // `with_document` makes releasing the guard structural, not a convention (#333).
-    let Some((ecosystem_id, content, manifest, revision)) = state.with_document(uri, |doc| {
-        (
-            doc.ecosystem,
-            doc.content.clone(),
-            doc.manifest_arc(),
-            doc.revision(),
-        )
-    }) else {
+    let Some(DocumentSnapshot {
+        ecosystem: ecosystem_id,
+        content,
+        manifest,
+        last_parsed,
+        revision,
+    }) = snapshot(&state, uri)
+    else {
         tracing::warn!("completion: document not found: {:?}", uri);
         return context_less_response();
     };
@@ -163,6 +185,12 @@ pub async fn handle_completion(
     // `Version`, so it's hardcoded to `PackageName` rather than inheriting whatever origin the
     // ecosystem itself returned (which could be `Version` on the "ecosystem returned empty,
     // trying fallback" branch).
+    // One gate for the whole request: the ecosystem and the fallback both search through it.
+    let text = (content.as_str(), position.line);
+    let search_gate = state
+        .search_gate(uri, ecosystem_id, text, manifest.as_deref(), last_parsed)
+        .await;
+
     let (mut items, is_incomplete, origin) = if let Some(manifest) = manifest {
         match state.ecosystem_registry.get(ecosystem_id) {
             Some(ecosystem) => {
@@ -171,7 +199,7 @@ pub async fn handle_completion(
                 // `documents.get_mut` on the same shard for the duration (#319).
                 let completion_result = tokio::time::timeout(
                     COMPLETION_SEARCH_TIMEOUT,
-                    manifest.generate_completions(position, &content, freshness),
+                    manifest.generate_completions(position, &content, freshness, &search_gate),
                 )
                 .await;
 
@@ -186,8 +214,14 @@ pub async fn handle_completion(
                             && completions.origin.allows_package_name_fallback() =>
                     {
                         tracing::info!("completion: ecosystem returned empty, trying fallback");
-                        let fallback_items =
-                            fallback_completion(&state, ecosystem_id, position, &content).await;
+                        let fallback_items = fallback_completion(
+                            &state,
+                            ecosystem_id,
+                            position,
+                            &content,
+                            &search_gate,
+                        )
+                        .await;
                         (
                             fallback_items,
                             completions.is_incomplete || ecosystem.package_search_is_incomplete(),
@@ -221,7 +255,7 @@ pub async fn handle_completion(
         // `package_search_is_incomplete` (resolved above) is the only signal available —
         // matches the mid-typing, parse-failed state (`new_without_parse_result`).
         (
-            fallback_completion(&state, ecosystem_id, position, &content).await,
+            fallback_completion(&state, ecosystem_id, position, &content, &search_gate).await,
             package_search_is_incomplete,
             CompletionOrigin::PackageName,
         )
@@ -506,6 +540,7 @@ async fn fallback_completion(
     ecosystem_kind: EcosystemId,
     position: tower_lsp_server::ls_types::Position,
     content: &str,
+    gate: &SearchGate,
 ) -> Vec<CompletionItem> {
     tracing::info!(
         "fallback_completion: starting for ecosystem={}",
@@ -550,7 +585,7 @@ async fn fallback_completion(
         bare
     );
 
-    search_packages(ecosystem.as_ref(), prefix, bare).await
+    search_packages(ecosystem.as_ref(), gate, prefix, bare).await
 }
 
 /// Searches for packages and returns completion items.
@@ -562,6 +597,7 @@ async fn fallback_completion(
 /// registry connection open regardless.
 async fn search_packages(
     ecosystem: &dyn deps_core::Ecosystem,
+    gate: &SearchGate,
     query: &str,
     bare: bool,
 ) -> Vec<CompletionItem> {
@@ -578,9 +614,13 @@ async fn search_packages(
         ecosystem.id()
     );
 
+    let Some(admitted) = gate.admit(query).await else {
+        return vec![];
+    };
     let registry = ecosystem.registry();
     let results =
-        match tokio::time::timeout(COMPLETION_SEARCH_TIMEOUT, registry.search(query, 50)).await {
+        match tokio::time::timeout(COMPLETION_SEARCH_TIMEOUT, registry.search(&admitted, 50)).await
+        {
             Ok(Ok(r)) => {
                 tracing::info!("search_packages: found {} results", r.len());
                 r
@@ -746,6 +786,7 @@ mod tests {
             _position: tower_lsp_server::ls_types::Position,
             _content: &'a str,
             _freshness: deps_core::FreshnessSettings,
+            _gate: &'a deps_core::search_gate::SearchGate,
         ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions> {
             Box::pin(async move { unimplemented!() })
         }
@@ -827,6 +868,7 @@ mod tests {
             _position: tower_lsp_server::ls_types::Position,
             _content: &'a str,
             _freshness: deps_core::FreshnessSettings,
+            _gate: &'a deps_core::search_gate::SearchGate,
         ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions> {
             Box::pin(async move { unimplemented!() })
         }
@@ -2243,6 +2285,7 @@ mod tests {
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
             {
                 Box::pin(async move {
@@ -2323,16 +2366,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_fallback_triggered_when_parse_fails() {
-        let state = Arc::new(ServerState::new());
-        let uri = crate::lsp_types_interop::to_lsp_uri(&deps_core::test_util::test_uri(
-            "/test/Cargo.toml",
-        ));
+        let registry = deps_core::test_util::MockRegistry::new().with_search(
+            deps_core::test_util::SearchBehavior::Results(vec![
+                deps_core::test_util::MockMetadata::new("serde", "1.0.0"),
+            ]),
+        );
+        let state = Arc::new(mock_cargo_state(Arc::new(registry), Some("ser")));
+        let workspace = tempfile::tempdir().unwrap();
+        let uri = Uri::from_file_path(workspace.path().join("Cargo.toml")).unwrap();
+        let content = "[dependencies]\nser".to_string();
 
-        let content = r"[dependencies]
-ser"
-        .to_string();
-
-        let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, content.clone());
+        let doc = DocumentState::new_without_parse_result(EcosystemId::Cargo, content);
         state.update_document(uri.clone(), doc);
 
         let params = CompletionParams {
@@ -2346,8 +2390,145 @@ ser"
         };
 
         let (client, config) = create_test_client_and_config();
-        let result = handle_completion(state, params, client, config).await;
-        drop(result);
+        let response = handle_completion(state, params, client, config).await;
+
+        let Some(CompletionResponse::Array(items)) = response else {
+            panic!("expected completion items, got {response:?}");
+        };
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["serde"]);
+    }
+
+    /// Whether `typed` may be searched for on line `line` of the manifest `file` holding
+    /// `content`, `earlier` being the text that last parsed.
+    async fn half_written_admits(
+        ecosystem: EcosystemId,
+        file: &str,
+        content: &str,
+        line: u32,
+        earlier: Option<&str>,
+        typed: &str,
+    ) -> bool {
+        let state = ServerState::new();
+        let workspace = tempfile::tempdir().unwrap();
+        // As an autosaving editor leaves it.
+        std::fs::write(workspace.path().join(file), content).unwrap();
+        let uri = Uri::from_file_path(workspace.path().join(file)).unwrap();
+        let url = crate::lsp_types_interop::from_lsp_uri(&uri).unwrap();
+        let parser = state.ecosystem_registry.get(ecosystem).unwrap();
+        let parsed = deps_core::ecosystem::parse_manifest_blocking(&parser, content, &url).await;
+        let mut doc = match parsed {
+            Ok(parsed) => {
+                DocumentState::new_from_parse_result(ecosystem, content.to_string(), parsed)
+            }
+            Err(_) => DocumentState::new_without_parse_result(ecosystem, content.to_string()),
+        };
+        if let Some(earlier) = earlier {
+            let parsed = deps_core::ecosystem::parse_manifest_blocking(&parser, earlier, &url)
+                .await
+                .unwrap();
+            doc.inherit_last_parsed(&DocumentState::new_from_parse_result(
+                ecosystem,
+                earlier.to_string(),
+                parsed,
+            ));
+        }
+        state
+            .search_gate(
+                &uri,
+                ecosystem,
+                (content, line),
+                doc.manifest(),
+                doc.last_parsed(),
+            )
+            .await
+            .admit(typed)
+            .await
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn test_a_name_being_typed_is_searched_for_whatever_the_syntax() {
+        let cases = [
+            (
+                EcosystemId::Cargo,
+                "Cargo.toml",
+                "[dependencies]\nserd\n",
+                1,
+            ),
+            (
+                EcosystemId::Pypi,
+                "pyproject.toml",
+                "[project]\nname = \"a\"\ndependencies = [\n  \"serd\n]\n",
+                3,
+            ),
+            (
+                EcosystemId::Npm,
+                "package.json",
+                "{\n  \"dependencies\": {\n    \"a\": \"1\",\n    \"serd\n  }\n}\n",
+                3,
+            ),
+            (
+                EcosystemId::Composer,
+                "composer.json",
+                "{\n  \"require\": {\n    \"serd\n  }\n}\n",
+                2,
+            ),
+            (
+                EcosystemId::Maven,
+                "pom.xml",
+                "<project>\n<dependencies>\n<dependency>\n<artifactId>serd\n</dependency>\n</dependencies>\n</project>\n",
+                3,
+            ),
+            (
+                EcosystemId::Gradle,
+                "build.gradle",
+                "dependencies {\n  implementation \"serd\n}\n",
+                1,
+            ),
+            (
+                EcosystemId::NuGet,
+                "a.csproj",
+                "<Project>\n<ItemGroup>\n<PackageReference Include=\"serd\n</ItemGroup>\n</Project>\n",
+                2,
+            ),
+        ];
+        let registry = ServerState::new().ecosystem_registry;
+        for (ecosystem, file, content, line) in cases {
+            if registry.get(ecosystem).is_none() {
+                continue;
+            }
+            assert!(
+                half_written_admits(ecosystem, file, content, line, None, "serd").await,
+                "{file}"
+            );
+        }
+    }
+
+    #[cfg(feature = "npm")]
+    #[tokio::test]
+    async fn test_half_written_manifest_keeps_the_start_of_its_other_sources_private() {
+        let content = "{\n  \"dependencies\": {\n    \"corp-lib\": \"git+https://git.corp.example/a/corp-lib.git\",\n    \"corp-l\n  }\n}\n";
+
+        let admits =
+            |typed| half_written_admits(EcosystemId::Npm, "package.json", content, 3, None, typed);
+        assert!(!admits("corp-l").await);
+        assert!(admits("expr").await);
+    }
+
+    #[cfg(feature = "npm")]
+    #[tokio::test]
+    async fn test_last_parsed_text_judges_what_the_current_one_cannot() {
+        let earlier =
+            "{\"dependencies\": {\"corp-lib\": \"git+https://git.corp.example/a/corp-lib.git\"}}";
+        let broken = "{\n  \"dependencies\": {\n    \"x\": {\n    \"expr\n";
+
+        let admits = |earlier, typed| {
+            half_written_admits(EcosystemId::Npm, "package.json", broken, 3, earlier, typed)
+        };
+        assert!(!admits(None, "expr").await);
+        assert!(admits(Some(earlier), "expr").await);
+        assert!(!admits(Some(earlier), "corp-l").await);
     }
 
     /// A single CJK character is 3 bytes, so a byte-length guard `prefix.len() < 2`
@@ -2364,8 +2545,14 @@ ser"
             )),
             Some("日"),
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 1), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(1, 1),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2386,8 +2573,14 @@ ser"
             )),
             Some(long_prefix),
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2406,8 +2599,14 @@ ser"
             )),
             Some(boundary_prefix),
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
         assert_eq!(items.len(), 1);
     }
 
@@ -2430,6 +2629,7 @@ ser"
             EcosystemId::Cargo,
             Position::new(1, 2),
             "unused",
+            &SearchGate::unrestricted(),
         )
         .await;
         assert_eq!(cjk_items.len(), 1);
@@ -2443,6 +2643,7 @@ ser"
             EcosystemId::Cargo,
             Position::new(1, 2),
             "unused",
+            &SearchGate::unrestricted(),
         )
         .await;
         assert_eq!(ascii_items.len(), 1);
@@ -2459,8 +2660,14 @@ ser"
             )),
             Some("se = \"1.0"),
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(1, 9), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(1, 9),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2480,8 +2687,44 @@ ser"
             )),
             Some("deploy:AUDITSENTINEL0000@git.internal.corp/team/x"),
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
+        assert!(items.is_empty());
+    }
+
+    /// A gate that refuses keeps the raw-text search off the registry, and the gate of a
+    /// document whose manifest names another index refuses.
+    #[tokio::test]
+    async fn test_fallback_completion_searches_only_what_the_gate_admits() {
+        let state = mock_cargo_state(
+            Arc::new(deps_core::test_util::MockRegistry::new().with_search(
+                deps_core::test_util::SearchBehavior::Panic("the gate must be asked first"),
+            )),
+            Some("serd"),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let manifest = workspace.path().join("requirements.txt");
+        let uri = Uri::from_file_path(&manifest).unwrap();
+        let content = "--index-url https://pypi.corp.example/simple\nserd\n";
+
+        let gate = state
+            .search_gate(&uri, EcosystemId::Pypi, (content, 1), None, None)
+            .await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &gate,
+        )
+        .await;
+
         assert!(items.is_empty());
     }
 
@@ -2510,8 +2753,14 @@ ser"
             bare_insert_text: |metadata| Some(format!("bare:{}", metadata.name().as_str())),
         }));
 
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].insert_text, Some("bare:guava".to_string()));
@@ -2533,8 +2782,14 @@ ser"
             )),
             None,
         );
-        let items =
-            fallback_completion(&state, EcosystemId::Cargo, Position::new(0, 0), "unused").await;
+        let items = fallback_completion(
+            &state,
+            EcosystemId::Cargo,
+            Position::new(0, 0),
+            "unused",
+            &SearchGate::unrestricted(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2610,7 +2865,13 @@ ser"
                 ]),
             )),
         );
-        let items = search_packages(ecosystem.as_ref(), "express", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "express",
+            false,
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "express");
@@ -2665,7 +2926,13 @@ ser"
         }
 
         let ecosystem = mock_ecosystem(deps_core::EcosystemId::Pypi, Arc::new(NormalizingRegistry));
-        let items = search_packages(ecosystem.as_ref(), "zope.int", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "zope.int",
+            false,
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "zope-interface");
@@ -2684,7 +2951,13 @@ ser"
                 ]),
             )),
         );
-        let items = search_packages(ecosystem.as_ref(), "exp", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "exp",
+            false,
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         // Unchanged from what `build_package_completion_fields` set: the package name,
@@ -2708,6 +2981,7 @@ ser"
         );
         let items = search_packages(
             ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
             "deploy:AUDITSENTINEL0000@git.internal.corp/team/x",
             false,
         )
@@ -2744,7 +3018,13 @@ ser"
             bare_insert_text: default_insert_text,
         });
 
-        let items = search_packages(ecosystem.as_ref(), "package", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "package",
+            false,
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "safe-package");
@@ -2765,7 +3045,13 @@ ser"
                 ]),
             )),
         );
-        let items = search_packages(ecosystem.as_ref(), "serde", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "serde",
+            false,
+        )
+        .await;
 
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].sort_text, Some("00000000000".to_string()));
@@ -2906,7 +3192,13 @@ ser"
         }
 
         let ecosystem = mock_ecosystem(deps_core::EcosystemId::Npm, Arc::new(SlowRegistry));
-        let items = search_packages(ecosystem.as_ref(), "expr", false).await;
+        let items = search_packages(
+            ecosystem.as_ref(),
+            &SearchGate::unrestricted(),
+            "expr",
+            false,
+        )
+        .await;
 
         assert!(
             items.is_empty(),
@@ -2951,6 +3243,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 _freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
             {
                 Box::pin(async move {
@@ -3030,6 +3323,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, deps_core::completion::Completions>
             {
                 Box::pin(async move {
@@ -3141,6 +3435,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 _freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
                 let items = if self.has_item {
                     vec![CompletionItem {
@@ -3254,6 +3549,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 _freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
                 Box::pin(async move {
                     Completions::default()
@@ -3345,6 +3641,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 _freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
                 // `origin` defaults to `Unresolved` — this is the common case every
                 // ecosystem except a positively-resolved `Version`/`Feature` context takes.
@@ -3442,6 +3739,7 @@ ser"
                 _position: tower_lsp_server::ls_types::Position,
                 _content: &'a str,
                 _freshness: deps_core::FreshnessSettings,
+                _gate: &'a deps_core::search_gate::SearchGate,
             ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
                 let origin = self.origin;
                 Box::pin(async move { Completions::default().with_origin(origin) })

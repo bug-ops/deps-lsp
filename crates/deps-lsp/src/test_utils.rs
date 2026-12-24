@@ -279,6 +279,7 @@ pub(crate) mod blocking_ecosystem {
             _position: Position,
             _content: &'a str,
             _freshness: FreshnessSettings,
+            _gate: &'a deps_core::search_gate::SearchGate,
         ) -> BoxFuture<'a, Completions> {
             Box::pin(async move {
                 self.block_on(BlockingHook::Completions).await;

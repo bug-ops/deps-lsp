@@ -1880,3 +1880,15 @@ mod tests {
         );
     }
 }
+
+/// `text` as a query an unrestricted [`SearchGate`](crate::search_gate::SearchGate) admits.
+///
+/// # Panics
+///
+/// Never: an unrestricted gate admits every text.
+pub async fn public_query(text: &str) -> crate::search_gate::PublicQuery {
+    crate::search_gate::SearchGate::unrestricted()
+        .admit(text)
+        .await
+        .expect("an unrestricted gate admits everything")
+}

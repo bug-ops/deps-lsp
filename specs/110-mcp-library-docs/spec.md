@@ -240,26 +240,22 @@ Returned publisher text SHALL have removed: C0/C1 control characters and ANSI se
 
 As a last step that does not depend on code detection, every `<` followed by a letter, `/`, `!` or `?` and every `![` and `]:` SHALL be defused with one space, code included, so no tag, image or link reference definition survives (`Vec<T>` reads `Vec< T>`). Removals are counted in `removed_content`.
 
-Hidden HTML means: an element with `hidden`, `popover`, `aria-hidden="true"`, or a style of `display:none`, `visibility:hidden` or a zero or negative `font-size` or `opacity` (also in the `font` shorthand); `<datalist>`; `<dialog>` without `open`. Its content goes with it. Tags and attributes are read by the HTML tokenizer's rules (separators are space, tab, LF, FF, CR and `/`). In doubt the sanitizer removes more text, never less.
+Hidden HTML means: an element with `hidden`, `popover`, `aria-hidden="true"`, or a style of `display:none`, `visibility:hidden` or a zero or negative `font-size` or `opacity` (also in the `font` shorthand); `<datalist>`; `<dialog>` without `open`. Its content goes with it. The text is read as a renderer and a browser read it: Markdown block structure and code by a `CommonMark` parser with the GitHub table and strikethrough extensions, HTML by an HTML5 tree builder, so implied end tags, foreign content, formatting elements and `</form>` behave as in a browser. In doubt the sanitizer removes more text, never less.
 
+- Where renderers differ (text only a lax renderer reads as a tag, a tag GitHub shows as text, a paragraph holding HTML), each reading is built, and what any of them hides is removed.
+- HTML and Markdown are parsed as written; other formats are converted first and the result is read as Markdown.
 - A self-closing tag closes itself only for `svg` and `math`. `aria-hidden` does not count on a self-closing tag, so the text after `<i aria-hidden="true"/>` stays.
-- A hidden element without an end tag hides the rest of the text, unless HTML's implied end is certain: it is the only hiding element of the document and nothing in it is unreadable or doubtful (#2605, narrowed; approved by the user).
-- A `script` or `noscript` that no end tag follows removes the rest of the text, the self-closing form included, as a browser shows none of it (#2636; approved by the user). A tag that is code or escaped in Markdown, one inside a closed `textarea`, `title`, `xmp`, `noembed` or `noframes`, one in prose converted from HTML, reStructuredText or plain text, and in HTML one inside an earlier tag that has no quote up to its `>` (`<a title=<script>>`), is no element and cuts nothing.
+- A hidden element without an end tag hides what HTML tree construction puts inside it (#2605, #2637).
+- A `script` or `noscript` that no end tag follows removes the rest of the text, the self-closing form included, as a browser shows none of it (#2636; approved by the user). A tag that is code or escaped in Markdown, one inside a closed `textarea`, `title`, `xmp`, `noembed` or `noframes`, one in text converted from HTML, reStructuredText or plain text, and in HTML one inside an earlier tag that has no quote up to its `>` (`<a title=<script>>`), is no element and cuts nothing.
+- Each code region is read as a page of its own: comments and hidden elements in it are removed, other markup stays as written, and so do its lines and delimiters. A start tag in code is markup only when a later end tag closes it or it has an attribute value, so a tag-like generic takes nothing along; `title`, `textarea`, `xmp`, `plaintext`, `noembed`, `noframes`, `canvas` and `rp` are shown as written. A region too costly to parse is removed alone.
+- A line of a paragraph that a delimiter row follows is also read as a table header, as on GitHub, with or without pipes; what that reading hides is removed too, and the text is not rewritten for it.
 - Known HTML tags that carry nothing are dropped where no text is lost; `code`, `del`, `pre`, `sub` and `sup` stay (defused), and a `<pre>` block in Markdown is not split into sections.
-
-Inside a removal:
-
-- `script`, `style`, `textarea`, `title`, `xmp`, `iframe`, `noembed`, `noframes` and `noscript` run to their own end tag; `plaintext` never ends.
-- The elements opened inside are tracked. An end tag closes its element, the hidden one included, only when nothing open above it blocks it: any HTML "special" element, `svg` or `math` blocks an inline or unknown element; `table`, cells, `caption`, `object`, `marquee`, `applet`, `template`, `select`, `svg` and `math` block a block-level one; `li` is also blocked by `ol` and `ul`, `p` by `button`; a `table` or a part of one by a nested `table` or `template`; a table part outside any table by any hidden element inside it. A parent's end tag never implies the end of a hidden element when the parent is `svg` or `math`.
-- A `</form>` is not blocked by what the form holds. A hidden form stays removed only while something it does not close is open.
-- The end tag of the removed element ends the removal, also when hidden elements inside have no end tags, unless one of them may outlive it: a tag the removal holds may have ended the removed element earlier, a hidden formatting element is reopened, or, after a `form`, a hidden element is one `</form>` does not close (#2637).
-- A removal that starts in code also counts the tags in that code, and ends with the code only where a renderer certainly reads it as code.
+- A document that is too costly to parse (elements nested deeper than 256, more than 16 tags that open a new formatting scope in more than 64 KiB, or too many nodes or attributes, where a very long comment counts like a long tag), or in which an end tag closes an SVG or MathML integration point early, is returned empty.
 
 > [!warning] Accepted limits
-> The sanitizer is neither a CommonMark block parser nor a tree builder and reads no stylesheet. Not every browser-hidden shape is removed, and some valid markup loses visible text.
-> In Markdown, nested hidden markup with omitted end tags or in a `form` is followed only where no block of Markdown's own can interfere: the removal starts a line after a blank one with `<` in the first column, and holds no line break or heading end tag. Elsewhere, such as in a list item or across lines, the text after it stays removed (#2637).
-> The text also stays removed after a `form` with hidden markup where formatting elements such as `<b>` or `<a>` are used, after a table part where several tables start, and inside an unclosed `template`.
-> In Markdown, `<script>` or `<noscript>` written as a link destination or in the title of a link definition is still read as a tag, so without an end tag the text after it is removed. The same holds for one in an unquoted attribute value or a name (`<a title=<script>>`).
+> The sanitizer reads no stylesheet, so not every browser-hidden shape is removed.
+> Where readings differ, text that one renderer would show is removed.
+> In Markdown, `<script>` or `<noscript>` in an unquoted attribute value or a name (`<a title=<script>>`) is read as a tag, so without an end tag the text after it is removed.
 
 ### NFR-SEC-003
 
@@ -294,9 +290,14 @@ The verdict comes from what a package manager would read: the manifest, project 
   - A cap reached (4096 directories, 512 projects, 64 listed directories), a listing gap or a symlinked directory is private.
   - The listing memo and its 64-directory cap count directories after lexical normalization, so different spellings of one directory count once (#2635). Where normalization changes the path, the written and the normalized directory must resolve to the same target: different targets, only one of them resolving, or a relative path are private.
 - MSBuild import hooks (`DirectoryPackagesPropsPath`, `DirectoryBuild*Path`, `CustomBefore*`, `CustomAfter*` and the SDK's `*TargetsPath` hooks) are imports of their value, from a project file, `Directory.Build.rsp` or the environment (#2626). NuGet `fallbackPackageFolders` make names private (#2627).
+- `MSBuild.rsp` and `Directory.Build.rsp` in a project's directory and above it, and `Directory.Solution.targets`, are judged.
+- The `<project>.*.props` and `.targets` files imported from the extensions directory are judged, in `obj/` and in the directories that `MSBuildProjectExtensionsPath`, `BaseIntermediateOutputPath`, `ArtifactsPath` or `UseArtifactsOutput` give; the `*.nuget.g.*` files restore generates are not. A directory that cannot be worked out, or one of these properties set from the environment or a response file, is private.
+- A user or repository `NuGet.Config` that exists but cannot be read leaves the routing undetermined.
 - Gradle subprojects named by a literal `include`, and their parents, are judged; a computed `include` or a `buildFileName` assignment is private (#2623).
 - A pip or uv constraint or requirement file named by an operator setting is judged by content. A URL, or a file that is not found, is private.
-- `MAVEN_OPTS` counts only for `maven.repo.central`, `MAVEN_ARGS` and `maven.config` only for their settings-file options, and `BUNDLE_GEMFILE` is ignored when the manifest is known.
+- Maven: `MAVEN_ARGS`, `MAVEN_CONFIG` and `.mvn/maven.config` are private when they name another settings file or POM (`-f`, `--file`), in any spelling Maven's parsers accept. Argument files, `MAVEN_BASEDIR`, and a system property moving where settings are read from (such as `user.home` or `maven.conf`) are private too, in those or in the JVM options (`MAVEN_OPTS`, `MAVEN_DEBUG_OPTS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `.mvn/jvm.config`). `mavenrc` scripts and the user's and project's Maven 4 property files are judged likewise. Another `maven.repo.central` is another Central.
+- Gradle: `gradle.user.home` or `user.home` set in `GRADLE_OPTS`, `JAVA_OPTS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` or `_JAVA_OPTIONS`, or an argument file there, is private.
+- `BUNDLE_GEMFILE` is ignored when the manifest is known.
 - A name-only call given `path` is judged by that manifest and the workspace root it inherits from (#2617).
 - A documentation source request takes only a name the routing check returned as public, so a skipped check does not compile there.
 

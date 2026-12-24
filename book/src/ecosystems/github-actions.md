@@ -45,6 +45,10 @@ disappearing:
 Local paths (`./...` and the self-repository form `$/...`), `docker://` references and empty values
 you are still typing stay silent.
 
+If a workflow's `uses:` line takes an `owner/repo` from another host or a local path, that
+`owner/repo` is not looked up on GitHub by the [MCP server](../mcp.md#private-names)'s
+`resolve_latest` and `library_docs`.
+
 ## Non-Semver Tag Handling (issue #550)
 
 When a GitHub Action repository has only tags that don't parse as full semantic versions — such as

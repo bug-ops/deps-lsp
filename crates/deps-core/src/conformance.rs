@@ -509,6 +509,15 @@ impl crate::Registry for AlwaysHasResultsRegistry {
     }
 }
 
+/// `text` as a query an unrestricted gate admits.
+#[cfg(feature = "lsp-responses")]
+async fn admitted(text: &str) -> crate::search_gate::PublicQuery {
+    crate::search_gate::SearchGate::unrestricted()
+        .admit(text)
+        .await
+        .expect("an unrestricted gate admits everything")
+}
+
 /// Asserts a package-name completion function rejects a too-short, empty, too-long, or
 /// credential-shaped prefix by returning no completions.
 ///
@@ -530,33 +539,37 @@ pub async fn assert_completion_guard<C>(complete: C)
 where
     C: for<'a> Fn(
         &'a dyn crate::Registry,
-        String,
+        crate::search_gate::PublicQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Vec<CompletionItem>> + Send + 'a>,
     >,
 {
     let registry = AlwaysHasResultsRegistry::new();
 
-    let results = complete(&registry, "s".to_string()).await;
+    let query = admitted("s").await;
+    let results = complete(&registry, query).await;
     assert!(
         results.is_empty(),
         "a 1-character prefix must return no completions"
     );
 
-    let results = complete(&registry, String::new()).await;
+    let query = admitted("").await;
+    let results = complete(&registry, query).await;
     assert!(
         results.is_empty(),
         "an empty prefix must return no completions"
     );
 
     let long_prefix = "a".repeat(201);
-    let results = complete(&registry, long_prefix).await;
+    let query = admitted(&long_prefix).await;
+    let results = complete(&registry, query).await;
     assert!(
         results.is_empty(),
         "a 201-character prefix must return no completions"
     );
 
-    let results = complete(&registry, "conformance-probe".to_string()).await;
+    let query = admitted("conformance-probe").await;
+    let results = complete(&registry, query).await;
     assert!(
         !results.is_empty(),
         "a valid-length prefix against a registry that always has a result must return it — \
@@ -566,11 +579,8 @@ where
 
     // #1206: a fresh registry, not the one reused above, so `search_was_called` below reflects only this call.
     let credential_registry = AlwaysHasResultsRegistry::new();
-    let results = complete(
-        &credential_registry,
-        "user:hunter2@registry.example".to_string(),
-    )
-    .await;
+    let query = admitted("user:hunter2@registry.example").await;
+    let results = complete(&credential_registry, query).await;
     assert!(
         results.is_empty(),
         "a credential-shaped prefix must return no completions (issue #1206)"
@@ -653,7 +663,12 @@ pub async fn assert_completion_source_gate(
     );
 
     parse_result
-        .generate_completions(position, content, crate::FreshnessSettings::default())
+        .generate_completions(
+            position,
+            content,
+            crate::FreshnessSettings::default(),
+            &crate::search_gate::SearchGate::unrestricted(),
+        )
         .await
 }
 
@@ -1986,16 +2001,16 @@ macro_rules! lockfile_conformance {
 /// # use tower_lsp_server::ls_types::{CompletionItem, Range};
 /// fn complete_fake<'a>(
 ///     registry: &'a dyn Registry,
-///     prefix: String,
+///     query: deps_core::search_gate::PublicQuery,
 /// ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<CompletionItem>> + Send + 'a>> {
 ///     Box::pin(async move {
-///         deps_core::completion::complete_package_names_generic(registry, &prefix, 20, Range::default()).await
+///         deps_core::completion::complete_package_names_generic(registry, &query, 20, Range::default()).await
 ///     })
 /// }
 ///
 /// deps_core::completion_guard_conformance! {
 ///     mod fake_completion_guard_conformance;
-///     complete: |registry: &dyn Registry, prefix: String| complete_fake(registry, prefix);
+///     complete: |registry: &dyn Registry, query| complete_fake(registry, query);
 /// }
 /// }
 /// ```

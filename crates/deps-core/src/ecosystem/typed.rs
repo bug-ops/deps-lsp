@@ -413,6 +413,8 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
     /// to the matching hook — [`Self::complete_package_name`], [`Self::complete_version`], or
     /// [`Self::complete_feature`].
     ///
+    /// A package name is searched for only once `gate` admits it.
+    ///
     /// The exhaustive `match` over [`crate::completion::CompletionContext`] lives here, in
     /// the crate that defines the enum, so `#[non_exhaustive]` does not apply and a new
     /// variant is a compile error in this one place instead of a silent no-op downstream
@@ -439,6 +441,7 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
         position: Position,
         content: &'a str,
         freshness: crate::FreshnessSettings,
+        gate: &'a crate::search_gate::SearchGate,
     ) -> BoxFuture<'a, Completions> {
         Box::pin(async move {
             self.prepare_completions();
@@ -446,10 +449,13 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
             // Exhaustive on purpose (#793): no wildcard arm, so a new
             // `CompletionContext` variant is a compile error right here.
             match crate::completion::detect_completion_context(&parsed, position, content) {
-                crate::completion::CompletionContext::PackageName { prefix, range } => self
-                    .complete_package_name(request, prefix, range)
-                    .await
-                    .with_origin(crate::completion::CompletionOrigin::PackageName),
+                crate::completion::CompletionContext::PackageName { prefix, range } => {
+                    match gate.admit(&prefix).await {
+                        Some(query) => self.complete_package_name(request, query, range).await,
+                        None => Completions::default(),
+                    }
+                    .with_origin(crate::completion::CompletionOrigin::PackageName)
+                }
                 crate::completion::CompletionContext::Version {
                     package_name,
                     prefix,
@@ -489,13 +495,13 @@ pub trait TypedEcosystem: EcosystemBase + Sized + 'static {
     fn complete_package_name<'a>(
         &'a self,
         _request: crate::completion::CompletionRequest<'a, Self::Parsed>,
-        prefix: String,
+        query: crate::search_gate::PublicQuery,
         range: tower_lsp_server::ls_types::Range,
     ) -> BoxFuture<'a, Completions> {
         Box::pin(async move {
             crate::completion::complete_package_names_generic(
                 self.registry().as_ref(),
-                &prefix,
+                &query,
                 crate::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 range,
             )

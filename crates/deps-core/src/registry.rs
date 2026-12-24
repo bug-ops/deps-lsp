@@ -694,6 +694,10 @@ impl dyn Registry + '_ {
     /// [`Registry::search_raw`] is still `pub`, so a caller holding a `&dyn Registry` can call
     /// it directly and skip this gate with one extra token — see that method's own doc.
     ///
+    /// `query` is a [`PublicQuery`](crate::search_gate::PublicQuery), which only a
+    /// [`SearchGate`](crate::search_gate::SearchGate) creates, so no typed text is searched for
+    /// without its manifest's routing having been asked.
+    ///
     /// Returns `Ok(vec![])` without calling [`Registry::search_raw`] at all when `query` is
     /// flagged by [`crate::redact::is_credential_or_query_bearing`] — a redacted value is
     /// not a useful search term, so the request is dropped rather than redacted-and-sent.
@@ -728,14 +732,18 @@ impl dyn Registry + '_ {
     /// # #[tokio::main]
     /// # async fn main() {
     /// let registry: &dyn Registry = &MyRegistry;
-    /// let results = registry
-    ///     .search("user:hunter2@registry.example", 10)
-    ///     .await
-    ///     .unwrap();
+    /// let gate = deps_core::search_gate::SearchGate::unrestricted();
+    /// let query = gate.admit("user:hunter2@registry.example").await.unwrap();
+    /// let results = registry.search(&query, 10).await.unwrap();
     /// assert!(results.is_empty());
     /// # }
     /// ```
-    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Box<dyn Metadata>>> {
+    pub async fn search(
+        &self,
+        query: &crate::search_gate::PublicQuery,
+        limit: usize,
+    ) -> Result<Vec<Box<dyn Metadata>>> {
+        let query = query.as_str();
         if crate::redact::is_credential_or_query_bearing(query) {
             crate::lsp_helpers::warn_rejected_value("credential_bearing", "registry search", query);
             return Ok(vec![]);
@@ -1933,15 +1941,20 @@ mod tests {
         }
     }
 
+    async fn admitted(query: &str) -> crate::search_gate::PublicQuery {
+        crate::search_gate::SearchGate::unrestricted()
+            .admit(query)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn dyn_registry_search_rejects_credential_bearing_query_before_calling_search_raw() {
         let probe = ProbeRegistry::new();
         let registry: &dyn Registry = &probe;
 
-        let results = registry
-            .search("user:hunter2@registry.example", 10)
-            .await
-            .unwrap();
+        let query = admitted("user:hunter2@registry.example").await;
+        let results = registry.search(&query, 10).await.unwrap();
 
         assert!(
             results.is_empty(),
@@ -1960,7 +1973,7 @@ mod tests {
         let probe = ProbeRegistry::new();
         let registry: &dyn Registry = &probe;
 
-        let results = registry.search("serde", 10).await.unwrap();
+        let results = registry.search(&admitted("serde").await, 10).await.unwrap();
 
         assert!(
             !results.is_empty(),

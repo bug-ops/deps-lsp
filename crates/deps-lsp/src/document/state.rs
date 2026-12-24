@@ -16,11 +16,13 @@ use deps_core::policy_config::{
     AtomicToggle, CachePersistence, GossipChecks, GradleRemoteScriptsSetting, NativeCooldownMode,
     OsvChecks, PolicyConfig, TyposquatChecks, UserProfileSources,
 };
+use deps_core::search_gate::SearchGate;
 use deps_core::{
     CachedVersionsMap, DependencyOutcomes, DepsDevClient, EcosystemId, EcosystemRegistry,
     GossipFindings, LicensePolicy, NormalizedName, ParseResult, ParsedManifest,
     ResolvedCandidatesMap, ResolvedVersionsMap, TyposquatSignal,
 };
+use deps_engine::routing::{ManifestText, SearchSettings};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -530,6 +532,44 @@ pub struct DocumentState {
     commit_seq: CommitSeq,
     /// The tier-3 license fetch still owed; see [`LicenseRefresh`].
     license_refresh: LicenseRefresh,
+    /// The newest state that parsed, while the current text does not.
+    last_parsed: Option<Arc<LastParsed>>,
+}
+
+/// The newest state of a document that parsed, kept while its current text does not: a search
+/// typed into a half-written manifest is judged by it.
+pub(crate) struct LastParsed {
+    content: String,
+    manifest: Arc<dyn ParsedManifest>,
+}
+
+/// `content` without line `line`, which is usually what keeps a manifest from parsing while it
+/// is typed; and, for a format that rejects the separator this leaves behind, also without the
+/// comma ending the line before it.
+fn without_line(content: &str, line: u32) -> Vec<String> {
+    let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let Some(line) = usize::try_from(line)
+        .ok()
+        .filter(|line| *line < lines.len())
+    else {
+        return Vec::new();
+    };
+    lines.remove(line);
+    let mut forms = vec![lines.concat()];
+    let before = lines
+        .iter()
+        .take(line)
+        .rposition(|text| !text.trim().is_empty());
+    if let Some(before) = before
+        && let Some(entry) = lines
+            .get(before)
+            .and_then(|text| text.trim_end().strip_suffix(','))
+    {
+        let rest = lines.iter().skip(before + 1).copied();
+        let kept = lines.iter().take(before).copied();
+        forms.push(kept.chain([entry, "\n"]).chain(rest).collect());
+    }
+    forms
 }
 
 /// [`DocumentState`]'s load lifecycle, carrying [`LoadingState::Loading`]'s start [`Instant`]
@@ -674,6 +714,7 @@ impl std::fmt::Debug for DocumentState {
             .field("open_epoch", &self.open_epoch)
             .field("commit_seq", &self.commit_seq)
             .field("license_refresh", &self.license_refresh)
+            .field("has_last_parsed", &self.last_parsed.is_some())
             .finish()
     }
 }
@@ -683,6 +724,27 @@ impl DocumentState {
     /// (an edit, not a reopen). The only way besides [`ServerState::update_document`] to set it.
     pub(super) const fn inherit_open_epoch(&mut self, previous: &Self) {
         self.open_epoch = previous.open_epoch;
+    }
+
+    /// Keeps the newest parsed state of `previous` on a replacement that did not parse.
+    pub(crate) fn inherit_last_parsed(&mut self, previous: &Self) {
+        if self.manifest().is_some() {
+            return;
+        }
+        self.last_parsed = previous
+            .manifest_arc()
+            .map(|manifest| {
+                Arc::new(LastParsed {
+                    content: previous.content.clone(),
+                    manifest,
+                })
+            })
+            .or_else(|| previous.last_parsed.clone());
+    }
+
+    /// The newest parsed state of a document whose current text does not parse.
+    pub(crate) fn last_parsed(&self) -> Option<Arc<LastParsed>> {
+        self.last_parsed.clone()
     }
 
     /// Carries the open's commit position and license obligation over from the state this one
@@ -733,6 +795,7 @@ impl DocumentState {
             open_epoch: OpenEpoch::UNSTAMPED,
             commit_seq: CommitSeq::default(),
             license_refresh: LicenseRefresh::Settled,
+            last_parsed: None,
         }
     }
 
@@ -1513,6 +1576,7 @@ pub struct ServerState {
     /// The client's workspace folders, fixed by `initialize`; they bound the lookups of
     /// content-aware manifest claims. Folders added later are not tracked.
     workspace_folders: OnceLock<Vec<std::path::PathBuf>>,
+    search_settings: SearchSettings,
     /// Open documents no ecosystem handled although a declaring file could make one claim them,
     /// oldest first (#2180), with the editor's latest text; at most [`MAX_UNROUTED_OPENS`]
     /// entries and [`MAX_UNROUTED_BYTES`] of text.
@@ -1707,6 +1771,17 @@ fn process_operator_routes() -> OperatorRoutes {
     OperatorRoutes::default()
 }
 
+/// The settings completion searches are judged by.
+#[cfg(not(test))]
+fn process_search_settings() -> SearchSettings {
+    SearchSettings::process(Arc::new(deps_core::net_policy::ProcessEnv))
+}
+
+#[cfg(test)]
+fn process_search_settings() -> SearchSettings {
+    SearchSettings::project_only()
+}
+
 impl ServerState {
     /// Creates a new server state with default configuration, reading the registry environment
     /// (private-registry allowlist, guarded-egress opt-in, system proxy) from the process once.
@@ -1718,6 +1793,7 @@ impl ServerState {
             deps_core::net_policy::RegistryEnvironment::read(&source),
             PersistenceTarget::from_config(CachePersistence::default(), &source),
             process_operator_routes(),
+            process_search_settings(),
         )
         .detach_user_cache_in_tests()
     }
@@ -1730,6 +1806,7 @@ impl ServerState {
             deps_core::net_policy::RegistryEnvironment::read(&source),
             PersistenceTarget::Memory,
             routes,
+            SearchSettings::project_only(),
         )
     }
 
@@ -1758,6 +1835,7 @@ impl ServerState {
             deps_core::net_policy::RegistryEnvironment::read(source),
             PersistenceTarget::from_config(CachePersistence::default(), source),
             OperatorRoutes::default(),
+            SearchSettings::project_only(),
         )
     }
 
@@ -1771,6 +1849,7 @@ impl ServerState {
         registry_environment: deps_core::net_policy::RegistryEnvironment,
         persistence: PersistenceTarget,
         operator_routes: OperatorRoutes,
+        search_settings: SearchSettings,
     ) -> Self {
         // `EcosystemRuntime::from_policy` (issue #1058 T009) replaces this constructor's own
         // hand-built `EcosystemRuntime::new(...)` call; `PolicyConfig::default()` reproduces
@@ -1832,6 +1911,7 @@ impl ServerState {
             ecosystem_registry,
             registry_policy,
             operator_routes,
+            search_settings,
             registry_environment,
             registries_effect: std::sync::Mutex::new(
                 deps_core::policy_config::WorkspaceRegistriesEffect::AsConfigured,
@@ -2119,6 +2199,83 @@ impl ServerState {
     /// Fixes the client's workspace folders; only the first call takes effect.
     pub(crate) fn set_workspace_folders(&self, folders: Vec<std::path::PathBuf>) {
         let _ = self.workspace_folders.set(folders);
+    }
+
+    /// The gate a package name typed on a line of the document at `uri` passes before a public
+    /// search. Only a file's routing can be judged, by its own project and the operator's
+    /// settings.
+    ///
+    /// A text that does not parse is also judged by the one that last did, and by itself
+    /// without the line being typed. With no state that parses, what the manifest takes from
+    /// elsewhere is unknown, so nothing is searched.
+    pub(crate) async fn search_gate(
+        &self,
+        uri: &Uri,
+        ecosystem: EcosystemId,
+        (content, line): (&str, u32),
+        manifest: Option<&dyn ParsedManifest>,
+        last_parsed: Option<Arc<LastParsed>>,
+    ) -> SearchGate {
+        let Some(path) = uri.to_file_path() else {
+            return SearchGate::closed();
+        };
+        let root = self
+            .workspace_folders
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|folder| path.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())
+            .cloned()
+            .or_else(|| path.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_default();
+        let repaired = without_line(content, line);
+        let mut reparsed: Vec<Option<Box<dyn ParsedManifest>>> = Vec::new();
+        if manifest.is_none()
+            && let Some(parser) = self.ecosystem_registry.get(ecosystem)
+            && let Some(domain_uri) = crate::lsp_types_interop::from_lsp_uri(uri)
+        {
+            for text in &repaired {
+                let parsed =
+                    deps_core::ecosystem::parse_manifest_blocking(&parser, text, &domain_uri).await;
+                reparsed.push(parsed.ok());
+            }
+        }
+        if manifest.is_none() && last_parsed.is_none() && reparsed.iter().all(Option::is_none) {
+            return SearchGate::closed();
+        }
+        reparsed.resize_with(repaired.len(), || None);
+
+        let dependencies = manifest.map(|manifest| manifest.dependencies());
+        let reparsed: Vec<_> = reparsed
+            .iter()
+            .map(|parsed| parsed.as_ref().map(|parsed| parsed.dependencies()))
+            .collect();
+        let last = last_parsed
+            .as_deref()
+            .map(|last| (&last.content, last.manifest.dependencies()));
+        let fallbacks: Vec<ManifestText<'_>> = repaired
+            .iter()
+            .zip(&reparsed)
+            .map(|(content, dependencies)| ManifestText {
+                content,
+                dependencies: dependencies.as_deref().unwrap_or_default(),
+            })
+            .chain(last.iter().map(|(content, dependencies)| ManifestText {
+                content,
+                dependencies,
+            }))
+            .collect();
+        self.search_settings.gate(
+            root,
+            ecosystem,
+            path.into_owned(),
+            ManifestText {
+                content,
+                dependencies: dependencies.as_deref().unwrap_or_default(),
+            },
+            &fallbacks,
+        )
     }
 
     /// The bound for content-aware claims on `path`: the innermost workspace folder containing

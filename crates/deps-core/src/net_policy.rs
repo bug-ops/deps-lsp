@@ -62,7 +62,7 @@ pub use allowlist::{
 #[cfg(any(test, feature = "test-util"))]
 pub use egress::MapEnv;
 pub use egress::{
-    EgressNotice, EnvSource, GuardedEgress, ProcessEnv, ProxyEndpoint, RegistryEnvironment,
+    EgressNotice, EnvSource, GuardedEgress, NoEnv, ProcessEnv, ProxyEndpoint, RegistryEnvironment,
     SystemProxy, WORKSPACE_REGISTRY_PROXY_ENV, normalize_host,
 };
 pub use trust::{DeclaredRegistry, OperatorRegistries, RegistryTrust, floor_block};

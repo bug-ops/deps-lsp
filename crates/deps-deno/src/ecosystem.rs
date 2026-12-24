@@ -633,7 +633,7 @@ mod tests {
         // test_complete_package_names_minimum_prefix (which only checked a 1-character prefix).
         deps_core::completion_guard_conformance! {
             mod deno_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -675,6 +675,7 @@ mod tests {
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 

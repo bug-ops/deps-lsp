@@ -345,6 +345,18 @@ for it at all — `validate_package_name` accepts non-GitHub URLs (mirroring
 a misleading "name must be a GitHub `owner/repo` identifier" error that implied
 the manifest itself was wrong.
 
+## Names Shared With Another Host
+
+A GitHub `owner/repo` can also name a repository on another host or in a local directory. When
+`Package.swift` fetches that `owner/repo` from somewhere other than GitHub, the name is not looked
+up on GitHub by package-name completion or by the
+[MCP server](../mcp.md#private-names)'s `resolve_latest` and `library_docs`.
+
+The same applies to every name when a `.package(url:)` argument is computed at run time, such as a
+variable or an interpolated string, because the server cannot tell where it points. A plain string
+literal is read as written. So is an argument whose text starts with a GitHub URL prefix such as
+`https://github.com/`, even when the rest is computed.
+
 ## Registry-Resolved GitHub Dependencies
 
 A dependency that SwiftPM resolves through a registry but whose source is a GitHub repository needs

@@ -35,7 +35,9 @@ pub(super) fn evidence(oracle: &RoutingOracle, project: &Project<'_>) -> Evidenc
         .chain(cargo_home.iter().flat_map(|dir| configs(dir)));
     let configured = check_files(config_paths, |config| configuration(config, project.name));
     let named = |content: &str| patches(content, project.name);
-    let manifests = config_ancestors(&project.dir).map(|dir| dir.join("Cargo.toml"));
+    let manifests = config_ancestors(&project.dir)
+        .map(|dir| dir.join("Cargo.toml"))
+        .filter(|path| !project.supersedes(path));
     Evidence::first(
         std::iter::once(configured)
             .chain(project.manifests.iter().map(|m| named(&m.content)))

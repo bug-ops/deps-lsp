@@ -258,6 +258,71 @@ impl UnreadDeclarations {
     }
 }
 
+/// Where a PDM source's `include_packages`/`exclude_packages` rule points.
+#[derive(Debug, Clone)]
+pub(crate) enum RuleTarget {
+    /// The public index.
+    Public,
+    /// The named source of this name.
+    Named(String),
+    /// No index to ask: a `find_links` page, or a source that cannot be bound to here.
+    FindLinks,
+}
+
+/// Which packages a PDM source serves.
+#[derive(Debug, Clone)]
+pub(crate) struct PackageRule {
+    include: Vec<String>,
+    exclude: Vec<String>,
+    target: RuleTarget,
+}
+
+impl PackageRule {
+    /// A rule over PDM's glob patterns, compared as normalized package names.
+    pub(crate) fn new<'a>(
+        include: impl IntoIterator<Item = &'a str>,
+        exclude: impl IntoIterator<Item = &'a str>,
+        target: RuleTarget,
+    ) -> Self {
+        let normalized = |pattern| crate::name::normalize(pattern);
+        Self {
+            include: include.into_iter().map(normalized).collect(),
+            exclude: exclude.into_iter().map(normalized).collect(),
+            target,
+        }
+    }
+
+    /// Whether `name` matches one of `patterns`. A pattern using more than `*` counts as
+    /// matching, which only ever keeps a name off the public index.
+    fn any_matches(patterns: &[String], name: &str) -> bool {
+        patterns.iter().any(|pattern| {
+            pattern.contains(['?', '[']) || deps_core::star_glob::matches(pattern, name)
+        })
+    }
+}
+
+/// Where one dependency is to be looked up, before the index chain is consulted.
+#[derive(Debug, Clone, Copy)]
+enum Origin<'a> {
+    /// The named source, or the index chain.
+    Index(Option<&'a str>),
+    /// Only the public index.
+    Public,
+    /// A place no index setting names.
+    Unnamed,
+}
+
+/// How one declared dependency is routed.
+pub(crate) struct PackageRoute<'a> {
+    pub(crate) source: DependencySource,
+    pub(crate) index_route: Option<PypiIndexRoute>,
+    pub(crate) declaration: IndexDeclaration,
+    /// The named source the route uses, for reporting an unusable one.
+    pub(crate) named: Option<&'a str>,
+    /// Whether an index of this configuration answers, so a blocked or rejected one matters.
+    pub(crate) uses_index: bool,
+}
+
 /// Resolved index configuration for one `requirements.txt`/`pyproject.toml` file.
 ///
 /// Built once per parse (two-pass for `requirements.txt` — see `parser::requirements`'s
@@ -289,6 +354,10 @@ pub struct PypiIndexConfig {
     named_sources: HashMap<String, Result<PypiIndexUrl, InvalidEntry>>,
     /// Declarations the chain does not hold: `--no-index`, `--find-links` and the like.
     other_declarations: IndexDeclaration,
+    /// `--no-index` or uv's `no-index`: no index answers unless a dependency is bound to one.
+    no_index: bool,
+    /// PDM's per-source package rules.
+    package_rules: Vec<PackageRule>,
 }
 
 fn all_public(hops: &[PypiIndexUrl]) -> bool {
@@ -391,6 +460,97 @@ impl PypiIndexConfig {
         self.other_declarations = IndexDeclaration::Declared;
     }
 
+    /// Records that the index chain is switched off.
+    pub(crate) const fn disable_index(&mut self) {
+        self.no_index = true;
+        self.declare_without_index();
+    }
+
+    /// Adds a PDM source's package rule.
+    pub(crate) fn add_package_rule(&mut self, rule: PackageRule) {
+        self.package_rules.push(rule);
+    }
+
+    /// The sources PDM asks for `name`: those whose `include_packages` match it, else all
+    /// that do not exclude it.
+    fn origin_of<'a>(&'a self, name: &str, binding: Option<&'a str>) -> Origin<'a> {
+        if binding.is_some() || self.package_rules.is_empty() {
+            return Origin::Index(binding);
+        }
+        let name = crate::name::normalize(name);
+        let included: Vec<&RuleTarget> = self
+            .package_rules
+            .iter()
+            .filter(|rule| {
+                PackageRule::any_matches(&rule.include, &name)
+                    && !PackageRule::any_matches(&rule.exclude, &name)
+            })
+            .map(|rule| &rule.target)
+            .collect();
+        match included.as_slice() {
+            [] => {
+                let off_public = self.package_rules.iter().any(|rule| {
+                    matches!(rule.target, RuleTarget::Public)
+                        && PackageRule::any_matches(&rule.exclude, &name)
+                });
+                if off_public {
+                    Origin::Unnamed
+                } else {
+                    Origin::Index(None)
+                }
+            }
+            [RuleTarget::Named(source)] => Origin::Index(Some(source)),
+            targets
+                if targets
+                    .iter()
+                    .all(|target| matches!(target, RuleTarget::Public)) =>
+            {
+                Origin::Public
+            }
+            _ => Origin::Unnamed,
+        }
+    }
+
+    /// Routes the dependency `name`, bound to the named source `binding` or to none: the
+    /// parsers' one entry point, so every manifest setting that keeps a name off the public
+    /// index applies to each of them.
+    pub(crate) fn route_package<'a>(
+        &'a self,
+        name: &str,
+        binding: Option<&'a str>,
+    ) -> PackageRoute<'a> {
+        let unresolved = |named| PackageRoute {
+            source: DependencySource::UnresolvedRepository,
+            index_route: None,
+            declaration: IndexDeclaration::Declared,
+            named,
+            uses_index: false,
+        };
+        match self.origin_of(name, binding) {
+            Origin::Unnamed => unresolved(None),
+            Origin::Public => PackageRoute {
+                source: DependencySource::Registry,
+                index_route: None,
+                declaration: IndexDeclaration::Declared,
+                named: None,
+                uses_index: false,
+            },
+            Origin::Index(named) => {
+                let (source, index_route) = self.resolve_for(named);
+                if self.no_index && (named.is_none() || source == DependencySource::Registry) {
+                    return unresolved(named);
+                }
+                PackageRoute {
+                    source,
+                    index_route,
+                    declaration: self.declaration_for(named),
+                    named,
+                    uses_index: true,
+                }
+            }
+        }
+    }
+
     /// Whether the manifest says where a dependency bound to `named_source`, or to none,
     /// comes from.
     pub(crate) fn declaration_for(&self, named_source: Option<&str>) -> IndexDeclaration {
@@ -403,6 +563,11 @@ impl PypiIndexConfig {
         } else {
             self.other_declarations
         }
+    }
+
+    /// Whether the manifest declares a named source called `name` (normalized).
+    pub(crate) fn declares_source(&self, name: &str) -> bool {
+        self.named_sources.contains_key(name)
     }
 
     /// FR-007/FR-013: registers a Poetry/uv named source, reachable via

@@ -256,14 +256,18 @@ impl PypiParser {
                     // Git/Path/Url-sourced one is untouched — those have no PyPI index
                     // routing concept.
                     if dep.source == PypiDependencySource::Registry {
-                        (dep.source, dep.index_route) = config.resolve_for(None);
-                        dep.index_declaration = config.declaration_for(None);
-                        if let Some(classification) = config.blocked_class_for(None) {
-                            blocked_registries.push(classification.into_occurrence(dep.name_range));
-                        } else if let Some(classification) = config.rejected_reason_for(None) {
-                            rejected_registries
-                                .push(classification.into_occurrence(dep.name_range));
+                        let route = config.route_package(dep.name.as_str(), None);
+                        if route.uses_index {
+                            if let Some(classification) = config.blocked_class_for(None) {
+                                blocked_registries
+                                    .push(classification.into_occurrence(dep.name_range));
+                            } else if let Some(classification) = config.rejected_reason_for(None) {
+                                rejected_registries
+                                    .push(classification.into_occurrence(dep.name_range));
+                            }
                         }
+                        (dep.source, dep.index_route) = (route.source, route.index_route);
+                        dep.index_declaration = route.declaration;
                     }
                     dependencies.extend(budget.admit(dep));
                 }
@@ -359,6 +363,9 @@ fn collect_index_config(
         if trimmed.split_whitespace().any(declares_index) {
             config.declare_without_index();
         }
+        if trimmed.split_whitespace().any(disables_index) {
+            config.disable_index();
+        }
 
         let option_name = first_token.split('=').next().unwrap_or(first_token);
         if !matches!(option_name, "--index-url" | "-i" | "--extra-index-url") {
@@ -377,6 +384,12 @@ fn collect_index_config(
     }
 
     config
+}
+
+/// Whether an option-line token is `--no-index`, quoted or abbreviated as pip accepts it.
+fn disables_index(token: &str) -> bool {
+    let token = token.trim_matches(['"', '\'']);
+    token.starts_with("--no-i") && "--no-index".starts_with(token)
 }
 
 /// Whether an option-line token may say where packages come from: anything not known to name
@@ -1519,6 +1532,25 @@ mod tests {
             result.dependencies[0].source,
             PypiDependencySource::Registry
         );
+    }
+
+    #[test]
+    fn test_no_index_keeps_dependencies_off_the_public_index() {
+        for option in [
+            "--no-index",
+            "--no-ind",
+            "--pre \"--no-index\"",
+            "--no-index --find-links ./wheels",
+            "--extra-index-url https://pypi.mycorp.example/simple\n--no-index",
+        ] {
+            let content = format!("{option}\nrequests==2.31.0\n");
+            let result = parse_with_policy(&content, &all_policy());
+            assert_eq!(
+                result.dependencies[0].source,
+                PypiDependencySource::UnresolvedRepository,
+                "{option}"
+            );
+        }
     }
 
     /// A direct URL/Git-sourced dependency is untouched by index routing — those have no

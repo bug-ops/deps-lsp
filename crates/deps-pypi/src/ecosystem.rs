@@ -189,8 +189,8 @@ impl PypiEcosystem {
     /// Applies the operator's settings to the dependencies that would ask pypi.org. Where they
     /// only replace the default index, a plain dependency moves to the operator's one; every
     /// other such dependency becomes unresolved (#2614, #2631). Plain means the manifest
-    /// declares nothing about it: a declared chain reaching pypi.org, pypi.org itself and
-    /// `--no-index` all stay where the manifest put them.
+    /// declares nothing about it: a declared chain reaching pypi.org and pypi.org itself stay
+    /// where the manifest put them, as does a name the manifest keeps off every index.
     fn apply_operator_routing(
         &self,
         result: &mut crate::parser::ParseResult,
@@ -206,18 +206,18 @@ impl PypiEcosystem {
             })
             .map(|chain| chain.key.as_str())
             .collect();
-        let reaches_public = |source: &DependencySource| match source {
+        let reaches_public = |dep: &crate::types::PypiDependency| match &dep.source {
             DependencySource::Registry => true,
             DependencySource::AlternateRegistry { index, .. } => {
                 public_chains.contains(index.as_str())
             }
+            // Left unresolved by the manifest itself: the operator's setting is still reported.
+            DependencySource::UnresolvedRepository => {
+                dep.index_declaration == IndexDeclaration::Declared
+            }
             _ => false,
         };
-        if !result
-            .dependencies
-            .iter()
-            .any(|dep| reaches_public(&dep.source))
-        {
+        if !result.dependencies.iter().any(reaches_public) {
             return;
         }
         let ecosystem = deps_core::EcosystemId::Pypi;
@@ -245,7 +245,7 @@ impl PypiEcosystem {
         };
         let mut unresolved = false;
         for dependency in &mut result.dependencies {
-            if !reaches_public(&dependency.source) {
+            if !reaches_public(dependency) {
                 continue;
             }
             match (
@@ -315,14 +315,18 @@ impl PypiEcosystem {
     }
 
     #[cfg(feature = "lsp-responses")]
-    async fn complete_package_names(&self, prefix: &str, range: Range) -> Vec<CompletionItem> {
+    async fn complete_package_names(
+        &self,
+        query: &deps_core::search_gate::PublicQuery,
+        range: Range,
+    ) -> Vec<CompletionItem> {
         // #419 S2 / #1289: `filter_text` rewriting for PyPI's PEP 503 normalized search is
         // now handled generically by `complete_package_names_generic` via
         // `Registry::search_normalizes_query` (see `PypiRegistry`'s override) and
         // `deps_core::completion::apply_raw_prefix_filter_text` — no PyPI-local step needed.
         deps_core::completion::complete_package_names_generic(
             self.registry.as_ref(),
-            prefix,
+            query,
             deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
             range,
         )
@@ -544,12 +548,11 @@ impl TypedEcosystem for PypiEcosystem {
     fn complete_package_name<'a>(
         &'a self,
         _request: deps_core::completion::CompletionRequest<'a, crate::parser::ParseResult>,
-        prefix: String,
+        query: deps_core::search_gate::PublicQuery,
         range: Range,
     ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
         Box::pin(async move {
-            Completions::new(self.complete_package_names(&prefix, range).await)
-                .with_incomplete(true)
+            Completions::new(self.complete_package_names(&query, range).await).with_incomplete(true)
         })
     }
 
@@ -2290,7 +2293,7 @@ dependencies = []
         // test_complete_package_names_minimum_prefix/test_complete_package_names_max_length.
         deps_core::completion_guard_conformance! {
             mod pypi_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<tower_lsp_server::ls_types::CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -2694,6 +2697,7 @@ dependencies = []
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -2702,6 +2706,15 @@ dependencies = []
                 "PackageName context must report is_incomplete: true, even with zero \
              items on a cold-start index"
             );
+        }
+
+        async fn search_names(
+            ecosystem: &PypiEcosystem,
+            typed: &str,
+            range: Range,
+        ) -> Vec<CompletionItem> {
+            let query = deps_core::test_util::public_query(typed).await;
+            ecosystem.complete_package_names(&query, range).await
         }
 
         /// Builds a `PypiEcosystem` whose registry's search index is pointed at a
@@ -2759,19 +2772,15 @@ dependencies = []
             let index_url = format!("{}/simple/", server.url());
             let ecosystem = ecosystem_with_index_url(cache, index_url);
 
-            let cold_start = ecosystem
-                .complete_package_names("reque", Range::default())
-                .await;
+            let cold_start = search_names(&ecosystem, "reque", Range::default()).await;
             assert!(
                 cold_start.is_empty(),
                 "cold start must not block on the download"
             );
 
-            let results = poll_until_nonempty(
-                || ecosystem.complete_package_names("reque", Range::default()),
-                100,
-            )
-            .await;
+            let results =
+                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default()), 100)
+                    .await;
             mock.assert_async().await;
             assert!(!results.is_empty());
             assert!(results.iter().any(|r| r.label == "requests"));
@@ -2798,7 +2807,7 @@ dependencies = []
             let ecosystem = ecosystem_with_index_url(cache, index_url);
 
             let results = poll_until_nonempty(
-                || ecosystem.complete_package_names("zope.int", Range::default()),
+                || search_names(&ecosystem, "zope.int", Range::default()),
                 100,
             )
             .await;
@@ -2866,6 +2875,7 @@ dependencies = []
                             version_position,
                             content,
                             deps_core::FreshnessSettings::default(),
+                            &deps_core::search_gate::SearchGate::unrestricted(),
                         )
                         .await,
                 );
@@ -2879,11 +2889,9 @@ dependencies = []
             );
 
             // Give the (single-flight) background build a chance to finish.
-            let ready = poll_until_nonempty(
-                || ecosystem.complete_package_names("reque", Range::default()),
-                100,
-            )
-            .await;
+            let ready =
+                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default()), 100)
+                    .await;
             assert!(
                 ready.iter().any(|r| r.label == "requests"),
                 "index should be ready and contain requests after warming"
@@ -3371,16 +3379,14 @@ dependencies = []
             let index_url = format!("{}/simple/", server.url());
             let ecosystem = ecosystem_with_index_url(cache, index_url);
 
-            let cold_start = ecosystem
-                .complete_package_names("scikit-le", Range::default())
-                .await;
+            let cold_start = search_names(&ecosystem, "scikit-le", Range::default()).await;
             assert!(
                 cold_start.is_empty(),
                 "cold start must not block on the index download"
             );
 
             let results = poll_until_nonempty(
-                || ecosystem.complete_package_names("scikit-le", Range::default()),
+                || search_names(&ecosystem, "scikit-le", Range::default()),
                 100,
             )
             .await;
@@ -3529,6 +3535,7 @@ name = "test"
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -3574,6 +3581,7 @@ dependencies = ["requests"]
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert!(
@@ -3589,6 +3597,7 @@ dependencies = ["requests"]
                             position,
                             content,
                             deps_core::FreshnessSettings::default(),
+                            &deps_core::search_gate::SearchGate::unrestricted(),
                         )
                         .await
                         .items
@@ -3637,6 +3646,7 @@ dependencies = ["requests"]
                     position,
                     &content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 

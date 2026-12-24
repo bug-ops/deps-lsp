@@ -2843,6 +2843,7 @@ mod tests {
         let eco = OriginMockEcosystem;
         let freshness = crate::FreshnessSettings::default();
         let _: &dyn crate::lsp_helpers::EcosystemFormatter = eco.own_formatter();
+        let gate = crate::search_gate::SearchGate::unrestricted();
 
         for (position, expected) in [
             (Position::new(0, 2), CompletionOrigin::PackageName),
@@ -2850,8 +2851,9 @@ mod tests {
             (Position::new(2, 3), CompletionOrigin::Feature),
             (Position::new(3, 0), CompletionOrigin::Unresolved),
         ] {
+            let view = ParsedView::new(&parse_result);
             let result = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(view, position, content, freshness, &gate)
                 .await;
             assert_eq!(
                 result.origin, expected,

@@ -4130,6 +4130,7 @@ mod tests {
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -4200,7 +4201,13 @@ mod tests {
             )
             .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, content, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
             assert_eq!(
@@ -4267,6 +4274,7 @@ mod tests {
                     deps_core::position::Position::new(line, sha_end).into(),
                     &content,
                     freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert!(!allowed.items.is_empty());
@@ -4280,6 +4288,7 @@ mod tests {
                         deps_core::position::Position::new(line, character).into(),
                         &content,
                         freshness,
+                        &deps_core::search_gate::SearchGate::unrestricted(),
                     )
                     .await;
                 assert_eq!(
@@ -4361,6 +4370,7 @@ mod tests {
                     version_range.end.into(),
                     &content,
                     freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert!(!result.items.is_empty());

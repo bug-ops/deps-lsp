@@ -261,6 +261,23 @@ impl NpmConfig {
         route
     }
 
+    /// Whether a scope beginning with `partial` (with its `@`) has a registry of its own, so a
+    /// partly typed scope may belong to it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_npm::config::NpmConfig;
+    ///
+    /// assert!(!NpmConfig::default().routes_scope_starting("@acm"));
+    /// ```
+    #[must_use]
+    pub fn routes_scope_starting(&self, partial: &str) -> bool {
+        self.scoped_registries
+            .keys()
+            .any(|scope| scope.starts_with(partial))
+    }
+
     /// Whether a file or variable that could declare a route was there but could not be read, so
     /// [`Self::resolve_source_for`] never answers the public registry.
     ///

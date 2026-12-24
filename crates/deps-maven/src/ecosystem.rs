@@ -68,6 +68,7 @@ impl MavenEcosystem {
     #[cfg(feature = "lsp-responses")]
     async fn complete_package_names_for_field(
         &self,
+        gate: &deps_core::search_gate::SearchGate,
         prefix: &str,
         field: MavenNameField,
         replace_range: LspRange,
@@ -83,9 +84,15 @@ impl MavenEcosystem {
             return rejected;
         }
 
+        let Some(query) = gate.admit(prefix).await else {
+            return vec![];
+        };
         let results = match self
             .registry
-            .search(prefix, deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT)
+            .search(
+                query.as_str(),
+                deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
+            )
             .await
         {
             Ok(r) => r,
@@ -432,6 +439,7 @@ impl TypedEcosystem for MavenEcosystem {
         position: Position,
         content: &'a str,
         freshness: deps_core::FreshnessSettings,
+        gate: &'a deps_core::search_gate::SearchGate,
     ) -> deps_core::ecosystem::BoxFuture<'a, Completions> {
         Box::pin(async move {
             let parse_result: &dyn ParseResultTrait = &parsed;
@@ -469,6 +477,7 @@ impl TypedEcosystem for MavenEcosystem {
                 MavenXmlContext::ArtifactId => {
                     let items = self
                         .complete_package_names_for_field(
+                            gate,
                             value,
                             MavenNameField::ArtifactId,
                             value_range,
@@ -479,6 +488,7 @@ impl TypedEcosystem for MavenEcosystem {
                 MavenXmlContext::GroupId => {
                     let items = self
                         .complete_package_names_for_field(
+                            gate,
                             value,
                             MavenNameField::GroupId,
                             value_range,
@@ -836,7 +846,7 @@ mod tests {
         // widening that field to `Arc<dyn Registry>`, out of scope for this test-only change.
         deps_core::completion_guard_conformance! {
             mod maven_completion_guard_conformance;
-            complete: |registry: &dyn deps_core::Registry, prefix: String| -> std::pin::Pin<
+            complete: |registry: &dyn deps_core::Registry, prefix: deps_core::search_gate::PublicQuery| -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Vec<CompletionItem>> + Send + '_>,
             > {
                 Box::pin(async move {
@@ -863,6 +873,7 @@ mod tests {
 
             let items = eco
                 .complete_package_names_for_field(
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                     prefix,
                     MavenNameField::ArtifactId,
                     tower_lsp_server::ls_types::Range::default(),
@@ -1672,14 +1683,24 @@ mod tests {
             let eco = MavenEcosystem::new(cache);
             let range = LspRange::default();
             assert!(
-                eco.complete_package_names_for_field("a", MavenNameField::ArtifactId, range)
-                    .await
-                    .is_empty()
+                eco.complete_package_names_for_field(
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                    "a",
+                    MavenNameField::ArtifactId,
+                    range
+                )
+                .await
+                .is_empty()
             );
             assert!(
-                eco.complete_package_names_for_field("", MavenNameField::GroupId, range)
-                    .await
-                    .is_empty()
+                eco.complete_package_names_for_field(
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                    "",
+                    MavenNameField::GroupId,
+                    range
+                )
+                .await
+                .is_empty()
             );
         }
 
@@ -2047,6 +2068,7 @@ mod tests {
                     Position::new(1, 13),
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -2080,6 +2102,7 @@ mod tests {
                     Position::new(1, 8),
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());
@@ -2114,6 +2137,7 @@ mod tests {
                     Position::new(1, 15),
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -2148,6 +2172,7 @@ mod tests {
                     Position::new(1, 12),
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(
@@ -2204,7 +2229,13 @@ mod tests {
             );
 
             let result = eco
-                .completions(ParsedView::new(&parse_result), position, xml, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    xml,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(
                 result,
@@ -2250,7 +2281,13 @@ mod tests {
             )
             .await;
             let via_dispatch = eco
-                .completions(ParsedView::new(&parse_result), position, xml, freshness)
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    xml,
+                    freshness,
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
                 .await;
             assert_eq!(via_dispatch.items, direct);
         }
@@ -2430,6 +2467,7 @@ mod tests {
                     position,
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert!(result.items.is_empty());
@@ -2489,6 +2527,7 @@ mod tests {
                     position,
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -2580,6 +2619,7 @@ mod tests {
                     position,
                     xml,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
             assert_eq!(result, Completions::default());

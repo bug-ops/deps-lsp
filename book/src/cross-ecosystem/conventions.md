@@ -50,6 +50,23 @@ is still being processed, the server waits up to 200 ms for it. If the edit is n
 or the file changes while the items are being built, it returns an empty list marked incomplete,
 so your editor asks again as you keep typing.
 
+## Package-Name Completion
+
+While you type a new dependency name, the server searches the public registry only when your project
+and your settings leave that name there. You get no suggestions when:
+
+- the typed text starts the name of a dependency the manifest takes from somewhere else, such as a
+  path, a git repository or a private registry;
+- a registry, mirror or routing setting sends the typed name, or a name in the manifest that starts
+  with it, somewhere else;
+- more than 256 names in the manifest start with the typed text;
+- the document is not a local file.
+
+A manifest is often unreadable while you type into it. The server then judges by the last version
+that parsed, and offers nothing if that one cannot answer for your current text.
+
+No suggestions therefore does not mean that no such package exists. Type the full name instead.
+
 ## Hover, Diagnostic & Code Lens Text Conventions
 
 Hover content is Markdown, built from the same handful of building blocks across

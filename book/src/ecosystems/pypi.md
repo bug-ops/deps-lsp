@@ -218,6 +218,31 @@ public PyPI index is treated as plain PyPI and is scanned.
 chain. Such a dependency is reported like any other index route: the vulnerability-skip note
 appears and `--fail-on unchecked` fails the run.
 
+### Dependencies That Are Not Looked Up
+
+Some settings say a package does not come from an index. Such a dependency gets no version list and
+no advisories, from public PyPI or from a declared index:
+
+- **`no-index`**: `--no-index` in a requirements file, or `no-index = true` under `[tool.uv]` or
+  `[tool.uv.pip]`. A dependency bound to a named non-public index is still looked up there.
+- **PDM package rules**: a package that the public source lists in `exclude_packages`, with no
+  other source claiming it in `include_packages`, or one claimed by a `find_links` source. The
+  `include_packages` and `exclude_packages` of a `[[tool.pdm.source]]` entry apply also when the
+  entry has no `url` in the project because PDM's configuration supplies it.
+- **`[tool.uv.sources]` without a single index**: `git`, `url`, `path` and `workspace` entries, and
+  entries that name several indexes or mix kinds. A list whose entries all name the same declared
+  index binds the dependency to it.
+
+```toml
+[project]
+dependencies = ["requests>=2.31", "internal-lib"]
+
+[tool.uv.sources]
+internal-lib = { git = "https://git.example.com/team/internal-lib" }
+```
+
+Here `requests` is checked and `internal-lib` is not looked up.
+
 **Poetry named sources**: a dependency declaring `source = "<name>"` (Poetry) or a
 `[tool.uv.sources] <dep> = { index = "<name>" }` binding (uv) resolves directly
 against that one named source, with no fallback to any other index — a deliberate,
@@ -335,9 +360,9 @@ whether the file declares an explicit `--index-url` primary:
   base.txt` does not inherit the includer's index declarations, and vice versa.
   Included files are read only to decide whether
   [your own package index](#your-own-package-index) applies.
-- A `[tool.uv.sources]` binding is only recognized for the `index = "<name>"`
-  shape — `git =`, `path =`, and `workspace = true` bindings are a distinct
-  concept (dependency provenance, not registry routing) and are not read.
+- Git, URL, path and workspace entries of `[tool.uv.sources]` are not read for their repository,
+  revision or path; the dependency is only
+  [left unchecked](#dependencies-that-are-not-looked-up).
 - **Cosmetic limitation**: a plain dependency in an extras-only file is classified
   as resolved via the alternate-index chain at parse time, before the winning hop
   is actually known — if it ends up resolving via the implicit `pypi.org`
@@ -485,6 +510,9 @@ no popularity ranking) — the same approach PyCharm's PyPI completion uses, sin
 removed its XML-RPC search API and offers no first-party ranked search. The index is
 built lazily (on the first completion request in a Python manifest) and once per
 process, not refreshed on a timer.
+
+Nothing is suggested when your project or settings send the typed name elsewhere; see
+[Package-Name Completion](../cross-ecosystem/conventions.md#package-name-completion).
 
 Two behaviors worth knowing:
 - **Completions insert the PEP 503 normalized spelling**, not the project's display

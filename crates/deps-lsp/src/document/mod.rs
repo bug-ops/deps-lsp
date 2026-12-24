@@ -73,4 +73,6 @@ pub use state::{
     ColdStartLimiter, DocumentState, LSP_DISPATCH_CONCURRENCY, LoadingState, PackageSignals,
     ParseFailure, ServerState,
 };
-pub(crate) use state::{PendingChange, PlannedRevision, ReceivedVersion};
+pub(crate) use state::{
+    DocumentRevision, LastParsed, PendingChange, PlannedRevision, ReceivedVersion,
+};

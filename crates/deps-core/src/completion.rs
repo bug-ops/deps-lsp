@@ -1652,10 +1652,11 @@ pub const PACKAGE_NAME_COMPLETION_LIMIT: usize = 20;
 /// completion builder's convention (`create_package_completion_item` in `deps-lsp`).
 pub async fn complete_package_names_generic(
     registry: &dyn crate::Registry,
-    prefix: &str,
+    query: &crate::search_gate::PublicQuery,
     limit: usize,
     insert_range: Range,
 ) -> Vec<CompletionItem> {
+    let prefix = query.as_str();
     if !is_valid_completion_prefix_len(prefix) {
         return vec![];
     }
@@ -1665,7 +1666,7 @@ pub async fn complete_package_names_generic(
         return rejected;
     }
 
-    let results = match registry.search(prefix, limit).await {
+    let results = match registry.search(query, limit).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(
@@ -2336,7 +2337,13 @@ mod tests {
             },
         };
 
-        let items = complete_package_names_generic(&registry, "ser", 5, insert_range).await;
+        let items = complete_package_names_generic(
+            &registry,
+            &crate::test_util::public_query("ser").await,
+            5,
+            insert_range,
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_ne!(insert_range, Range::default());
@@ -2361,7 +2368,13 @@ mod tests {
             }],
         };
 
-        let items = complete_package_names_generic(&registry, "s", 5, Range::default()).await;
+        let items = complete_package_names_generic(
+            &registry,
+            &crate::test_util::public_query("s").await,
+            5,
+            Range::default(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2388,7 +2401,13 @@ mod tests {
             ],
         };
 
-        let items = complete_package_names_generic(&registry, "gua", 5, Range::default()).await;
+        let items = complete_package_names_generic(
+            &registry,
+            &crate::test_util::public_query("gua").await,
+            5,
+            Range::default(),
+        )
+        .await;
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "serde");
@@ -2513,7 +2532,13 @@ mod tests {
             }],
         };
 
-        let items = complete_package_names_generic(&registry, "日", 5, Range::default()).await;
+        let items = complete_package_names_generic(
+            &registry,
+            &crate::test_util::public_query("日").await,
+            5,
+            Range::default(),
+        )
+        .await;
         assert!(items.is_empty());
     }
 
@@ -2530,7 +2555,13 @@ mod tests {
             }],
         };
 
-        let items = complete_package_names_generic(&registry, "日本", 5, Range::default()).await;
+        let items = complete_package_names_generic(
+            &registry,
+            &crate::test_util::public_query("日本").await,
+            5,
+            Range::default(),
+        )
+        .await;
         assert_eq!(items.len(), 1);
     }
 

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `OperatorRoute` gains `Index`, and `OperatorRoutes::apply_reaching_public` is removed (#2631, #2647)
 - **deps-core**: `RequirementGate` gains the method `recognise_requirement` (#2506, #2647)
 - **all ecosystems**: requirement text the ecosystem does not recognise is unresolved instead of outdated (#2643, #2661)
+- **deps-core**: `Registry::search` and `complete_package_names_generic` take `&PublicQuery`, `completions`/`generate_completions` take `&SearchGate`, and `complete_package_name` and the `assert_completion_guard` closure take `PublicQuery`
 
 ### Added
 - **deps-cli, deps-lsp**: PyPI packages are checked against the single index the operator configured (`PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, user `pip.conf`) (#2631, #2647)
@@ -46,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
+- **deps-lsp**: package-name completion offers nothing when routing keeps the name off the public registry or no state of the manifest can be read
+- **swift, pre-commit, github-actions**: a name the project takes from another git host, a local path or (Swift) a computed URL is no longer looked up on GitHub
+- **pypi**: dependencies under `no-index`, excluded from PyPI by PDM package rules, or with a non-index `[tool.uv.sources]` entry get no versions or advisories
+- **deps-mcp**: `library_docs` treats an inherited dependency as private when the workspace root declares it private
+- **nuget, maven, gradle**: routing reads more restore and launcher inputs and leaves packages unchecked when a configuration cannot be read
+- **deps-mcp**: `library_docs` reads READMEs with a CommonMark parser and an HTML tree builder, removes hidden content more reliably, and returns a document too costly to parse as empty
 - **deps-mcp**: MSBuild import directories written in different ways count once toward the listing cap (#2635, #2647)
 - **deps-mcp, deps-cli**: in-process tests no longer read the machine's own package manager configuration (#2632, #2647)
 - **deps-go, deps-mcp**: Go modules that are private, or whose routing cannot be determined, are no longer sent to the public proxy (#2599, #2609)

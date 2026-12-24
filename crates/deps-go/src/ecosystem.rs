@@ -899,7 +899,7 @@ require github.com/gin-gonic/gin v1.9.1
 
             let results = deps_core::completion::complete_package_names_generic(
                 ecosystem.registry.as_ref(),
-                "github",
+                &deps_core::test_util::public_query("github").await,
                 deps_core::completion::PACKAGE_NAME_COMPLETION_LIMIT,
                 tower_lsp_server::ls_types::Range::default(),
             )
@@ -1299,6 +1299,7 @@ require github.com/
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -1326,6 +1327,7 @@ go 1.21
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
@@ -1374,6 +1376,7 @@ go 1.21
                     position,
                     content,
                     deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
                 )
                 .await;
 
