@@ -60,6 +60,8 @@ fn searched(case: &Case, rerouted: bool) -> Vec<String> {
     let home_value = home.to_string_lossy().into_owned();
     let mut envs = vec![
         ("HOME", home_value.as_str()),
+        // The home directory on Windows.
+        ("USERPROFILE", home_value.as_str()),
         ("HTTPS_PROXY", proxy.as_str()),
         ("NO_PROXY", "127.0.0.1"),
         ("GRADLE_USER_HOME", ""),

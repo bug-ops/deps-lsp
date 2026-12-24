@@ -93,6 +93,12 @@ async fn test_security_update_unknown_property_stays_not_literal() {
 #[tokio::test]
 async fn test_check_clear_drops_the_user_profile_credential_of_a_cleared_source() {
     let source = "<add key=\"corp\" value=\"https://feed-a.example.com/v3/index.json\" />";
+    // NuGet keeps the user-level file under `%APPDATA%` on Windows, under the home elsewhere.
+    let user_config = if cfg!(windows) {
+        "home/AppData/NuGet/NuGet.Config"
+    } else {
+        "home/.nuget/NuGet/NuGet.Config"
+    };
     for (clear, expected) in [("", true), ("<clear />", false)] {
         let mut server = mockito::Server::new_async().await;
         let authorized = server
@@ -105,7 +111,7 @@ async fn test_check_clear_drops_the_user_profile_credential_of_a_cleared_source(
         let sandbox = Sandbox::new();
         sandbox
             .write(
-                "home/.nuget/NuGet/NuGet.Config",
+                user_config,
                 &format!(
                     "<configuration><packageSources>{source}{clear}</packageSources>\
                      <packageSourceCredentials><corp><add key=\"Username\" value=\"u\" />\
