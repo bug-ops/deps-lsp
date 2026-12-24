@@ -52,9 +52,12 @@ pub const MAX_CACHED_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// ```
 /// use deps_core::FileStamp;
 ///
-/// let dir = std::env::temp_dir();
-/// assert!(FileStamp::of_path(&dir.join("deps-core-no-such-file")).is_none());
-/// assert_eq!(FileStamp::of_path(&dir), FileStamp::of_path(&dir));
+/// let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+/// assert!(FileStamp::of_path(&file.with_file_name("no-such-file")).is_none());
+///
+/// let stamp = FileStamp::of_path(&file);
+/// assert!(stamp.is_some());
+/// assert_eq!(FileStamp::of_path(&file), stamp);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
