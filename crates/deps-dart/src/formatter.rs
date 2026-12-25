@@ -1,18 +1,20 @@
 //! Version formatting for Dart ecosystem.
 
 use crate::types::DartDependency;
-use crate::version::{version_matches_constraint, version_matches_normalized_constraint};
+use crate::version::{
+    normalize_constraint, version_matches_constraint, version_matches_normalized_constraint,
+};
 use deps_core::ConcreteVersion;
 use deps_core::EcosystemId;
 use deps_core::InvalidPackageName;
 use deps_core::PackageName;
 use deps_core::lsp_helpers::{
-    BoundedVersionReq, BuildMetadataPolicy, CandidateSet, DependencyFormatter, DiagnosticMessages,
-    DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering, RecognisedRequirement,
-    RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy, VersionGrammar,
-    bare_meaning, format_version_replacing_by_shape, grammar_candidates, grammar_matcher,
+    BoundedVersionReq, BuildMetadataPolicy, CandidateSet, CaretBound, DependencyFormatter,
+    DiagnosticMessages, DiagnosticPolicy, OsvNaming, PackageNaming, PackageRendering,
+    RecognisedRequirement, RequirementMatcher, RequirementResolution, RewriteTarget, SourcePolicy,
+    VersionGrammar, bare_meaning, format_version_replacing_by_shape, grammar_candidates,
+    grammar_matcher,
 };
-use deps_core::normalize_operator_spacing;
 
 /// Whether `name` is a valid Dart identifier: pub.dev requires every package name to be one,
 /// per <https://dart.dev/tools/pub/pubspec#name> — ASCII letters/digits/`_` only, starting
@@ -26,7 +28,7 @@ fn is_valid_dart_identifier(name: &str) -> bool {
 }
 
 /// Dart's version grammar: pub.dev constraints. The compiled requirement is already run through
-/// [`normalize_operator_spacing`] so per-candidate matching never re-normalizes or allocates.
+/// `normalize_constraint` so per-candidate matching never re-normalizes or allocates.
 /// `version_matches_normalized_constraint` is a hand-rolled comparator with no external parser to
 /// fail on, so every candidate is decidable.
 #[derive(Clone, Copy)]
@@ -48,7 +50,7 @@ impl VersionGrammar for PubDevGrammar {
         if DartFormatter.bounded_requirement_is_unresolved(requirement) {
             return None;
         }
-        Some(normalize_operator_spacing(requirement.as_str().trim()).into_owned())
+        Some(normalize_constraint(requirement.as_str()).into_owned())
     }
 
     fn satisfies(&self, compiled: &String, version: &ConcreteVersion) -> bool {
@@ -169,6 +171,11 @@ impl RequirementResolution for DartFormatter {
         deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
     }
 
+    /// pub bounds a caret at the next breaking version: `^0.0.3` is `<0.1.0`.
+    fn caret_bound(&self) -> CaretBound {
+        CaretBound::NextBreaking
+    }
+
     /// pub orders `+N` build revisions as distinct releases (#1687).
     fn build_metadata_policy(&self) -> BuildMetadataPolicy {
         BuildMetadataPolicy::Significant
@@ -184,7 +191,7 @@ impl RequirementResolution for DartFormatter {
 
     /// Compiles `requirement` into a `PubDevGrammar` requirement using the same comparator as
     /// `version_satisfies_requirement` — Dart constraints have no separate "loose" vs.
-    /// "precise" form to distinguish. Spaced-operator normalization runs once here, not
+    /// "precise" form to distinguish. Constraint normalization runs once here, not
     /// per candidate version.
     ///
     /// #1374 hardening: an unresolved placeholder (see
@@ -371,6 +378,36 @@ mod tests {
                 f.version_satisfies_bounded_requirement(&ConcreteVersion::new(candidate), bounded),
                 expected,
                 "{constraint} vs {candidate} (uncompiled)"
+            );
+        }
+    }
+
+    /// #2698: pub bounds a caret at the next breaking version, so `^0.0.3` is `<0.1.0`.
+    /// #2709: a spaced caret gets the same verdict as a joined one.
+    #[test]
+    fn test_caret_up_to_date_follows_pub_next_breaking() {
+        let f = DartFormatter;
+        for (requirement, latest, expected) in [
+            ("^0.0.3", "0.0.9", true),
+            ("^0.0.3", "0.0.2", true),
+            ("^0.0.3", "0.1.0", false),
+            ("^0.0.0", "0.0.9", true),
+            ("^0.1.2", "0.2.0", false),
+            ("^1.0.0", "1.5.0", true),
+            ("^1.0.0", "2.0.0", false),
+            ("^0.0.3 <0.1.0", "0.0.9", true),
+            ("^ 1.0.0", "1.0.0", true),
+            ("^ 1.5.0", "1.4.9", true),
+            ("^ 1.0.0", "2.0.0", false),
+            ("^ 0.0.3", "0.0.9", true),
+        ] {
+            assert_eq!(
+                f.is_requirement_up_to_date(
+                    &VersionReq::new(requirement),
+                    &ConcreteVersion::new(latest)
+                ),
+                expected,
+                "{requirement} vs latest {latest}"
             );
         }
     }

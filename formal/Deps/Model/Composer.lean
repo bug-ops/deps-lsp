@@ -44,6 +44,8 @@ structure Key where
   parts : List Nat
   /-- The stability of the qualifier; no qualifier is `stable`. -/
   stability : Stability
+  /-- A `patch`, `pl` or `p` qualifier, which sorts above the plain release. -/
+  patch : Bool
   /-- The digit runs of the qualifier. -/
   numeric : List Nat
   deriving DecidableEq, Repr
@@ -51,7 +53,8 @@ structure Key where
 /-- The order of two keys. -/
 def cmpKey (a b : Key) : Ordering :=
   (padCmp compare 0 a.parts b.parts).then <|
-    (compare a.stability.rank b.stability.rank).then (lexCmp compare a.numeric b.numeric)
+    (compare a.stability.rank b.stability.rank).then <|
+      (compare a.patch.toNat b.patch.toNat).then (lexCmp compare a.numeric b.numeric)
 
 /-- `StabilityFloor::from_str`. -/
 def parseStability (word : Str) : Option Stability :=
@@ -70,6 +73,11 @@ def qualifierStability (word : Str) : Stability :=
   else if lower == ['b'] then .beta
   else (parseStability word).getD .stable
 
+/-- The `patch` aliases of `parse_composer_qualifier`. -/
+def isPatchWord (word : Str) : Bool :=
+  let lower := word.map Char.toLower
+  lower == ['p', 'a', 't', 'c', 'h'] || lower == ['p', 'l'] || lower == ['p']
+
 /-- A digit or a dot. -/
 def isCoreChar (c : Char) : Bool :=
   c.isDigit || c == '.'
@@ -85,16 +93,16 @@ def splitCore (version : Str) : Str × Option Str :=
   (withoutBuild.takeWhile isCoreChar, if rest.isEmpty then none else some rest)
 
 /-- `parse_composer_qualifier`; a number of `2^64` or more reads as `0`. -/
-def qualifier (suffix : Str) : Stability × List Nat :=
+def qualifier (suffix : Str) : Stability × Bool × List Nat :=
   let runs := splitOnP (fun c => !c.isDigit) (suffix.dropWhile Char.isAlpha)
-  (qualifierStability (suffix.takeWhile Char.isAlpha),
+  (qualifierStability (suffix.takeWhile Char.isAlpha), isPatchWord (suffix.takeWhile Char.isAlpha),
     (runs.filter (!·.isEmpty)).map fun run => (parseU64 run).getD 0)
 
 /-- The key of a version text, as written. -/
 def versionKey (version : Str) : Key :=
   let (core, suffix) := splitCore version
-  let (stability, numeric) := (suffix.map qualifier).getD (.stable, [])
-  ⟨(splitOnP (· == '.') core).map fun s => (parseU64 s).getD 0, stability, numeric⟩
+  let (stability, patch, numeric) := (suffix.map qualifier).getD (.stable, false, [])
+  ⟨(splitOnP (· == '.') core).map fun s => (parseU64 s).getD 0, stability, patch, numeric⟩
 
 /-- `compare_versions` on the texts as written. -/
 def rawCompare (a b : Str) : Ordering :=
@@ -119,14 +127,6 @@ def stripFlag (requirement : Str) : Str × Option Stability :=
     match parseStability flag with
     | some floor => (requirement.take (requirement.length - flag.length - 1), some floor)
     | none => (requirement, none)
-
-/-- `strip_branch_affixes`; `none` is the wildcard. -/
-def stripAffixes (branch : Str) : Option Str :=
-  let branch := trim branch
-  let branch := if (stripV branch).isEmpty then branch else stripV branch
-  let branch := trim (stripFlag branch).1
-  if branch.isEmpty || (splitOnP (· == '.') branch).all Heuristic.isWildcard then none
-  else some branch
 
 /-- A character that ends a `#<reference>`. -/
 def isTermSeparator (c : Char) : Bool :=
@@ -208,9 +208,21 @@ def splitComparator : Str → Option (Op × Str)
   | '=' :: rest => some (.eq, rest)
   | _ => none
 
-/-- `parse_comparator`. -/
-def parseComparator (clause : Str) : Option (Op × Str) :=
-  (splitComparator clause).map fun (op, rest) => (op, stripV (trim rest))
+/-- `parse_comparator`: the operator, the version and its `@stability` flag. -/
+def parseComparator (clause : Str) : Option (Op × Str × Option Stability) :=
+  (splitComparator clause).map fun (op, rest) =>
+    let written := stripFlag (trim rest)
+    (op, stripV (trim written.1), written.2)
+
+/-- `strip_term_affixes`; `none` is the wildcard. A comparator keeps its stability flag. -/
+def stripAffixes (term : Str) : Option Str :=
+  let term := trim term
+  let term := if (stripV term).isEmpty then term else stripV term
+  if (parseComparator term).isSome then some term
+  else
+    let term := trim (stripFlag term).1
+    if term.isEmpty || (splitOnP (· == '.') term).all Heuristic.isWildcard then none
+    else some term
 
 /-- `wildcard_prefix`: the clause without its trailing wildcard segments. -/
 def wildcardPrefix (clause : Str) : Option Str :=
@@ -231,28 +243,60 @@ def incrementLastSegment (prefix_ : Str) : Option Str :=
   (((splitOnP (· == '.') prefix_).mapM Heuristic.parseU64Plus).bind incrementLast).map fun parts =>
     List.intercalate ['.'] (parts.map (Nat.toDigits 10))
 
-/-- `trim_fourth_zero`. -/
-def trimFourthZero (version : Str) : Str :=
-  let core := ((splitCore version).1.reverse.dropWhile (· == '.')).reverse
-  match core.reverse with
-  | '0' :: '.' :: headRev =>
-    let head := headRev.reverse
-    if (splitOnP (· == '.') head).length == 3 then head ++ version.drop core.length else version
+/-- `has_valid_version_core`: every dot segment of the core is a number. -/
+def hasValidCore (s : Str) : Bool :=
+  let core := (splitCore (stripV s)).1
+  !core.isEmpty && (splitOnP (· == '.') core).all fun segment => (parseU64 segment).isSome
+
+/-- `numeric_segments`. -/
+def numericSegments (core : Str) : Option (List Nat) :=
+  (splitOnP (· == '.') core).mapM Heuristic.parseU64Plus
+
+/-- `dev_form`: the version at `-dev`, unless it already names a stability. -/
+def devForm (version : Str) : Str :=
+  match splitCore version with
+  | (core, none) => if core.isEmpty then version else core ++ ['-', 'd', 'e', 'v']
   | _ => version
+
+/-- The dotted text of numeric segments. -/
+def joinSegments (nums : List Nat) : Str :=
+  List.intercalate ['.'] (nums.map (Nat.toDigits 10))
+
+/-- `SegmentRange`: the half-open range behind `^`, `~` and wildcard constraints. -/
+structure SegmentRange where
+  /-- The inclusive lower edge. -/
+  lower : Str
+  /-- The exclusive upper edge. -/
+  upper : Str
+  deriving DecidableEq, Repr
+
+/-- `SegmentRange::new`: the upper edge increments the last of the `locked` leading segments. -/
+def segmentRange (nums : List Nat) (locked : Nat) (suffix : Option Str) : Option SegmentRange :=
+  (incrementLast (nums.take locked)).map fun upper =>
+    ⟨joinSegments nums ++ '-' :: suffix.getD ['d', 'e', 'v'],
+      joinSegments upper ++ ['-', 'd', 'e', 'v']⟩
+
+/-- `SegmentRange::wildcard`. -/
+def wildcardRange (prefix_ : Str) : Option SegmentRange :=
+  (numericSegments (stripV prefix_)).bind fun nums => segmentRange nums nums.length none
+
+/-- `SegmentRange::contains`: a candidate that does not start with a number is in no range. -/
+def SegmentRange.contains (range : SegmentRange) (version : Str) : Bool :=
+  (stripV version).head?.any Char.isDigit && rawCompare version range.lower != .lt && rawCompare version range.upper == .lt
 
 /-! ## `^` and `~` -/
 
+/-- The text `~` reads: trailing wildcards count as one `0` segment. -/
+def tildeOperand (requirement : Str) : Str :=
+  match wildcardPrefix requirement with
+  | some prefix_ => prefix_ ++ ['.', '0']
+  | none => requirement
+
 /-- `satisfies_tilde_composer`. -/
 def satisfiesTilde (version requirement : Str) : Bool :=
-  let req := splitOnP (· == '.') requirement
-  let ver := splitOnP (· == '.') version
-  let number := fun (parts : List Str) (i : Nat) =>
-    (parts[i]?.bind Heuristic.parseU64Plus).getD 0
-  if 3 ≤ req.length then
-    req[0]? == ver[0]? && req[1]? == ver[1]? && decide (number req 2 ≤ number ver 2)
-  else if req.length == 2 then
-    number ver 0 == number req 0 && decide (number req 1 ≤ number ver 1)
-  else req[0]? == ver[0]?
+  let (core, suffix) := splitCore (tildeOperand requirement)
+  (numericSegments core).any fun nums =>
+    (segmentRange nums (max (nums.length - 1) 1) suffix).any fun range => range.contains version
 
 /-- How many leading components a `^` requirement locks. -/
 def lockLength : List Nat → Nat
@@ -268,32 +312,29 @@ def caretBounds (requirement : Str) : Option (Key × Key) :=
   else
     ((splitOnP (· == '.') core).mapM Heuristic.parseU64Plus).bind fun nums =>
       (incrementLast (nums.take (lockLength nums))).map fun upper =>
-        let (stability, numeric) := (suffix.map qualifier).getD (.dev, [])
-        (⟨nums ++ List.replicate (3 - nums.length) 0, stability, numeric⟩, ⟨upper, .dev, []⟩)
+        let (stability, patch, numeric) := (suffix.map qualifier).getD (.dev, false, [])
+        (⟨nums ++ List.replicate (3 - nums.length) 0, stability, patch, numeric⟩,
+          ⟨upper, .dev, false, []⟩)
 
 /-- `satisfies_caret`. -/
 def satisfiesCaret (version requirement : Str) : Bool :=
   (caretBounds requirement).any fun (lower, upper) =>
-    cmpKey (versionKey version) lower != .lt && cmpKey (versionKey version) upper == .lt
+    (stripV version).head?.any Char.isDigit &&
+      cmpKey (versionKey version) lower != .lt && cmpKey (versionKey version) upper == .lt
 
 /-! ## The requirement walker -/
-
-/-- `hyphen_bounds_from_edges`' check of one edge. -/
-def hasValidCore (s : Str) : Bool :=
-  let core := (splitCore (stripV s)).1
-  !core.isEmpty && (splitOnP (· == '.') core).all fun segment => (parseU64 segment).isSome
 
 /-- `hyphen_bounds_from_edges`. -/
 def hyphenBounds (lo hi : Str) : Option (Edge × Edge) :=
   if !(hasValidCore lo && hasValidCore hi) then none
   else
-    let hi := stripV hi
+    let hi := stripV (stripFlag hi).1
     let (core, suffix) := splitCore hi
     if suffix.isSome || decide (3 ≤ (splitOnP (· == '.') core).length) then
-      some (.incl (stripV lo), .incl hi)
+      some (.incl (devForm (stripV lo)), .incl hi)
     else
       (incrementLastSegment core).map fun upper =>
-        (.incl (stripV lo), .excl (upper ++ ['-', 'd', 'e', 'v']))
+        (.incl (devForm (stripV lo)), .excl (upper ++ ['-', 'd', 'e', 'v']))
 
 /-- `hyphen_range_edges`: the two edges and the clauses after the range. -/
 def hyphenRange (normalized : Str) : Option (Edge × Edge × List Str) :=
@@ -313,6 +354,33 @@ structure Leaf where
   /-- The answer for `version` and one edge of a hyphen range, `true` for the lower one. -/
   edge : Str → Edge → Bool → Bool
 
+/-- `flag_modifier`. -/
+def flagModifier : Stability → Option Str
+  | .dev => some ['d', 'e', 'v']
+  | .alpha => some ['a', 'l', 'p', 'h', 'a']
+  | .beta => some ['b', 'e', 't', 'a']
+  | .rc => some ['R', 'C']
+  | .stable => none
+
+/-- `stable_core`: the core of a version with no qualifier other than `stable`. -/
+def stableCore (version : Str) : Option Str :=
+  let (core, suffix) := splitCore version
+  if core.isEmpty then none
+  else if suffix.all fun s => s.map Char.toLower == ['s', 't', 'a', 'b', 'l', 'e'] then some core
+  else none
+
+/-- The bound without a flag: `>=` and `<` compare with the `-dev` form. -/
+def plainBound : Op → Str → Str
+  | .ge, version => devForm version
+  | .lt, version => devForm version
+  | _, version => version
+
+/-- `Comparator::bound`: a flag other than `stable` qualifies a stable bound, `=` aside. -/
+def comparatorBound (op : Op) (version : Str) (flag : Option Stability) : Str :=
+  match (if op == .eq then none else flag.bind flagModifier), stableCore version with
+  | some modifier, some core => core ++ '-' :: modifier
+  | _, _ => plainBound op version
+
 /-- `AdmitLeaf::eval_leaf`. -/
 def admitClause (version clause : Str) : Bool :=
   match clause with
@@ -320,20 +388,20 @@ def admitClause (version clause : Str) : Bool :=
   | '~' :: rest => satisfiesTilde version (stripV rest)
   | _ =>
     match parseComparator clause with
-    | some (op, bound) => op.admits (rawCompare version bound)
+    | some (op, bound, flag) =>
+      op.admits (rawCompare version (comparatorBound op bound flag))
     | none =>
       match wildcardPrefix clause with
-      | some prefix_ => (prefix_ ++ ['.']).isPrefixOf version
+      | some prefix_ => (wildcardRange prefix_).any fun range => range.contains version
       | none =>
-        let required := splitOnP (· == '.') (trimFourthZero clause)
-        let actual := splitOnP (· == '.') (trimFourthZero version)
-        if required.length == actual.length then trimFourthZero version == trimFourthZero clause
-        else decide (required.length < actual.length) && required.isPrefixOf actual
+        version == clause ||
+          (hasValidCore clause && hasValidCore version && compareVersions version clause == .eq)
 
 /-- `ExcludeLeaf::eval_leaf`: only a `!=` naming the version. -/
 def excludeClause (version clause : Str) : Bool :=
   match parseComparator clause with
-  | some (op, bound) => op == .ne && rawCompare version bound == .eq
+  | some (op, bound, flag) =>
+    op == .ne && rawCompare version (comparatorBound op bound flag) == .eq
   | none => false
 
 /-- `AdmitLeaf`: whether the requirement admits the version. -/
@@ -370,24 +438,30 @@ def walkClauses (leaf : Leaf) (version branch : Str) : Bool :=
     match words normalized with
     | first :: second :: rest =>
       leaf.combineAnd ((first :: second :: rest).map (walkWord leaf version))
-    | parts => leaf.clause version (parts.headD normalized)
+    | [term] =>
+      match stripAffixes term with
+      | some clause => leaf.clause version clause
+      | none => leaf.onWildcard
+    | [] => leaf.clause version normalized
 
 /-- `walk_requirement` on one branch of an OR. -/
 def walkBranch (leaf : Leaf) (version branch : Str) : Bool :=
-  match stripAffixes (stripReferences branch) with
+  let branch := stripReferences branch
+  match stripAffixes branch with
   | none => leaf.onWildcard
-  | some branch => walkClauses leaf (stripV version) branch
+  | some _ => walkClauses leaf (stripV version) (trim branch)
 
-/-- `walk_requirement`. -/
+/-- `walk_requirement`: the split at `|` comes before the affixes of a branch are stripped. -/
 def walk (leaf : Leaf) (version requirement : Str) : Bool :=
   let version := stripV version
-  match stripAffixes (stripReferences requirement) with
-  | none => leaf.onWildcard
-  | some requirement =>
-    if requirement.contains '|' then
-      let branches := splitOr requirement
-      !hasBlankBranch branches && branches.any fun b => walkBranch leaf version (trim b)
-    else walkClauses leaf version requirement
+  let requirement := stripReferences requirement
+  if requirement.contains '|' then
+    let branches := splitOr requirement
+    !hasBlankBranch branches && branches.any fun b => walkBranch leaf version (trim b)
+  else
+    match stripAffixes requirement with
+    | none => leaf.onWildcard
+    | some _ => walkClauses leaf version (trim requirement)
 
 /-! ## OR gaps -/
 
@@ -424,35 +498,43 @@ def tighterUpper : Edge → Edge → Edge
 /-- `clause_bound`: `none` for a shape without fixed bounds. -/
 def clauseBound (clause : Str) : Option Range :=
   match parseComparator clause with
-  | some (.ge, v) => rangeFromEdges rawCompare (.incl v) .open
-  | some (.le, v) => rangeFromEdges rawCompare .open (.incl v)
-  | some (.gt, v) => rangeFromEdges rawCompare (.excl v) .open
-  | some (.lt, v) => rangeFromEdges rawCompare .open (.excl v)
-  | some (.eq, v) => some (.exact v)
-  | some (.ne, _) => none
+  | some (op, version, flag) =>
+    let v := comparatorBound op version flag
+    match op with
+    | .ge => rangeFromEdges rawCompare (.incl v) .open
+    | .le => rangeFromEdges rawCompare .open (.incl v)
+    | .gt => rangeFromEdges rawCompare (.excl v) .open
+    | .lt => rangeFromEdges rawCompare .open (.excl v)
+    | .eq => some (.exact v)
+    | .ne => none
   | none =>
-    (wildcardPrefix clause).bind fun prefix_ =>
-      (incrementLastSegment prefix_).bind fun upper =>
-        rangeFromEdges rawCompare (.incl prefix_) (.excl upper)
+    match wildcardPrefix clause with
+    | some prefix_ =>
+      (wildcardRange prefix_).bind fun range =>
+        rangeFromEdges rawCompare (.incl range.lower) (.excl range.upper)
+    | none => if hasValidCore clause then some (.exact (stripV clause)) else none
 
 /-- `intersect_clause_bounds`. -/
 def intersectBounds : Edge → Edge → List Str → Option Range
   | lower, upper, [] => rangeFromEdges rawCompare lower upper
   | lower, upper, part :: parts =>
-    if (parseComparator part).any fun (op, _) => op == .ne then
-      intersectBounds lower upper parts
-    else
-      match clauseBound part with
-      | none => none
-      | some .empty => some .empty
-      | some range =>
-        intersectBounds (tighterLower lower (lowerEdge range))
-          (tighterUpper upper (upperEdge range)) parts
+    match stripAffixes part with
+    | none => intersectBounds lower upper parts
+    | some part =>
+      if (parseComparator part).any fun comparator => comparator.1 == .ne then
+        intersectBounds lower upper parts
+      else
+        match clauseBound part with
+        | none => none
+        | some .empty => some .empty
+        | some range =>
+          intersectBounds (tighterLower lower (lowerEdge range))
+            (tighterUpper upper (upperEdge range)) parts
 
 /-- `branch_bound`. -/
 def branchBound (branch : Str) : Option Range :=
-  (stripAffixes branch).bind fun branch =>
-    let normalized := normalizeAnd branch
+  (stripAffixes branch).bind fun _ =>
+    let normalized := normalizeAnd (trim branch)
     match hyphenRange normalized with
     | some (lower, upper, extra) => intersectBounds lower upper extra
     | none =>
@@ -461,12 +543,12 @@ def branchBound (branch : Str) : Option Range :=
 
 /-- `or_gap_branches`. -/
 def orGapBranches (requirement : Str) : Option (List Range) :=
-  (stripAffixes (stripReferences requirement)).bind fun requirement =>
-    if !requirement.contains '|' then none
-    else
-      let branches := splitOr requirement
-      if hasBlankBranch branches then none
-      else some (branches.filterMap fun b => branchBound (trim b))
+  let requirement := stripReferences requirement
+  if !requirement.contains '|' then none
+  else
+    let branches := splitOr requirement
+    if hasBlankBranch branches then none
+    else some (branches.filterMap fun b => branchBound (trim b))
 
 /-- `or_gap_excludes_version`: past one branch and before another. -/
 def orGapExcludes (branches : List Range) (version : Str) : Bool :=
@@ -563,16 +645,19 @@ def strictFrom (operands : Nat) (detached dangling : Bool) : List Str → Bool
 def isBareFlag (term : Str) : Bool :=
   (stripFlag term).1.isEmpty && (stripFlag term).2.isSome
 
-/-- `recognises_bounded_requirement`. -/
-def isComparatorList (requirement : Str) : Bool :=
-  let requirement := trim requirement
+/-- One `||` branch of `recognises_bounded_requirement`. -/
+def isComparatorBranch (branch : Str) : Bool :=
+  let branch := trim branch
   let comparators :=
-    match words requirement with
+    match words branch with
     | first :: rest => first :: rest.filter fun term => !isBareFlag term
     | [] => []
   let text := List.intercalate [' '] comparators
-  isBareFlag requirement ||
-    strictFrom 0 false false ((splitOnP isTermSeparator text).filter (!·.isEmpty))
+  isBareFlag branch || strictFrom 0 false false ((splitOnP isTermSeparator text).filter (!·.isEmpty))
+
+/-- `recognises_bounded_requirement`: every `||` branch is a comparator list. -/
+def isComparatorList (requirement : Str) : Bool :=
+  (splitOr (trim requirement)).all isComparatorBranch
 
 /-! ## The oracle interface -/
 
@@ -583,6 +668,28 @@ def recognised (requirement : Str) : Bool :=
 /-- `version_satisfies_requirement` of a requirement within the length cap. -/
 def satisfies (version requirement : Str) : Bool :=
   walk admitLeaf version requirement
+
+/-- A term without its `@stability` flag; a flag on its own or on a comparator stays. -/
+def unflagTerm (term : Str) : Str :=
+  match stripFlag term with
+  | (version, some _) =>
+    if version.isEmpty || (parseComparator version).isSome then term else version
+  | _ => term
+
+/-- The loop of `strip_version_flags`; `token` is the pending term, reversed. -/
+def stripFlagsFrom (token : Str) : Str → Str
+  | [] => unflagTerm token.reverse
+  | c :: cs =>
+    if isTermSeparator c then unflagTerm token.reverse ++ c :: stripFlagsFrom [] cs
+    else stripFlagsFrom (c :: token) cs
+
+/-- `strip_version_flags`. -/
+def stripVersionFlags (requirement : Str) : Str :=
+  stripFlagsFrom [] (normalizeOps false requirement)
+
+/-- `is_bounded_requirement_up_to_date`: the shared heuristic on the requirement without flags. -/
+def upToDate (requirement latest : Str) : Bool :=
+  Heuristic.upToDate .leftmostNonZero satisfies (stripVersionFlags requirement) latest
 
 /-- Whether `compile_requirement` returns a matcher. -/
 def compiles (requirement : Str) : Bool :=

@@ -169,6 +169,8 @@ requirements:
         theorem: Deps.Proofs.heuristicCaretChecksUpperBound
       - prop: Deps.Spec.heuristicCaretOtherMajor
         theorem: Deps.Proofs.heuristicCaretOtherMajor
+      - prop: Deps.Spec.composerUpToDate
+        theorem: Deps.Proofs.composerUpToDate
     witnesses:
       - Deps.Spec.composerDenotation_witness
       - Deps.Spec.composerMatcher_witness
@@ -176,6 +178,7 @@ requirements:
       - Deps.Spec.composerDocumented_witness
       - Deps.Spec.composerClause_witness
       - Deps.Spec.composerExclusionWhen_witness
+      - Deps.Spec.composerUpToDate_witness
       - Deps.Spec.heuristic_witness
   VORD-007:
     source: specs/112-version-order-formal-phase-2/spec.md
@@ -272,6 +275,8 @@ requirements:
       - crates/deps-core/src/github.rs
     oracle_ops: [compare, requirement, latest_satisfying]
     statements:
+      - prop: Deps.Spec.dartUpToDate
+        theorem: Deps.Proofs.dartUpToDate
       - prop: Deps.Spec.dartTotalPreorder
         theorem: Deps.Proofs.dartTotalPreorder
       - prop: Deps.Spec.dartDenotation
@@ -289,6 +294,7 @@ requirements:
     witnesses:
       - Deps.Spec.dart_witness
       - Deps.Spec.dartDocumented_witness
+      - Deps.Spec.dartUpToDate_witness
       - Deps.Spec.dartDocumentedCaret_witness
       - Deps.Spec.heuristic_witness
   VORD-010:

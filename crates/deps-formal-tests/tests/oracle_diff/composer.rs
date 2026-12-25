@@ -102,21 +102,90 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "composer", "requirement": "^8.0", "version": "v8.2.2"}"#,
     ),
+    // #2694
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<2.0", "version": "2.0.0-dev"}"#,
+    ),
+    // #2694
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": ">=2.0", "version": "2.0.0-beta"}"#,
+    ),
+    // #2694
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "1.0 - 2.0", "version": "1.0.0-beta"}"#,
+    ),
+    // #2704
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "1.2", "version": "1.2.0"}"#,
+    ),
+    // #2700
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "~1.02", "version": "1.3.0"}"#,
+    ),
+    // #2700
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "~1", "version": "1.5.0"}"#,
+    ),
+    // #2684
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^8@beta", "version": "8.2.0"}"#,
+    ),
+    // #2708
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "v1.0@beta || ^2.0", "version": "1.0.0"}"#,
+    ),
+    // #2694: a flag moves a comparator bound; `patch` sorts above the release
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<2.0@beta", "version": "2.0.0-alpha"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": ">=2.0@RC", "version": "2.0.0-beta"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<=2.0@beta", "version": "2.0.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "!=2.0@beta", "version": "2.0.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "1.0 - 2.0 <1.5@beta", "version": "1.5.0-alpha"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "1.0.0", "version": "1.0.0-patch"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "0.*", "version": "dev-master"}"#,
+    ),
 ];
 
-/// Composer's `compare_versions` is private; `>=b` and `<=b` show it, after both sides lose one
-/// leading `v`.
+/// Composer's `compare_versions` is private; `<=b` and `!=b` show it, after both sides lose one
+/// leading `v`. `>=b` cannot: it bounds at the `-dev` release of `b`.
 pub(crate) fn compare(a: &str, b: &str) -> Value {
     let satisfies = |requirement: String| {
         Ecosystem::Composer
             .formatter()
             .version_satisfies_requirement(&ConcreteVersion::new(a), &VersionReq::new(requirement))
     };
-    match (satisfies(format!(">={b}")), satisfies(format!("<={b}"))) {
-        (true, true) => json!("eq"),
-        (true, false) => json!("gt"),
-        (false, true) => json!("lt"),
-        (false, false) => json!({ "ge": false, "le": false }),
+    match (satisfies(format!("<={b}")), satisfies(format!("!={b}"))) {
+        (true, false) => json!("eq"),
+        (true, true) => json!("lt"),
+        (false, true) => json!("gt"),
+        (false, false) => json!({ "le": false, "ne": false }),
     }
 }
 

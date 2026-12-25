@@ -158,16 +158,17 @@ where
 
     push_markers_hover_section(&mut markdown, dep);
 
+    let cached_latest = resolvable.then(|| versions.cached_for(&key)).flatten();
     let latest = pick_latest(
         registry,
         dep,
         &dep_source,
         available_versions.as_deref(),
+        cached_latest.map(|cached| &cached.latest),
         &parse_result.selection_context(),
         fetch_request,
     )
     .await;
-    let cached_latest = resolvable.then(|| versions.cached_for(&key)).flatten();
     let latest_line = latest.latest_line(available_versions.as_deref(), cached_latest);
     let missing = latest.latest_missing_publish_time(available_versions.as_deref(), cached_latest);
     let checked_latest = latest_line.filter(|_| checked);
@@ -572,6 +573,9 @@ impl LatestPick {
 /// `*(latest)*` entry (#227 F5). Falls back to Ch1 only when there's no live list at all,
 /// since an all-pre-release live list still means a fetch happened (#313).
 ///
+/// The cached latest is the selection's in-use hint, so hover names the same build of a release
+/// as the fetch did ([`Registry::prepare_selection_for`], #2688).
+///
 /// `live_idx`, not raw index 0, since the list sorts purely by version number and a
 /// pre-release could sort first without being "latest stable". Delegated to
 /// `Registry::select_latest_matching`, threading `parse_result`'s own `SelectionContext`
@@ -591,12 +595,19 @@ async fn pick_latest<R: Registry + ?Sized>(
     dep: &dyn Dependency,
     dep_source: &crate::DependencySource,
     available: Option<&[Box<dyn Version>]>,
+    cached_latest: Option<&ConcreteVersion>,
     selection_context: &crate::SelectionContext,
     fetch_request: InteractiveFetchRequest<'_>,
 ) -> LatestPick {
     let wildcard_req = crate::existence_wildcard_req();
-    let live_idx = available
-        .and_then(|v| registry.select_latest_matching(v, &wildcard_req, selection_context));
+    let in_use = cached_latest.map_or(&[][..], std::slice::from_ref);
+    let live_idx = available.and_then(|v| {
+        registry.prepare_selection_for(v, in_use).select(
+            0..v.len(),
+            &wildcard_req,
+            selection_context,
+        )
+    });
     let list_fallback = if available.is_some_and(|v| !v.is_empty()) && live_idx.is_none() {
         let found = await_interactive_fetch(
             registry,
@@ -4399,6 +4410,110 @@ mod tests {
         assert!(
             log.contains("git.internal.corp"),
             "host should survive redaction: {log:?}"
+        );
+    }
+
+    /// #2688: hover's live pick takes the cached latest as its in-use hint.
+    #[tokio::test]
+    async fn test_generate_hover_latest_selects_with_the_cached_latest_as_hint() {
+        use std::ops::Range;
+
+        struct SecondForHint;
+
+        impl crate::PreparedSelection for SecondForHint {
+            fn select(
+                &self,
+                _range: Range<usize>,
+                _req: &crate::VersionReq,
+                _selection_context: &crate::SelectionContext,
+            ) -> Option<usize> {
+                Some(1)
+            }
+        }
+
+        struct BuildsRegistry;
+
+        impl crate::Registry for BuildsRegistry {
+            fn get_versions<'a>(
+                &'a self,
+                _name: &'a crate::PackageName,
+            ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Version>>>>
+            {
+                Box::pin(async move {
+                    Ok(["2.0.0-jre", "2.0.0-android"]
+                        .map(|version| {
+                            Box::new(TestVersion {
+                                version: ConcreteVersion::new(version),
+                                yanked: false,
+                            }) as Box<dyn crate::Version>
+                        })
+                        .into())
+                })
+            }
+
+            fn get_latest_matching<'a>(
+                &'a self,
+                _name: &'a crate::PackageName,
+                _req: &'a crate::VersionReq,
+                _selection_context: &'a crate::SelectionContext,
+            ) -> crate::ecosystem::BoxFuture<
+                'a,
+                crate::error::Result<Option<Box<dyn crate::Version>>>,
+            > {
+                Box::pin(async move { Ok(None) })
+            }
+
+            fn search_raw<'a>(
+                &'a self,
+                _query: &'a str,
+                _limit: usize,
+            ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Metadata>>>>
+            {
+                Box::pin(async move { Ok(vec![]) })
+            }
+
+            fn select_latest_matching(
+                &self,
+                _versions: &[Box<dyn crate::Version>],
+                _req: &crate::VersionReq,
+                _selection_context: &crate::SelectionContext,
+            ) -> Option<usize> {
+                Some(0)
+            }
+
+            fn prepare_selection_for<'a>(
+                &'a self,
+                _versions: &'a [Box<dyn crate::Version>],
+                in_use: &[ConcreteVersion],
+            ) -> Box<dyn crate::PreparedSelection + 'a> {
+                assert_eq!(in_use, [ConcreteVersion::new("2.0.0-android")]);
+                Box::new(SecondForHint)
+            }
+        }
+
+        let parse_result = freshness_test_parse_result("serde");
+        let cached = HashMap::from([(
+            crate::NormalizedName::for_test("serde"),
+            crate::PackageVersions::latest_without_list(ConcreteVersion::new("2.0.0-android")),
+        )]);
+        let resolved = HashMap::new();
+
+        let hover = generate_hover(
+            &parse_result,
+            Position::new(0, 2).into(),
+            VersionData::new(&cached, &resolved),
+            &BuildsRegistry,
+            &MOCK_FORMATTER,
+            crate::freshness::FreshnessSettings::default(),
+            PublishTime::now(),
+        )
+        .await
+        .expect("hover should be generated for a dependency at the cursor");
+
+        let content = hover.markdown();
+        assert!(
+            content.contains("**Latest**: `2.0.0-android`"),
+            "got: {content}"
         );
     }
 

@@ -33,7 +33,7 @@ pub fn parse_version_catalog(content: &str, uri: &Url) -> Result<GradleParseResu
                 deps_core::interpolation::insert_bounded(
                     &mut version_refs,
                     key.name.to_string(),
-                    ver_str.to_string(),
+                    ver_str.trim().to_string(),
                     "gradle version.ref",
                 );
             }
@@ -188,7 +188,7 @@ fn parse_short_notation_entry(
         let name_range = byte_range(content, line_table, span.start, span.start + coordinate_len);
         let version_range = short
             .version
-            .map(|v| byte_range(content, line_table, span.end - v.len(), span.end));
+            .map(|v| trimmed_verbatim(v, span.end - v.len(), content, line_table).1);
         (name_range, version_range)
     } else {
         (span_to_range(content, line_table, span), None)
@@ -196,7 +196,7 @@ fn parse_short_notation_entry(
     Ok(GradleDependency {
         name: format!("{}:{}", short.group, short.artifact).into(),
         name_range,
-        version_req: short.version.map(Into::into),
+        version_req: short.version.map(|v| v.trim().into()),
         version_range,
         configuration: crate::types::GradleConfiguration::VersionCatalog,
         source: deps_core::parser::DependencySource::Registry,
@@ -244,41 +244,42 @@ fn parse_plugin_entry(
     line_table: &LineOffsetTable,
     version_refs: &HashMap<String, PropertyValue>,
 ) -> Declared<GradleDependency> {
-    let (id, name_range, version_req, version_range, indirect_version) =
-        if let Some(value) = item.as_str() {
-            let (id, version) = value
-                .split_once(':')
-                .ok_or(InvalidDeclarationReason::MalformedCoordinate)?;
-            let verbatim = content.get(item.span.start..item.span.end) == Some(value);
-            let span = item.span;
-            let name_range = if verbatim {
-                byte_range(content, line_table, span.start, span.start + id.len())
-            } else {
-                span_to_range(content, line_table, span)
-            };
-            let version_range = verbatim
-                .then(|| byte_range(content, line_table, span.end - version.len(), span.end));
-            (
-                id,
-                name_range,
-                Some(version.to_owned()),
-                version_range,
-                None,
-            )
+    let (id, name_range, version_req, version_range, indirect_version) = if let Some(value) =
+        item.as_str()
+    {
+        let (id, version) = value
+            .split_once(':')
+            .ok_or(InvalidDeclarationReason::MalformedCoordinate)?;
+        let verbatim = content.get(item.span.start..item.span.end) == Some(value);
+        let span = item.span;
+        let name_range = if verbatim {
+            byte_range(content, line_table, span.start, span.start + id.len())
         } else {
-            let table = item
-                .as_table()
-                .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
-            let id_value =
-                get_table_val(table, "id").ok_or(InvalidDeclarationReason::MissingCoordinate)?;
-            let id = id_value
-                .as_str()
-                .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
-            let name_range = span_to_range(content, line_table, id_value.span);
-            let (version_req, version_range, indirect) =
-                extract_version(table, content, line_table, version_refs);
-            (id, name_range, version_req, version_range, indirect)
+            span_to_range(content, line_table, span)
         };
+        let version_range = verbatim
+            .then(|| trimmed_verbatim(version, span.end - version.len(), content, line_table).1);
+        (
+            id,
+            name_range,
+            Some(version.trim().to_owned()),
+            version_range,
+            None,
+        )
+    } else {
+        let table = item
+            .as_table()
+            .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
+        let id_value =
+            get_table_val(table, "id").ok_or(InvalidDeclarationReason::MissingCoordinate)?;
+        let id = id_value
+            .as_str()
+            .ok_or(InvalidDeclarationReason::UnsupportedValue)?;
+        let name_range = span_to_range(content, line_table, id_value.span);
+        let (version_req, version_range, indirect) =
+            extract_version(table, content, line_table, version_refs);
+        (id, name_range, version_req, version_range, indirect)
+    };
     if id.is_empty() || id.contains(|c: char| c == ':' || c.is_whitespace()) {
         return Err(InvalidDeclarationReason::MalformedCoordinate);
     }
@@ -332,8 +333,14 @@ fn extract_version(
     };
 
     if let Some(ver_str) = version_val.as_str() {
-        let range = span_to_range(content, line_table, version_val.span);
-        return (Some(ver_str.to_string()), Some(range), None);
+        let span = version_val.span;
+        // An escaped string keeps the whole value as its range, which no edit matches.
+        let (version, range) = if content.get(span.start..span.end) == Some(ver_str) {
+            trimmed_verbatim(ver_str, span.start, content, line_table)
+        } else {
+            (ver_str.trim(), span_to_range(content, line_table, span))
+        };
+        return (Some(version.to_owned()), Some(range), None);
     }
 
     // version.ref = "alias" — toml-span represents dotted keys as nested tables
@@ -365,6 +372,20 @@ type VersionEntry = (
     Option<Range>,
     Option<deps_core::IndirectVersion>,
 );
+
+/// Trims a version written verbatim at byte `start`, as Gradle matches it; the range covers only
+/// the trimmed text, so an edit keeps the surrounding spaces.
+fn trimmed_verbatim<'a>(
+    written: &'a str,
+    start: usize,
+    content: &str,
+    line_table: &LineOffsetTable,
+) -> (&'a str, Range) {
+    let version = written.trim();
+    let start = start + written.len() - written.trim_start().len();
+    let range = byte_range(content, line_table, start, start + version.len());
+    (version, range)
+}
 
 /// Adapts a `toml_span::Span` to [`deps_core::lsp_helpers::byte_span_to_range`].
 /// toml-span string spans already exclude surrounding quotes.
@@ -431,6 +452,71 @@ b = 2
             Err(DepsError::ParseError { file_type, kind, .. })
                 if file_type == "Gradle" && kind == deps_core::ParseFailureKind::NestingTooDeep
         );
+    }
+
+    /// #2707: every catalog spelling is matched trimmed, and an update rewrites only the
+    /// trimmed text.
+    #[test]
+    fn surrounding_spaces_are_outside_the_version_and_its_range() {
+        use crate::formatter::GradleFormatter;
+        use deps_core::lsp_helpers::{RequirementGate, RequirementStatus};
+        use deps_core::{ConcreteVersion, Dependency};
+
+        let content = r#"[versions]
+ref = " 1.0 "
+
+[libraries]
+by-ref = { module = "g:by-ref", version.ref = "ref" }
+inline = { module = "g:inline", version = " [1.0]" }
+short = "g:short: 1.0 "
+
+[plugins]
+table = { id = "table", version = " 1.0 " }
+short-plugin = "short-plugin: 1.0 "
+"#;
+        let result = parse_version_catalog(content, &make_uri()).unwrap();
+        assert_eq!(result.dependencies.len(), 5);
+
+        for dep in &result.dependencies {
+            let name = dep.name.as_str();
+            let requirement = dep.version_requirement().unwrap();
+            assert_eq!(requirement.as_str(), requirement.as_str().trim(), "{name}");
+            assert_eq!(
+                GradleFormatter.requirement_status(requirement, &ConcreteVersion::new("1.0")),
+                RequirementStatus::UpToDate,
+                "{name}"
+            );
+
+            let range = dep.version_range.unwrap();
+            let line = content.lines().nth(range.start.line as usize).unwrap();
+            let written = line
+                .get(range.start.character as usize..range.end.character as usize)
+                .unwrap();
+            let expected = match name {
+                "g:by-ref" => "ref",
+                "g:inline" => "[1.0]",
+                _ => "1.0",
+            };
+            assert_eq!(written, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn blank_and_escaped_versions_are_trimmed_without_a_rewritable_range() {
+        let content = r#"[libraries]
+blank = { module = "g:blank", version = "  " }
+escaped = { module = "g:escaped", version = "\u00201.0" }
+"#;
+        let result = parse_version_catalog(content, &make_uri()).unwrap();
+        for dep in &result.dependencies {
+            let range = dep.version_range.unwrap();
+            let (expected, width) = match dep.name.as_str() {
+                "g:blank" => ("", 0),
+                _ => ("1.0", 9),
+            };
+            assert_eq!(dep.version_req.as_ref().unwrap().as_str(), expected);
+            assert_eq!(range.end.character - range.start.character, width);
+        }
     }
 
     #[test]

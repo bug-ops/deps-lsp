@@ -20,9 +20,9 @@ entry is resolved against **Packagist**'s metadata API
 (`repo.packagist.org/p2/{vendor}/{package}.json`), with hover showing the latest version,
 license, and (if the maintainer flagged the package) an "abandoned" notice. Completion queries
 Packagist's `packagist.org/search.json` endpoint. Version constraints use Composer's own
-syntax — caret (`^7.0`, compatible up to the next major), tilde (`~3.5`, compatible up to the
-next minor), exact pins, wildcards, hyphenated ranges (`1.0 - 2.0`, equivalent to
-`>=1.0.0 <2.1.0`), and OR-separated alternatives (`1.0 || 2.0`, or the equivalent single-pipe
+syntax — caret (`^7.0`, compatible up to the next major), tilde (`~3.5`, up to the next major;
+`~3.5.1`, up to the next minor), exact pins, wildcards, hyphenated ranges (`1.0 - 2.0`, equivalent
+to `>=1.0.0 <2.1.0`), and OR-separated alternatives (`1.0 || 2.0`, or the equivalent single-pipe
 `1.0 | 2.0`) — compared with the stability-aware ordering described below. When a
 `composer.lock` exists alongside the manifest, it is read to resolve each dependency's actual
 in-use (installed) version, shown alongside the declared constraint.
@@ -30,6 +30,29 @@ in-use (installed) version, shown alongside the declared constraint.
 A `require` or `require-dev` value that is not an object is [reported](../cross-ecosystem/version-diagnostics.md#skipped-invalid-declarations)
 at its key. `null` and the empty array `[]`, which PHP tools write for an empty object, are not
 reported.
+
+## Exact Versions, Bounds and Stability Flags
+
+A version without an operator is exact, even when it is partial: missing segments are zeros. Use a
+wildcard for a whole series.
+
+| Constraint | Admits |
+|---|---|
+| `1.2` | `1.2.0` only, so it is reported as outdated once `1.2.5` is the latest |
+| `1.2.*` | the whole `1.2` series |
+
+Without a lock file, a bare `1.2` is treated as version `1.2.0` for vulnerability scanning and
+hover.
+
+`<`, `>=` and the lower end of a hyphen range compare with the `-dev` form of a bound that names
+no stability, as Composer does. `<2.0` therefore rejects `2.0.0-RC1`, and `>=2.0` admits
+`2.0.0-beta1`.
+
+A stability flag other than `@stable` also qualifies a `<`, `<=`, `>`, `>=` or `!=` bound that
+names no stability of its own: `<2.0@beta` means `<2.0-beta`, so it admits `2.0.0-alpha`, while
+`>=2.0@beta` does not. A flag belongs to the term it is written on. On `^`, `~`, wildcard and
+exact constraints, such as `^8@beta`, it sets the lowest stability to select and leaves the range
+as it is.
 
 ## Constraints That Are Left Alone
 

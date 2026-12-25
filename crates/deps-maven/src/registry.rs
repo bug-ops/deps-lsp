@@ -565,7 +565,7 @@ impl MavenCentralRegistry {
 
     /// Points the Maven Central base at `base` (a mock server) for tests.
     #[cfg(test)]
-    fn with_central_base_for_test(mut self, base: String) -> Self {
+    pub(crate) fn with_central_base_for_test(mut self, base: String) -> Self {
         self.central_base = Some(base);
         self
     }
@@ -1441,6 +1441,16 @@ impl deps_core::Registry for MavenCentralRegistry {
                 .map(|(idx, _)| idx);
         }
         versions.iter().position(|v| v.version_string() == req_str)
+    }
+
+    fn prepare_selection_for<'a>(
+        &'a self,
+        versions: &'a [Box<dyn deps_core::Version>],
+        in_use: &[deps_core::ConcreteVersion],
+    ) -> Box<dyn deps_core::PreparedSelection + 'a> {
+        Box::new(crate::flavour::FlavouredSelection::new(
+            self, versions, in_use,
+        ))
     }
 
     // Maven Central has no retraction concept (`types.rs:98`) — `removal_status`

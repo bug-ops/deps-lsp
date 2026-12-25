@@ -435,7 +435,7 @@ impl TypedEcosystem for GradleEcosystem {
             // Exhaustive on purpose (#819/#793); each arm also picks the CompletionOrigin it maps to (#1195).
             let (items, origin) = match ctx_type {
                 GradleCompletionContext::Version => {
-                    // #1134: finds+literal-checks the dependency; #1136: complete_versions_generic_from's own gate rejects a non-registry `dep.source()`; #1191: `scope` restricts the same-line fallback to this literal's own declaration.
+                    // #1134: finds+literal-checks the dependency; #1136: the completion's own gate rejects a non-registry `dep.source()`; #1191: `scope` restricts the same-line fallback to this literal's own declaration.
                     let items = match deps_core::completion::literal_version_dependency_in_scope(
                         parse_result,
                         position,
@@ -444,15 +444,15 @@ impl TypedEcosystem for GradleEcosystem {
                         scope,
                     ) {
                         Some(dep) => {
-                            deps_core::completion::complete_versions_generic_from(
+                            deps_core::completion::complete_versions_for_dependency(
                                 self.ecosystem_id(),
                                 self.registry.as_ref(),
                                 &self.formatter,
-                                dep.name(),
-                                &dep.source(),
+                                dep,
                                 value,
                                 VERSION_OPERATOR_CHARS,
                                 freshness,
+                                None,
                                 &parse_result.selection_context(),
                             )
                             .await
@@ -2270,6 +2270,56 @@ dependencies {
                 Completions::default()
                     .with_origin(deps_core::completion::CompletionOrigin::Version)
             );
+        }
+
+        /// #2688: completing an `-android` version marks and preselects the `-android` build.
+        #[tokio::test]
+        async fn test_generate_completions_version_preselects_the_declared_flavour() {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock(
+                    "GET",
+                    "/repo1.maven.org/maven2/com/google/guava/guava/maven-metadata.xml",
+                )
+                .with_body(
+                    "<metadata><versioning><release>33.8.0-jre</release><versions>\
+                     <version>31.1-android</version><version>33.8.0-android</version>\
+                     <version>33.8.0-jre</version></versions></versioning></metadata>",
+                )
+                .create_async()
+                .await;
+            let cache = make_cache();
+            cache.mirror_requests_for_test(
+                deps_core::cache::LoopbackMirror::new(server.url().parse().unwrap()).unwrap(),
+            );
+            let eco = GradleEcosystem::new(cache);
+            let content =
+                "dependencies {\n    implementation(\"com.google.guava:guava:31.1-android\")\n}\n";
+            let uri = deps_core::test_util::test_uri("/project/build.gradle.kts");
+            let parse_result = eco.parse(content, &uri).await.unwrap();
+            let position: Position = parse_result.dependencies()[0]
+                .version_range()
+                .unwrap()
+                .start
+                .into();
+
+            let completions = eco
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    content,
+                    deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
+                .await;
+
+            let preselected: Vec<_> = completions
+                .items
+                .iter()
+                .filter(|item| item.preselect == Some(true))
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(preselected, ["33.8.0-android (latest)"]);
         }
 
         /// #819 characterization: a cursor with no open quoted string on its line resolves to

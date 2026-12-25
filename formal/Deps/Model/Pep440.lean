@@ -366,6 +366,11 @@ def parseSpecifiers (s : Str) : Option (List Specifier) :=
 def releasesAgree (a b : List Nat) : Bool :=
   (a.zip b).all fun (x, y) => x == y
 
+/-- Whether `release` is in the series of `prefix_`, with a shorter release padded with zeros:
+`specifier_contains` of `requirement.rs` for `==V.*`. -/
+def releaseInSeries (prefix_ release : List Nat) : Bool :=
+  releasesAgree prefix_ (release ++ List.replicate prefix_.length 0)
+
 /-- `VersionSpecifier::greater_than`. -/
 def greaterThan (bound other : Version) : Bool :=
   decide (bound.epoch < other.epoch) ||
@@ -384,17 +389,18 @@ def lessThan (bound other : Version) : Bool :=
         cmpRelease bound.release other.release == .eq) &&
       cmpVersion other bound == .lt)
 
-/-- `VersionSpecifier::contains`. The local label of the candidate is dropped unless the
+/-- `specifier_contains`: `VersionSpecifier::contains` of `pep440_rs`, with `==V.*` and `!=V.*`
+zero-padding a shorter candidate. The local label of the candidate is dropped unless the
 specifier has one. -/
 def Specifier.contains (spec : Specifier) (version : Version) : Bool :=
   let bound := spec.version
   let other := if bound.localLabel.isEmpty then { version with localLabel := [] } else version
   match spec.op with
   | .equal => cmpVersion other bound == .eq
-  | .equalStar => bound.epoch == other.epoch && releasesAgree bound.release other.release
+  | .equalStar => bound.epoch == other.epoch && releaseInSeries bound.release other.release
   | .exactEqual => bound == version
   | .notEqual => cmpVersion other bound != .eq
-  | .notEqualStar => bound.epoch != other.epoch || !releasesAgree bound.release version.release
+  | .notEqualStar => bound.epoch != other.epoch || !releaseInSeries bound.release version.release
   | .tildeEqual =>
     bound.epoch == other.epoch && releasesAgree bound.release.dropLast other.release &&
       cmpVersion other bound != .lt

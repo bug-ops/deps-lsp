@@ -118,11 +118,11 @@ pub use formatted_dependency::{
     latest_satisfying,
 };
 pub use formatter::{
-    BareMeaning, BuildMetadataPolicy, DependencyFormatter, DependencyGate, DiagnosticMessages,
-    DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NewerVersionFinding, NormalizeName,
-    OperatorGrammar, OsvNameAvailability, OsvNaming, PackageNaming, PackageRendering,
-    ProbeDependency, PublicContent, RecognisedRequirement, RequirementGate, RequirementResolution,
-    RequirementRewriteShape, RewriteTarget, SourcePolicy, bare_meaning,
+    BareMeaning, BuildMetadataPolicy, CaretBound, DependencyFormatter, DependencyGate,
+    DiagnosticMessages, DiagnosticPolicy, EcosystemFormatter, LowercaseNaming, NewerVersionFinding,
+    NormalizeName, OperatorGrammar, OsvNameAvailability, OsvNaming, PackageNaming,
+    PackageRendering, ProbeDependency, PublicContent, RecognisedRequirement, RequirementGate,
+    RequirementResolution, RequirementRewriteShape, RewriteTarget, SourcePolicy, bare_meaning,
     classify_requirement_rewrite_shape, fit_segments, format_version_replacing_by_shape,
     requirement_is_compound, up_to_date_for_comparators_via_compiled_matcher,
     up_to_date_via_compiled_matcher,

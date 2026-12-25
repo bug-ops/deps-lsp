@@ -364,6 +364,43 @@ impl BuildMetadataPolicy {
     }
 }
 
+/// Where the range of a `^` operand ends in an ecosystem.
+///
+/// The two answers differ only for `0.0.x` operands and a bare `^0`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::lsp_helpers::{CaretBound, RequirementResolution};
+///
+/// struct DefaultFormatter;
+/// impl RequirementResolution for DefaultFormatter {}
+///
+/// assert_eq!(DefaultFormatter.caret_bound(), CaretBound::LeftmostNonZero);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretBound {
+    /// Below the next change of the left-most non-zero given component (npm, Cargo, Composer):
+    /// `^0.0.3` is `<0.0.4`.
+    LeftmostNonZero,
+    /// Below the next breaking version (pub): `^0.0.3` is `<0.1.0`.
+    NextBreaking,
+}
+
+impl CaretBound {
+    /// The exclusive upper bound of a caret operand, `None` on `u64` overflow; see
+    /// [`caret_upper_bound`] for the parameters.
+    fn upper_bound(self, lower: [u64; 3], req_parts: &[&str]) -> Option<[u64; 3]> {
+        match self {
+            Self::LeftmostNonZero => caret_upper_bound(lower, req_parts),
+            Self::NextBreaking => match lower {
+                [0, minor, _] => Some([0, minor.checked_add(1)?, 0]),
+                [major, ..] => Some([major.checked_add(1)?, 0, 0]),
+            },
+        }
+    }
+}
+
 /// The [`BareMeaning`] a bare (no-operator) version requirement carries under `ecosystem`.
 ///
 /// The single, exhaustive source [`format_version_replacing_by_shape`] callers should derive
@@ -792,6 +829,7 @@ fn partial_caret_operand(
 ) -> Option<String> {
     let trimmed = current.trim();
     let operand = trimmed.strip_prefix('^').unwrap_or(trimmed).trim_start();
+    let operand = crate::github::normalize_tag(operand);
     let core = version.as_str();
     (target == RewriteTarget::Update
         && !is_prerelease_core(core)
@@ -826,6 +864,7 @@ fn zero_caret_operand(
 /// `<1.0.0`, `^0.0` is `<0.1.0`). Rewriting such a requirement to the picked version at full
 /// precision would narrow the range, so an update leaves it unchanged (#1966).
 fn zero_caret_admits(operand: &str, version: &str) -> bool {
+    let operand = crate::github::normalize_tag(operand);
     let parts: Vec<&str> = operand.split('.').collect();
     if parts.len() > 2
         || !is_plain_numeric_operand(operand)
@@ -1438,7 +1477,11 @@ fn caret_components(version: &str) -> Vec<&str> {
 /// Tokens are delimited by whitespace, `|`, and `,`; wildcard-led or unparseable carets are
 /// left untouched. `bound_sep` joins the two bounds of a replaced caret (`" "` for npm-style
 /// grammars, `", "` for Cargo's comma-separated one, whose parser rejects a bare space).
-fn relax_caret_floors(requirement: &str, bound_sep: &str) -> Option<String> {
+fn relax_caret_floors(
+    requirement: &str,
+    bound_sep: &str,
+    caret_bound: CaretBound,
+) -> Option<String> {
     let is_sep = |c: char| c.is_whitespace() || matches!(c, '|' | ',');
     let mut out = String::with_capacity(requirement.len());
     let mut replaced = false;
@@ -1453,7 +1496,7 @@ fn relax_caret_floors(requirement: &str, bound_sep: &str) -> Option<String> {
                 return None;
             }
             let lower = parse_caret_components(effective)?;
-            Some((lower[0], caret_upper_bound(lower, effective)?))
+            Some((lower[0], caret_bound.upper_bound(lower, effective)?))
         });
         match bound {
             Some((floor_major, [major, minor, patch])) => {
@@ -1487,8 +1530,12 @@ fn relax_caret_floors(requirement: &str, bound_sep: &str) -> Option<String> {
 /// Returns `None` when `requirement` doesn't start with `^`, or what follows the `^` is not a
 /// single simple token (whitespace, `|`, or another comparator character: `^3 || ^4`,
 /// `^4.5 <4.7`) so the caller falls back to its own general-purpose check for every other shape.
-fn caret_admits_up_to_date(latest: &str, requirement: &str) -> Option<bool> {
-    let req = requirement.strip_prefix('^')?;
+fn caret_admits_up_to_date(
+    latest: &str,
+    requirement: &str,
+    caret_bound: CaretBound,
+) -> Option<bool> {
+    let req = requirement.strip_prefix('^')?.trim_start();
     if req.contains(|c: char| {
         c.is_whitespace() || matches!(c, '|' | '<' | '>' | '=' | '~' | '^' | ',')
     }) {
@@ -1516,7 +1563,11 @@ fn caret_admits_up_to_date(latest: &str, requirement: &str) -> Option<bool> {
         return Some(true);
     };
 
-    Some(caret_upper_bound(lower, effective_req_parts).is_none_or(|upper| candidate < upper))
+    Some(
+        caret_bound
+            .upper_bound(lower, effective_req_parts)
+            .is_none_or(|upper| candidate < upper),
+    )
 }
 
 /// The shared default verdict behind `RequirementResolution::is_requirement_up_to_date`.
@@ -1525,15 +1576,20 @@ fn up_to_date_via_heuristic<F: RequirementResolution + ?Sized>(
     requirement: BoundedVersionReq<'_>,
     latest: &ConcreteVersion,
 ) -> bool {
-    caret_admits_up_to_date(latest.as_str(), requirement.as_str()).unwrap_or_else(|| {
-        formatter.version_satisfies_bounded_requirement(latest, requirement)
-            || relax_caret_floors(requirement.as_str(), " ").is_some_and(|relaxed| {
-                let relaxed = VersionReq::new(relaxed);
-                BoundedVersionReq::new(&relaxed).is_some_and(|relaxed| {
-                    formatter.version_satisfies_bounded_requirement(latest, relaxed)
-                })
-            })
-    })
+    let caret_bound = formatter.caret_bound();
+    caret_admits_up_to_date(latest.as_str(), requirement.as_str(), caret_bound).unwrap_or_else(
+        || {
+            formatter.version_satisfies_bounded_requirement(latest, requirement)
+                || relax_caret_floors(requirement.as_str(), " ", caret_bound).is_some_and(
+                    |relaxed| {
+                        let relaxed = VersionReq::new(relaxed);
+                        BoundedVersionReq::new(&relaxed).is_some_and(|relaxed| {
+                            formatter.version_satisfies_bounded_requirement(latest, relaxed)
+                        })
+                    },
+                )
+        },
+    )
 }
 
 /// Whether `requirement`'s shape needs real range semantics: compound requirements, `=` pins,
@@ -1670,7 +1726,10 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
     requirement: BoundedVersionReq<'_>,
     latest: &ConcreteVersion,
 ) -> bool {
-    if let Some(admitted) = caret_admits_up_to_date(latest.as_str(), requirement.as_str()) {
+    let caret_bound = formatter.caret_bound();
+    if let Some(admitted) =
+        caret_admits_up_to_date(latest.as_str(), requirement.as_str(), caret_bound)
+    {
         return admitted;
     }
     let Some(matcher) = formatter.compile_bounded_requirement(requirement) else {
@@ -1686,7 +1745,7 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
     } else {
         " "
     };
-    let relaxed = relax_caret_floors(requirement.as_str(), bound_sep)
+    let relaxed = relax_caret_floors(requirement.as_str(), bound_sep, caret_bound)
         .map(VersionReq::new)
         .and_then(|relaxed| {
             BoundedVersionReq::new(&relaxed)
@@ -1753,6 +1812,14 @@ pub trait RequirementResolution: Send + Sync {
     /// ```
     fn is_well_formed_requirement(&self, _requirement: &VersionReq) -> bool {
         true
+    }
+
+    /// Where a `^` operand's range ends, consulted by the shared caret verdicts.
+    ///
+    /// Default: [`CaretBound::LeftmostNonZero`]. `deps-dart` overrides it with
+    /// [`CaretBound::NextBreaking`] (#2698).
+    fn caret_bound(&self) -> CaretBound {
+        CaretBound::LeftmostNonZero
     }
 
     /// Whether `+build` suffixes distinguish versions in this ecosystem's comparisons.
@@ -1943,7 +2010,9 @@ pub trait RequirementResolution: Send + Sync {
             };
 
             return candidate >= lower
-                && caret_upper_bound(lower, effective_req_parts)
+                && self
+                    .caret_bound()
+                    .upper_bound(lower, effective_req_parts)
                     .is_none_or(|upper| candidate < upper);
         }
 
@@ -5146,18 +5215,54 @@ mod tests {
         }
     }
 
+    /// #2685: a `v`-prefixed caret operand is rewritten like the bare one.
+    #[test]
+    fn test_zero_caret_rewrite_ignores_leading_v() {
+        for current in ["^0", "^0.0", "^v0", "^v0.0", "^V0.0"] {
+            assert_eq!(
+                format_version_replacing_by_shape(
+                    &ConcreteVersion::new("0.0.7"),
+                    current,
+                    BareMeaning::ExactPin,
+                    RewriteTarget::Update,
+                    || "0.0.7".to_string(),
+                ),
+                current
+            );
+        }
+    }
+
+    #[test]
+    fn test_partial_caret_rewrite_ignores_leading_v() {
+        for current in ["^0.4", "^v0.4"] {
+            assert_eq!(
+                format_version_replacing_by_shape(
+                    &ConcreteVersion::new("1.2.3"),
+                    current,
+                    BareMeaning::Caret,
+                    RewriteTarget::Update,
+                    || "1.2.3".to_string(),
+                ),
+                "1.2"
+            );
+        }
+    }
+
     /// #1656: `^`-prefixed compound requirements are not single carets and must not be
     /// mis-parsed by `caret_admits_up_to_date`.
     #[test]
     fn test_caret_admits_up_to_date_rejects_compound_shapes() {
         for requirement in ["^3 || ^4", "^4.5 <4.7", "^1 ^2", "^1, <2"] {
             assert_eq!(
-                caret_admits_up_to_date("4.1.0", requirement),
+                caret_admits_up_to_date("4.1.0", requirement, CaretBound::LeftmostNonZero),
                 None,
                 "{requirement}"
             );
         }
-        assert_eq!(caret_admits_up_to_date("4.1.0", "^4.0"), Some(true));
+        assert_eq!(
+            caret_admits_up_to_date("4.1.0", "^4.0", CaretBound::LeftmostNonZero),
+            Some(true)
+        );
     }
 
     #[test]
@@ -5272,23 +5377,29 @@ mod tests {
     #[test]
     fn test_relax_caret_floors() {
         assert_eq!(
-            relax_caret_floors("^1.5 <1.9", " ").as_deref(),
+            relax_caret_floors("^1.5 <1.9", " ", CaretBound::LeftmostNonZero).as_deref(),
             Some(">=1.0.0 <2.0.0 <1.9")
         );
         assert_eq!(
-            relax_caret_floors("^1.5,<1.9 || ^0.2", " ").as_deref(),
+            relax_caret_floors("^1.5,<1.9 || ^0.2", " ", CaretBound::LeftmostNonZero).as_deref(),
             Some(">=1.0.0 <2.0.0,<1.9 || >=0.0.0 <0.3.0")
         );
         assert_eq!(
-            relax_caret_floors("^1.5, <1.9", ", ").as_deref(),
+            relax_caret_floors("^1.5, <1.9", ", ", CaretBound::LeftmostNonZero).as_deref(),
             Some(">=1.0.0, <2.0.0, <1.9")
         );
         assert_eq!(
-            relax_caret_floors("^v1.5 <1.9", " ").as_deref(),
+            relax_caret_floors("^v1.5 <1.9", " ", CaretBound::LeftmostNonZero).as_deref(),
             Some(">=1.0.0 <2.0.0 <1.9")
         );
-        assert_eq!(relax_caret_floors("^x", " "), None);
-        assert_eq!(relax_caret_floors(">=1 <2", " "), None);
+        assert_eq!(
+            relax_caret_floors("^x", " ", CaretBound::LeftmostNonZero),
+            None
+        );
+        assert_eq!(
+            relax_caret_floors(">=1 <2", " ", CaretBound::LeftmostNonZero),
+            None
+        );
     }
 
     #[test]

@@ -611,6 +611,15 @@ fn parse_search_response(data: &[u8]) -> Result<Vec<ComposerPackage>> {
 impl deps_core::Registry for PackagistRegistry {
     deps_core::impl_registry_versions_method!(get_versions);
 
+    /// A padded `6.4.0` or a lock file's `6.4.0` is Packagist's `v6.4.0` tag.
+    fn is_same_release(
+        &self,
+        listed: &deps_core::ConcreteVersion,
+        used: &deps_core::ConcreteVersion,
+    ) -> bool {
+        crate::formatter::is_same_release(listed.as_str(), used.as_str())
+    }
+
     deps_core::impl_operator_index_methods!();
 
     /// Routes to [`PackagistRegistry::get_latest_matching`]'s inherent counterpart — see that

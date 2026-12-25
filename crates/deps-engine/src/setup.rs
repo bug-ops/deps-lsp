@@ -1493,8 +1493,9 @@ mod tests {
         use BareVersionAgreementExpectation::{Checked, DeliberateApproximation, LatentOnly};
 
         match id {
-            // Cargo and the `ConcreteIfFullVersion` ecosystems: a bare partial version is a
-            // real, distinct requirement shape from a bare full version, so both are checked.
+            // Cargo, Composer and the `ConcreteIfFullVersion` ecosystems: a bare partial version
+            // is a real requirement shape of its own, so both are checked. Composer reads it as
+            // exact, the others as a range.
             deps_core::EcosystemId::Cargo
             | deps_core::EcosystemId::Npm
             | deps_core::EcosystemId::Composer

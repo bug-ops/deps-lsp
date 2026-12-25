@@ -57,6 +57,21 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "dart", "requirement": "^ 1.0.0", "version": "1.5.0"}"#,
     ),
+    // #2693
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": ">=2.0.0-alpha <2.0.0", "version": "2.0.0-beta"}"#,
+    ),
+    // #2693
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "<2.0.0+1", "version": "2.0.0-beta"}"#,
+    ),
+    // #2709
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "^ 0.5.0", "version": "1.0.0"}"#,
+    ),
 ];
 
 const SUFFIXES: &[&str] = &[

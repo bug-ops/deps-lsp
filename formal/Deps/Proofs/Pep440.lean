@@ -128,11 +128,12 @@ theorem contains_iff (x : Version) (spec : Specifier) :
     · exact h
   cases op <;> dsimp only
   case equal => exact beq_iff_eq
-  case equalStar => simp [agree_iff, epoch, release]
+  case equalStar => simp [releaseInSeries, Pep440InSeries, agree_iff, epoch, release]
   case exactEqual => exact beq_iff_eq
   case notEqual => exact bne_iff_ne
   case notEqualStar =>
-    rw [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true', ← Bool.not_eq_true, agree_iff, epoch]
+    rw [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true', ← Bool.not_eq_true, releaseInSeries,
+      agree_iff, epoch, Pep440InSeries]
     by_cases h : bound.epoch = x.epoch <;> simp [h]
   case tildeEqual => simp [agree_iff, epoch, release, and_assoc]
   case greaterThanEqual =>
@@ -1848,10 +1849,15 @@ theorem pep440DocumentedForms : Deps.Spec.pep440DocumentedForms := by
         (requirement_plain (operator := ['~', '=']) (op := .tildeEqual) ha (by decide)
           (by decide) (by decide) fun _ => long)
         ((in_single _ _).trans (compatible_iff la)) accepted
-    · intro p q d long
-      have prefixed : (va.epoch = x.epoch ∧ Pep440Agree va.release x.release) ↔
-          (x.epoch = va.epoch ∧ va.release <+: x.release) := by
-        rw [agree_iff_prefix long]
+    · intro p q d
+      have long : va.release.length ≤
+          (x.release ++ List.replicate va.release.length 0).length := by
+        rw [List.length_append, List.length_replicate]
+        omega
+      have prefixed : (va.epoch = x.epoch ∧ Pep440InSeries va.release x.release) ↔
+          (x.epoch = va.epoch ∧
+            va.release <+: x.release ++ List.replicate va.release.length 0) := by
+        rw [Pep440InSeries, agree_iff_prefix long]
         exact and_congr_left fun _ => eq_comm
       constructor
       · refine means_of version

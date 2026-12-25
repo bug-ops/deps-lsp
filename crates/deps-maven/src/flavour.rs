@@ -1,7 +1,11 @@
 //! Build flavour of a Maven version, such as the `-jre` and `-android` builds of Guava.
 
+use std::ops::Range;
+
 use deps_core::edit::FixCandidates;
-use deps_core::{ConcreteVersion, VersionReq};
+use deps_core::{
+    ConcreteVersion, PreparedSelection, Registry, SelectionContext, Version, VersionReq,
+};
 
 use crate::version::compare_versions;
 
@@ -28,6 +32,17 @@ impl Flavour {
         Self::split(version).map(|(_, flavour)| flavour)
     }
 
+    /// The flavour a declared version names: `[1.0-android]` pins a version and Gradle's
+    /// `1.0-android!!` is a strict one.
+    fn declared(version: &str) -> Option<Self> {
+        Self::of(version.trim_end_matches([']', '!']))
+    }
+
+    /// Whether `version` can be offered to a document using this flavour.
+    fn accepts(self, version: &str) -> bool {
+        Self::of(version).is_none_or(|flavour| flavour == self)
+    }
+
     const fn suffix(self) -> &'static str {
         match self {
             Self::Jre => "-jre",
@@ -38,6 +53,76 @@ impl Flavour {
 
 fn without_flavour(version: &str) -> &str {
     Flavour::split(version).map_or(version, |(base, _)| base)
+}
+
+/// Latest selection for a document whose in-use versions share one flavour (#2688): releases of
+/// the other flavour are skipped, unflavoured ones are not.
+///
+/// The registry's own pick stands when the in-use versions name no flavour or disagree, or when
+/// the package lists no stable release of their flavour: an old pre-release would be "latest".
+/// Otherwise a range with no stable release to offer in that flavour yields no pick.
+pub(crate) struct FlavouredSelection<'a, R: ?Sized> {
+    registry: &'a R,
+    versions: &'a [Box<dyn Version>],
+    wanted: Option<Flavour>,
+}
+
+impl<'a, R: Registry + ?Sized> FlavouredSelection<'a, R> {
+    pub(crate) fn new(
+        registry: &'a R,
+        versions: &'a [Box<dyn Version>],
+        in_use: &[ConcreteVersion],
+    ) -> Self {
+        let mut flavours = in_use.iter().filter_map(|v| Flavour::declared(v.as_str()));
+        let wanted = flavours
+            .next()
+            .filter(|first| flavours.all(|other| other == *first))
+            .filter(|wanted| {
+                versions.iter().any(|v| {
+                    !v.is_prerelease() && Flavour::of(v.version_string().as_str()) == Some(*wanted)
+                })
+            });
+        Self {
+            registry,
+            versions,
+            wanted,
+        }
+    }
+}
+
+impl<R: Registry + ?Sized> PreparedSelection for FlavouredSelection<'_, R> {
+    fn select(
+        &self,
+        range: Range<usize>,
+        req: &VersionReq,
+        selection_context: &SelectionContext,
+    ) -> Option<usize> {
+        // Also bounds the walk below to one pass over the range.
+        if let Some(wanted) = self.wanted
+            && !self
+                .versions
+                .get(range.clone())?
+                .iter()
+                .any(|v| !v.is_prerelease() && wanted.accepts(v.version_string().as_str()))
+        {
+            return None;
+        }
+        let mut start = range.start;
+        loop {
+            let rest = self.versions.get(start..range.end)?;
+            let pick = self
+                .registry
+                .select_latest_matching(rest, req, selection_context)?;
+            let other_flavour = self.wanted.is_some_and(|wanted| {
+                rest.get(pick)
+                    .is_some_and(|v| !wanted.accepts(v.version_string().as_str()))
+            });
+            if !other_flavour {
+                return Some(start - range.start + pick);
+            }
+            start += pick + 1;
+        }
+    }
 }
 
 /// The build of the fix `target` in the flavour the dependency uses (#2657), or `None` to keep
@@ -51,9 +136,8 @@ pub(crate) fn preferred_build<'v>(
     declared: Option<&VersionReq>,
     candidates: &FixCandidates<'v>,
 ) -> Option<&'v ConcreteVersion> {
-    // `[1.0-android]` pins a version and Gradle's `1.0-android!!` is a strict one.
     let wanted = declared
-        .and_then(|requirement| Flavour::of(requirement.as_str().trim_end_matches([']', '!'])))
+        .and_then(|requirement| Flavour::declared(requirement.as_str()))
         .or_else(|| Flavour::of(candidates.latest().as_str()))?;
     let base = match Flavour::split(target) {
         Some((_, flavour)) if flavour == wanted => return None,
@@ -79,14 +163,165 @@ pub(crate) fn preferred_build<'v>(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use deps_core::RemovalStatus;
     use deps_core::edit::{FixTargetContext, resolve_recommended_fix};
     use deps_core::lsp_helpers::PackageVersions;
     use deps_core::osv::{Advisory, Capped, DependencyVulnerabilities, OsvVersion, VulnSeverity};
+    use deps_core::{HttpCache, existence_wildcard_req};
 
     use super::*;
-    use crate::MavenFormatter;
+    use crate::types::MavenVersion;
+    use crate::{MavenCentralRegistry, MavenFormatter};
+
+    /// The version latest selection takes from `listed[range]` for a document using `in_use`.
+    fn latest_in<'a>(listed: &[&'a str], range: Range<usize>, in_use: &[&str]) -> Option<&'a str> {
+        let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
+        let versions: Vec<Box<dyn Version>> = listed
+            .iter()
+            .map(|v| {
+                Box::new(MavenVersion {
+                    version: (*v).into(),
+                    published_at: None,
+                }) as Box<dyn Version>
+            })
+            .collect();
+        let in_use: Vec<_> = in_use.iter().map(|v| ConcreteVersion::new(*v)).collect();
+        let start = range.start;
+        registry
+            .prepare_selection_for(&versions, &in_use)
+            .select(
+                range,
+                &existence_wildcard_req(),
+                &SelectionContext::default(),
+            )
+            .map(|pick| listed[start + pick])
+    }
+
+    fn latest_for<'a>(listed: &[&'a str], in_use: &[&str]) -> Option<&'a str> {
+        latest_in(listed, 0..listed.len(), in_use)
+    }
+
+    /// `get_versions` order: the `<release>` entry first, the rest newest first.
+    const RELEASES: &[&str] = &[
+        "33.8.0-jre",
+        "33.8.0-android",
+        "33.7.2-jre",
+        "33.7.2-android",
+        "31.1-jre",
+        "31.1-android",
+        "r09",
+    ];
+
+    /// #2688: a plain update of `31.1-android` must not move it to the `-jre` build.
+    #[test]
+    fn latest_keeps_the_flavour_in_use() {
+        for (in_use, expected) in [
+            (&["31.1-android"][..], "33.8.0-android"),
+            (&["31.1-android!!"], "33.8.0-android"),
+            (&["31.1-jre"], "33.8.0-jre"),
+            (&["31.1"], "33.8.0-jre"),
+            (&[], "33.8.0-jre"),
+        ] {
+            assert_eq!(latest_for(RELEASES, in_use), Some(expected), "{in_use:?}");
+        }
+    }
+
+    /// The list is selected per package name, so two declarations share one latest.
+    #[test]
+    fn disagreeing_flavours_keep_the_registry_pick() {
+        assert_eq!(
+            latest_for(RELEASES, &["31.1-android", "31.1-jre"]),
+            Some("33.8.0-jre")
+        );
+        assert_eq!(
+            latest_for(RELEASES, &["31.1", "31.1-android"]),
+            Some("33.8.0-android")
+        );
+    }
+
+    #[test]
+    fn a_missing_twin_keeps_the_newest_release_of_the_flavour() {
+        let releases = ["34.0-jre", "33.0-jre", "33.0-android", "r09"];
+        assert_eq!(
+            latest_for(&releases, &["31.1-android"]),
+            Some("33.0-android")
+        );
+    }
+
+    #[test]
+    fn a_newer_unflavoured_release_is_not_skipped() {
+        let releases = ["34.0", "33.0-jre", "33.0-android"];
+        assert_eq!(latest_for(&releases, &["33.0-android"]), Some("34.0"));
+    }
+
+    #[test]
+    fn no_release_of_the_flavour_keeps_the_registry_pick() {
+        let releases = ["34.0-jre", "33.0-jre", "r09"];
+        assert_eq!(latest_for(&releases, &["31.1-android"]), Some("34.0-jre"));
+    }
+
+    #[test]
+    fn only_prereleases_of_the_flavour_keep_the_registry_pick() {
+        let releases = ["34.0-jre", "33.0-jre", "31.0-rc1-android"];
+        assert_eq!(latest_for(&releases, &["31.1-android"]), Some("34.0-jre"));
+    }
+
+    #[test]
+    fn a_sub_range_is_indexed_from_its_start() {
+        let end = RELEASES.len();
+        assert_eq!(
+            latest_in(RELEASES, 2..end, &["31.1-android"]),
+            Some("33.7.2-android")
+        );
+        assert_eq!(latest_in(RELEASES, 2..3, &["31.1-android"]), None);
+        assert_eq!(latest_in(RELEASES, 2..end + 1, &["31.1-android"]), None);
+    }
+
+    /// Counts how often selection reads whether a release is a pre-release.
+    struct Counted {
+        version: ConcreteVersion,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Version for Counted {
+        fn version_string(&self) -> &ConcreteVersion {
+            &self.version
+        }
+
+        fn is_prerelease(&self) -> bool {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            crate::version::is_prerelease(self.version.as_str())
+        }
+    }
+
+    #[test]
+    fn a_range_of_other_flavour_prereleases_is_read_once() {
+        let registry = MavenCentralRegistry::new(Arc::new(HttpCache::new()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let versions: Vec<Box<dyn Version>> = std::iter::once("2.0-android".to_string())
+            .chain((1..=64).rev().map(|n| format!("1.0-rc{n}-jre")))
+            .map(|version| {
+                Box::new(Counted {
+                    version: ConcreteVersion::new(version),
+                    reads: Arc::clone(&reads),
+                }) as Box<dyn Version>
+            })
+            .collect();
+        let selection =
+            registry.prepare_selection_for(&versions, &[ConcreteVersion::new("1.0-android")]);
+        reads.store(0, Ordering::Relaxed);
+
+        let pick = selection.select(
+            1..versions.len(),
+            &existence_wildcard_req(),
+            &SelectionContext::default(),
+        );
+
+        assert_eq!(pick, None);
+        assert!(reads.load(Ordering::Relaxed) < versions.len());
+    }
 
     fn target(fixed: &str, declared: &str, available: &[&str], flagged: &[&str]) -> Option<String> {
         let advisory = Advisory::new(

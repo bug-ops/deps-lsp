@@ -1,6 +1,7 @@
 import Deps.Spec.Dart
 import Deps.Proofs.Order
 import Deps.Proofs.Interval
+import Deps.Proofs.Heuristic
 
 /-!
 # Proofs for `Deps.Spec.Dart`
@@ -74,7 +75,7 @@ def AtBreak (s : Str) : Prop :=
 
 /-- Whether whitespace after this token is dropped. -/
 def endsOperator (token : Str) : Bool :=
-  token.getLast?.any fun c => c == '<' || c == '>' || c == '='
+  token.getLast?.any fun c => c == '<' || c == '>' || c == '=' || c == '^'
 
 theorem splitWhitespace_nil : splitWhitespace [] = [] := rfl
 
@@ -190,11 +191,11 @@ theorem split_drop (s : Str) (flag : Bool) :
           simp only [dropSpaceAfterOperator, hc, Bool.and_self, ↓reduceIte]
           exact ih _ (by simp) cs true rfl
         | false =>
-          have hop : (c == '<' || c == '>' || c == '=') = false := by
+          have hop : (c == '<' || c == '>' || c == '=' || c == '^') = false := by
             apply Bool.eq_false_iff.mpr
             intro h
             simp only [Bool.or_eq_true, beq_iff_eq] at h
-            rcases h with (rfl | rfl) | rfl <;> exact absurd hc (by decide)
+            rcases h with ((rfl | rfl) | rfl) | rfl <;> exact absurd hc (by decide)
           simp only [dropSpaceAfterOperator, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hop]
           rw [splitWhitespace_space hc]
           exact ih _ (by simp) cs false rfl
@@ -268,7 +269,7 @@ def StartsDigit (s : Str) : Prop :=
 
 /-- A clause whose operator is followed by its operand. -/
 def Shaped : Str → Prop
-  | '^' :: rest => rest.head? ≠ some '^'
+  | '^' :: rest => StartsDigit rest
   | '>' :: '=' :: rest => StartsDigit rest
   | '>' :: rest => StartsDigit rest
   | '<' :: '=' :: rest => StartsDigit rest
@@ -307,16 +308,10 @@ theorem shaped_compare {s : Str} (h : StartsDigit s) :
     split <;> simp_all
 
 /-- What follows the first token of a shaped text does not change its shape. -/
-theorem shaped_append {p u : Str} (h : Shaped p) (brk : AtBreak u) : Shaped (p ++ u) := by
+theorem shaped_append {p u : Str} (h : Shaped p) (_brk : AtBreak u) : Shaped (p ++ u) := by
   unfold Shaped at h
   split at h
-  · rename_i rest
-    show (rest ++ u).head? ≠ some '^'
-    cases rest with
-    | nil =>
-      intro hu
-      exact absurd (brk '^' hu) (by decide)
-    | cons x xs => simpa using h
+  · exact startsDigit_append h u
   · exact startsDigit_append h u
   · exact (shaped_compare (startsDigit_append h u)).2.1
   · exact startsDigit_append h u
@@ -356,9 +351,37 @@ theorem matchesCaret_iff (v floor : Str) :
       exact (h _ _ _ _ h1 h2).elim
     · simp
 
-theorem matchSingle_iff (v : Str) {c : Str} (shaped : Shaped c)
+theorem sameCore_iff (a b : Str) :
+    sameCore a b = true ↔ padCmp compare 0 (parse a).core (parse b).core = .eq := by
+  simp [sameCore]
+
+theorem isPrerelease_iff (a : Str) : isPrerelease a = true ↔ (parse a).pre ≠ none := by
+  simp [isPrerelease, Option.isSome_iff_ne_none]
+
+theorem floor_iff (t b : Str) :
+    hasPrereleaseFloorOf t b = true ↔ DartPreReleaseFloor (splitWhitespace t) b := by
+  simp only [hasPrereleaseFloorOf, DartPreReleaseFloor, DartPreReleaseAt, List.any_eq_true,
+    List.mem_filter, bne_iff_ne, ne_eq, Bool.and_eq_true, isPrerelease_iff, sameCore_iff,
+    and_assoc]
+  rfl
+
+theorem excluded_iff (v a t : Str) :
+    isExcludedPrerelease v a t = true ↔
+      IsDartPreReleaseOf v a ∧ ¬DartPreReleaseFloor (splitWhitespace t) a := by
+  have no : isPrerelease a = false ↔ (parse a).pre = none := by
+    simp [isPrerelease]
+  simp only [isExcludedPrerelease, IsDartPreReleaseOf, Bool.and_eq_true, Bool.not_eq_true',
+    isPrerelease_iff, sameCore_iff, no, ← floor_iff, Bool.not_eq_true, List.contains_eq_mem,
+    decide_eq_false_iff_not]
+  constructor
+  · rintro ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+    exact ⟨⟨h3, h1, h2, h4⟩, h5⟩
+  · rintro ⟨⟨h3, h1, h2, h4⟩, h5⟩
+    exact ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+
+theorem matchSingle_iff (v t : Str) {c : Str} (shaped : Shaped c)
     (last : ∀ x, c.getLast? = some x → isSpace x = false) :
-    matchSingle v c = true ↔ DartInClause v c := by
+    matchSingle v t c = true ↔ DartInClause v (splitWhitespace t) c := by
   have whole : trim c = c := by
     obtain ⟨d, tail, rfl, hd, _⟩ := shaped_head shaped
     refine trim_eq_self (fun x hx => ?_) last
@@ -369,12 +392,7 @@ theorem matchSingle_iff (v : Str) {c : Str} (shaped : Shaped c)
   unfold Shaped at shaped
   split at shaped
   · rename_i rest
-    have : rest.dropWhile (· == '^') = rest := by
-      cases rest with
-      | nil => rfl
-      | cons x xs =>
-        have : x ≠ '^' := by simpa using shaped
-        simp [this]
+    have : rest.dropWhile (· == '^') = rest := dropWhile_digit shaped (by decide)
     simp only [this, matchesCaret_iff, DartInClause]
   · rename_i rest
     have e := trim_operand (pre := ['>', '=']) shaped last
@@ -393,7 +411,7 @@ theorem matchSingle_iff (v : Str) {c : Str} (shaped : Shaped c)
     have d := dropWhile_digit (x := '<') shaped (by decide)
     obtain ⟨x, tail, rfl, hx⟩ := shaped
     have : x ≠ '=' := digit_ne hx (by decide)
-    simp [DartInClause, d, e]
+    simp [DartInClause, d, e, ← excluded_iff]
   · simp [DartInClause]
 
 theorem isOperand_spec {s : Str} (h : isOperand s = true) :
@@ -447,9 +465,7 @@ theorem merged_shaped (tokens : List Str) (detached : Bool) (ne : ∀ t ∈ toke
         · exact (shaped_compare digits).2.1
         · exact (shaped_compare digits).2.2.1
         · exact (shaped_compare digits).2.2.2
-        · show (d :: ds).head? ≠ some '^'
-          rw [hx]
-          simpa using digit_ne hd (by decide)
+        · exact digits
       have later := ih false ne' after.2
       simp only [mergeTokens, ends, Bool.false_eq_true, ↓reduceIte]
       refine ⟨fun p hp => ?_, fun h => ?_⟩
@@ -504,12 +520,12 @@ theorem merged_shaped (tokens : List Str) (detached : Bool) (ne : ∀ t ∈ toke
         rcases List.mem_cons.mp hp with rfl | hp
         · exact (shaped_compare digits).2.2.2
         · exact others p hp
-      · have ends : endsOperator ['^'] = false := by decide
-        simp only [mergeTokens, ends, Bool.false_eq_true, ↓reduceIte]
+      · have ends : endsOperator ['^'] = true := by decide
+        simp only [mergeTokens, ends, ↓reduceIte, eq]
         intro p hp
         rcases List.mem_cons.mp hp with rfl | hp
-        · simp [Shaped]
-        · exact later.1 p hp
+        · exact digits
+        · exact others p hp
 
 theorem splitWhitespace_mem {s p : Str} (h : p ∈ splitWhitespace s) : p ≠ [] ∧ Solid p := by
   induction hn : s.length using Nat.strongRecOn generalizing s with
@@ -577,21 +593,19 @@ theorem accepted_clauses {r : Str}
     exact Option.some.inj hx ▸ hy'
 
 theorem matches_iff (v : Str) {t : Str} (shaped : Shaped t)
-    (last : ∀ x, t.getLast? = some x → isSpace x = false)
     (pieces : ∀ p ∈ splitWhitespace t, Shaped p) :
-    matchesNormalized v t = true ↔ ∀ clause ∈ dartClauses t, DartInClause v clause := by
+    matchesNormalized v t = true ↔
+      ∀ clause ∈ dartClauses t, DartInClause v (dartClauses t) clause := by
   have other : (t.isEmpty || t == "any".toList || t == "*".toList) = false := by
     obtain ⟨d, tail, rfl, _, ha, hs⟩ := shaped_head shaped
     simp [ha, hs, show "any".toList = ['a', 'n', 'y'] from rfl,
       show "*".toList = ['*'] from rfl]
   unfold matchesNormalized dartClauses
   simp only [other, Bool.false_eq_true, ↓reduceIte]
-  split
-  · rw [List.all_eq_true]
-    refine forall_congr' fun p => imp_congr_right fun hp => ?_
-    have solid := (splitWhitespace_mem hp).2
-    exact matchSingle_iff v (pieces p hp) fun x hx => solid x (List.mem_of_getLast? hx)
-  · simp [matchSingle_iff v shaped last]
+  rw [List.all_eq_true]
+  refine forall_congr' fun p => imp_congr_right fun hp => ?_
+  have solid := (splitWhitespace_mem hp).2
+  exact matchSingle_iff v t (pieces p hp) fun x hx => solid x (List.mem_of_getLast? hx)
 
 end Clauses
 
@@ -611,9 +625,9 @@ theorem dartDenotation : Deps.Spec.dartDenotation := by
       intro h
       rw [h] at ok
       exact absurd ok (by decide)
-    obtain ⟨shaped, last, pieces⟩ := accepted_clauses ne ok
+    obtain ⟨shaped, _, pieces⟩ := accepted_clauses ne ok
     simp only [notAny, false_or]
-    exact matches_iff v shaped last pieces
+    exact matches_iff v shaped pieces
 
 section Documented
 
@@ -629,22 +643,31 @@ theorem operand_facts {a : Str} (h : IsDartOperand a) :
 theorem normalize_solid {s : Str} (h : Solid s) : normalize s = s := by
   rw [normalize, trim_of_no_space h, drop_solid h]
 
-/-- A one-clause requirement means its clause. -/
-theorem means_clause {v r : Str} (solid : Solid r) (shaped : Shaped r) {meaning : Prop}
-    (h : DartInClause v r ↔ meaning) : DartMeans v r meaning := by
+/-- A requirement that normalizes to one clause means that clause. -/
+theorem means_normalized {v r s : Str} (same : normalize r = s) (solid : Solid s)
+    (shaped : Shaped s) {meaning : Prop} (h : DartInClause v [s] s ↔ meaning) :
+    DartMeans v r meaning := by
   intro ⟨_, bounded⟩
-  have other : (r.isEmpty || r == "any".toList || r == "*".toList) = false := by
+  have other : (s.isEmpty || s == "any".toList || s == "*".toList) = false := by
     obtain ⟨d, tail, rfl, _, ha, hs⟩ := shaped_head shaped
     simp [ha, hs, show "any".toList = ['a', 'n', 'y'] from rfl,
       show "*".toList = ['*'] from rfl]
-  have space : r.contains ' ' = false := by
-    apply Bool.eq_false_iff.mpr
-    intro hc
-    exact absurd (solid ' ' (by simpa using hc)) (by decide)
-  have last : ∀ x, r.getLast? = some x → isSpace x = false :=
+  have ne : s ≠ [] := by
+    obtain ⟨d, tail, rfl, _⟩ := shaped_head shaped
+    simp
+  have tokens : splitWhitespace s = [s] := by
+    have h := splitWhitespace_token (rest := []) ne solid (by simp [AtBreak])
+    rwa [List.append_nil, splitWhitespace_nil] at h
+  have last : ∀ x, s.getLast? = some x → isSpace x = false :=
     fun x hx => solid x (List.mem_of_getLast? hx)
-  simp only [satisfies, bounded, Bool.true_and, normalize_solid solid, matchesNormalized, other,
-    space, Bool.false_eq_true, ↓reduceIte, matchSingle_iff v shaped last, h]
+  simp only [satisfies, bounded, Bool.true_and, same, matchesNormalized, other,
+    Bool.false_eq_true, ↓reduceIte, tokens, List.all_cons, List.all_nil, Bool.and_true,
+    matchSingle_iff v s shaped last, h]
+
+/-- A one-clause requirement means its clause. -/
+theorem means_clause {v r : Str} (solid : Solid r) (shaped : Shaped r) {meaning : Prop}
+    (h : DartInClause v [r] r ↔ meaning) : DartMeans v r meaning :=
+  means_normalized (normalize_solid solid) solid shaped h
 
 theorem solid_cons {c : Char} {s : Str} (hc : isSpace c = false) (h : Solid s) :
     Solid (c :: s) := fun x hx =>
@@ -652,7 +675,8 @@ theorem solid_cons {c : Char} {s : Str} (hc : isSpace c = false) (h : Solid s) :
 
 theorem range_means {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) :
     DartMeans v (['>', '='] ++ a ++ [' ', '<'] ++ b)
-      (compareVersions v a ≠ .lt ∧ compareVersions v b = .lt) := by
+      (compareVersions v a ≠ .lt ∧ compareVersions v b = .lt ∧
+        ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b)) := by
   intro ⟨_, bounded⟩
   obtain ⟨da, sa, ca⟩ := operand_facts ha
   obtain ⟨db, sb, cb⟩ := operand_facts hb
@@ -697,20 +721,29 @@ theorem range_means {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) 
       (((['>', '='] ++ a) ++ ' ' :: '<' :: b) == "any".toList) = false ∧
       (((['>', '='] ++ a) ++ ' ' :: '<' :: b) == "*".toList) = false := by
     simp [show "any".toList = ['a', 'n', 'y'] from rfl, show "*".toList = ['*'] from rfl]
-  have space : ((['>', '='] ++ a) ++ ' ' :: '<' :: b).contains ' ' = true := by simp
   have first : Shaped (['>', '='] ++ a) := da
   have second : Shaped ('<' :: b) := (shaped_compare db).1
-  have below : DartInClause v ('<' :: b) ↔ compareVersions v b = .lt := by
+  have floor : DartPreReleaseFloor [['>', '='] ++ a, '<' :: b] b ↔ DartPreReleaseAt a b := by
+    obtain ⟨d, t, rfl, hd⟩ := da
+    have h1 : d ≠ '>' := digit_ne hd (by decide)
+    have h2 : d ≠ '=' := digit_ne hd (by decide)
+    have h3 : d ≠ '^' := digit_ne hd (by decide)
+    simp [DartPreReleaseFloor, h1, h2, h3]
+  have below : DartInClause v [['>', '='] ++ a, '<' :: b] ('<' :: b) ↔
+      compareVersions v b = .lt ∧ ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b) := by
+    rw [← floor]
     obtain ⟨d, t, rfl, hd⟩ := db
     have : d ≠ '=' := digit_ne hd (by decide)
     simp [DartInClause, this]
+  have lowerIn : DartInClause v [['>', '='] ++ a, '<' :: b] (['>', '='] ++ a) ↔
+      compareVersions v a ≠ .lt := by
+    simp [DartInClause]
   rw [text]
   simp only [satisfies, ← text, bounded, Bool.true_and]
   rw [text, same]
   simp only [matchesNormalized, other.1, other.2.1, other.2.2, Bool.or_self, Bool.false_eq_true,
-    ↓reduceIte, space, tokens, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
-    matchSingle_iff v first lowerLast, matchSingle_iff v second upperLast, below]
-  simp [DartInClause]
+    ↓reduceIte, tokens, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
+    matchSingle_iff v _ first lowerLast, matchSingle_iff v _ second upperLast, below, lowerIn]
 
 theorem documentedComparators : dartDocumentedComparators := by
   intro v a b ha hb
@@ -724,14 +757,17 @@ theorem documentedComparators : dartDocumentedComparators := by
   have notGreater : d ≠ '>' := digit_ne hd (by decide)
   have notLess : d ≠ '<' := digit_ne hd (by decide)
   have digits : StartsDigit a := ⟨d, tail, eq, hd⟩
-  have less : DartMeans v (['<'] ++ a) (compareVersions v a = .lt) :=
-    means_clause (solid_cons h2 sa) (shaped_compare digits).1 (by simp [eq, DartInClause, notEq])
+  have less : DartMeans v (['<'] ++ a) (compareVersions v a = .lt ∧ ¬IsDartPreReleaseOf v a) := by
+    refine means_clause (solid_cons h2 sa) (shaped_compare digits).1 ?_
+    have floor : ¬DartPreReleaseFloor ['<' :: a] a := by simp [DartPreReleaseFloor]
+    rw [eq] at floor ⊢
+    simp [DartInClause, notEq, floor]
   refine ⟨means_clause sa (shaped_of_digit digits)
       (by simp [eq, DartInClause, notCaret, notGreater, notLess]),
     means_clause (solid_cons h1 sa) (shaped_compare digits).2.1 (by simp [eq, DartInClause, notEq]),
     means_clause (solid_cons h1 (solid_cons h3 sa)) digits (by simp [DartInClause]),
     means_clause (solid_cons h2 (solid_cons h3 sa)) digits (by simp [DartInClause]),
-    ?_, fun _ => less, fun _ => range_means ha hb⟩
+    ?_, less, range_means ha hb⟩
   · intro ⟨_, bounded⟩
     have : satisfies v ['a', 'n', 'y'] = true := by
       simp only [satisfies, bounded, Bool.true_and]
@@ -775,21 +811,46 @@ theorem documentedCaret : dartDocumentedCaret := by
     · exact (numeric_solid hb z h).1
     · subst h; decide
     · exact (numeric_solid hc z h).1
-  have head : floor.head? ≠ some '^' := by
+  have digits : StartsDigit floor := by
     obtain ⟨ne, digits⟩ := numeric_mem ha
     obtain ⟨d, tail, eq⟩ := List.exists_cons_of_ne_nil ne
-    have : d ≠ '^' := digit_ne (digits d (by simp [eq])) (by decide)
-    simp [floor, eq, this]
-  refine means_clause (solid_cons (by decide) solidFloor) (show Shaped ('^' :: floor) from head) ?_
+    exact ⟨d, tail ++ '.' :: b ++ '.' :: c, by simp [floor, eq], digits d (by simp [eq])⟩
+  have solid : Solid ('^' :: floor) := solid_cons (by decide) solidFloor
+  have spaced : normalize ('^' :: ' ' :: floor) = '^' :: floor := by
+    have ne : floor ≠ [] := by obtain ⟨d, t, e, _⟩ := digits; simp [e]
+    have whole : trim ('^' :: ' ' :: floor) = '^' :: ' ' :: floor := by
+      refine trim_eq_self (fun z hz => ?_) (fun z hz => ?_)
+      · simp only [List.head?_cons, Option.some.injEq] at hz
+        subst hz
+        decide
+      · rw [List.getLast?_cons_cons, List.getLast?_cons,
+          List.getLast?_eq_some_getLast ne] at hz
+        simp only [Option.getD_some, Option.some.injEq] at hz
+        exact hz ▸ solidFloor _ (List.getLast_mem ne)
+    have drop : dropSpaceAfterOperator true (' ' :: floor) =
+        dropSpaceAfterOperator true floor := by
+      simp [dropSpaceAfterOperator, show isSpace ' ' = true by decide]
+    have keep : dropSpaceAfterOperator false ('^' :: ' ' :: floor) =
+        '^' :: dropSpaceAfterOperator true (' ' :: floor) := by
+      simp [dropSpaceAfterOperator]
+    rw [normalize, whole, keep, drop, drop_solid solidFloor]
   obtain ⟨tail, hv⟩ := caretParts_two (rest := rest) hx hy sx sy
   obtain ⟨tail', hf⟩ := caretParts_two (rest := c) ha hb sa sb
-  change _ ∧ DartSameSeries (caretParts v) (caretParts floor) ↔ _
-  rw [show caretParts v = _ from hv, show caretParts floor = _ from hf]
-  simp [DartSameSeries]
+  intro meaning
+  have clause : DartInClause v ['^' :: floor] ('^' :: floor) ↔ meaning := by
+    change _ ∧ DartSameSeries (caretParts v) (caretParts floor) ↔ _
+    rw [show caretParts v = _ from hv, show caretParts floor = _ from hf]
+    simp [meaning, DartSameSeries]
+  exact ⟨means_clause solid digits clause, means_normalized spaced solid digits clause⟩
 
 end Documented
 
 theorem dartDocumentedForms : Deps.Spec.dartDocumentedForms :=
   ⟨documentedComparators, documentedCaret⟩
+
+theorem dartUpToDate : Deps.Spec.dartUpToDate := by
+  intro g u w M m p n q hg hu hw hM hm hp hn hq
+  exact heuristicCaretChecksUpperBound .nextBreaking Deps.Model.Dart.satisfies g u w M m p n q hg hu
+    hw hM hm hp hn hq
 
 end Deps.Proofs

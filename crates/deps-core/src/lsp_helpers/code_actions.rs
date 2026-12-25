@@ -1124,11 +1124,17 @@ where
     // Threads `parse_result`'s own `SelectionContext` (e.g. Composer's
     // `minimum-stability`, #1433) so this action never disagrees with hover/diagnostics
     // about what "latest" means for the same dependency.
-    let latest_idx = registry.select_latest_matching(
-        registry_versions,
-        &crate::existence_wildcard_req(),
-        &parse_result.selection_context(),
-    );
+    let cached_latest = versions.cached_for(&key).map(|cached| &cached.latest);
+    let latest_idx = registry
+        .prepare_selection_for(
+            registry_versions,
+            cached_latest.map_or(&[][..], std::slice::from_ref),
+        )
+        .select(
+            0..registry_versions.len(),
+            &crate::existence_wildcard_req(),
+            &parse_result.selection_context(),
+        );
     let mut display_items =
         prepare_version_display_items(registry_versions, dep.name(), latest_idx);
     let in_use = versions.ecosystem.and_then(|ecosystem| {
@@ -3868,6 +3874,95 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// #2688: the "Update to" actions take the cached latest as the selection's in-use hint.
+    #[tokio::test]
+    async fn test_refactor_latest_selects_with_the_cached_latest_as_hint() {
+        struct SecondForHint;
+
+        impl crate::PreparedSelection for SecondForHint {
+            fn select(
+                &self,
+                _range: std::ops::Range<usize>,
+                _req: &VersionReq,
+                _selection_context: &crate::SelectionContext,
+            ) -> Option<usize> {
+                Some(1)
+            }
+        }
+
+        struct BuildsRegistry;
+
+        impl crate::Registry for BuildsRegistry {
+            fn get_versions<'a>(
+                &'a self,
+                _name: &'a crate::PackageName,
+            ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn Version>>>>
+            {
+                Box::pin(std::future::ready(Ok(["2.0.0-jre", "2.0.0-android"]
+                    .map(|v| Box::new(crate::test_util::MockVersion::new(v)) as Box<dyn Version>)
+                    .into())))
+            }
+
+            fn get_latest_matching<'a>(
+                &'a self,
+                _name: &'a crate::PackageName,
+                _req: &'a VersionReq,
+                _selection_context: &'a crate::SelectionContext,
+            ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Option<Box<dyn Version>>>>
+            {
+                Box::pin(std::future::ready(Ok(None)))
+            }
+
+            fn search_raw<'a>(
+                &'a self,
+                _query: &'a str,
+                _limit: usize,
+            ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Metadata>>>>
+            {
+                Box::pin(std::future::ready(Ok(Vec::new())))
+            }
+
+            fn prepare_selection_for<'a>(
+                &'a self,
+                _versions: &'a [Box<dyn Version>],
+                in_use: &[ConcreteVersion],
+            ) -> Box<dyn crate::PreparedSelection + 'a> {
+                assert_eq!(in_use, [ConcreteVersion::new("2.0.0-android")]);
+                Box::new(SecondForHint)
+            }
+        }
+
+        let (dep, version_range, content) = vulnerable_dep("1.0.0");
+        let parse_result = MockParseResult {
+            deps: vec![dep],
+            uri: crate::test_util::test_uri("/test/Cargo.toml"),
+        };
+        let cached = HashMap::from([(
+            NormalizedName::for_test("pkg"),
+            crate::lsp_helpers::PackageVersions::latest_only("2.0.0-android"),
+        )]);
+        let resolved = HashMap::new();
+
+        let actions = generate_code_actions(
+            &parse_result,
+            version_range.start,
+            parse_result.uri(),
+            VersionData::new(&cached, &resolved),
+            crate::FreshnessSettings::Disabled,
+            &content,
+            &BuildsRegistry,
+            &MOCK_FORMATTER,
+        )
+        .await;
+
+        let titles = refactor_titles(&actions);
+        assert_eq!(
+            titles.first(),
+            Some(&"2.0.0-android (latest)"),
+            "{titles:?}"
+        );
     }
 
     const MIXED_HEAD: [(&str, bool); 4] = [

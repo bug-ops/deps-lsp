@@ -58,6 +58,22 @@ def upperBound (lower : Triple) (count : Nat) : Option Triple :=
   | 1 => (increment lower.minor).map fun n => ⟨lower.major, n, 0⟩
   | _ => (increment lower.patch).map fun n => ⟨lower.major, lower.minor, n⟩
 
+/-- `CaretBound`: where the range of a `^` operand ends. -/
+inductive CaretBound where
+  /-- npm, Cargo, Composer: the left-most non-zero given component. -/
+  | leftmostNonZero
+  /-- pub: the next breaking version. -/
+  | nextBreaking
+  deriving DecidableEq, Repr
+
+/-- `CaretBound::upper_bound`. -/
+def CaretBound.upper (bound : CaretBound) (lower : Triple) (count : Nat) : Option Triple :=
+  match bound with
+  | .leftmostNonZero => upperBound lower count
+  | .nextBreaking =>
+    if lower.major = 0 then (increment lower.minor).map fun n => ⟨0, n, 0⟩
+    else (increment lower.major).map fun n => ⟨n, 0, 0⟩
+
 /-- `strip_version_suffix`. -/
 def stripSuffix (version : Str) : Str :=
   version.takeWhile fun c => !(c == '-' || c == '+')
@@ -77,33 +93,33 @@ def isTokenSeparator (c : Char) : Bool :=
   isSpace c || c == '|' || c == ','
 
 /-- The replacement of one `^` token, or `none` when the token stays. -/
-def relaxToken : Str → Option Str
+def relaxToken (bound : CaretBound) : Str → Option Str
   | '^' :: body =>
     let effective := truncateAtWildcard (caretComponents body)
     if effective.isEmpty then none
     else
       (parseComponents effective).bind fun lower =>
-        (upperBound lower effective.length).map fun upper =>
+        (bound.upper lower effective.length).map fun upper =>
           ">=".toList ++ (toString lower.major).toList ++ ".0.0 <".toList ++
             (toString upper.major).toList ++ '.' :: (toString upper.minor).toList ++
             '.' :: (toString upper.patch).toList
   | _ => none
 
 /-- The loop of `relax_caret_floors`; `token` is the pending token, reversed. -/
-def relaxFrom (token : Str) : Str → Str × Bool
+def relaxFrom (bound : CaretBound) (token : Str) : Str → Str × Bool
   | [] =>
     let text := token.reverse
-    ((relaxToken text).getD text, (relaxToken text).isSome)
+    ((relaxToken bound text).getD text, (relaxToken bound text).isSome)
   | c :: cs =>
     if isTokenSeparator c then
       let text := token.reverse
-      let (rest, replaced) := relaxFrom [] cs
-      ((relaxToken text).getD text ++ c :: rest, (relaxToken text).isSome || replaced)
-    else relaxFrom (c :: token) cs
+      let (rest, replaced) := relaxFrom bound [] cs
+      ((relaxToken bound text).getD text ++ c :: rest, (relaxToken bound text).isSome || replaced)
+    else relaxFrom bound (c :: token) cs
 
 /-- `relax_caret_floors` with `" "` between the bounds. -/
-def relaxCaretFloors (requirement : Str) : Option Str :=
-  let (text, replaced) := relaxFrom [] requirement
+def relaxCaretFloors (bound : CaretBound) (requirement : Str) : Option Str :=
+  let (text, replaced) := relaxFrom bound [] requirement
   if replaced then some text else none
 
 /-- A character that makes a `^` requirement more than one token. -/
@@ -111,8 +127,9 @@ def isCompoundChar (c : Char) : Bool :=
   isSpace c || c == '|' || c == '<' || c == '>' || c == '=' || c == '~' || c == '^' || c == ','
 
 /-- `caret_admits_up_to_date`; `none` leaves the decision to `satisfies`. -/
-def caretAdmits (latest : Str) : Str → Option Bool
-  | '^' :: body =>
+def caretAdmits (bound : CaretBound) (latest : Str) : Str → Option Bool
+  | '^' :: rest =>
+    let body := rest.dropWhile isSpace
     if body.any isCompoundChar then none
     else
       let required := caretComponents body
@@ -128,16 +145,17 @@ def caretAdmits (latest : Str) : Str → Option Bool
         else
           match parseComponents effective, parseComponents actual with
           | some lower, some candidate =>
-            some ((upperBound lower effective.length).all fun upper =>
+            some ((bound.upper lower effective.length).all fun upper =>
               cmpTriple candidate upper == .lt)
           | _, _ => some true
   | _ => none
 
 /-- `is_bounded_requirement_up_to_date` by default. -/
-def upToDate (satisfies : Str → Str → Bool) (requirement latest : Str) : Bool :=
-  (caretAdmits latest requirement).getD <|
+def upToDate (bound : CaretBound) (satisfies : Str → Str → Bool) (requirement latest : Str) :
+    Bool :=
+  (caretAdmits bound latest requirement).getD <|
     satisfies latest requirement ||
-      (relaxCaretFloors requirement).any fun relaxed =>
+      (relaxCaretFloors bound requirement).any fun relaxed =>
         isBounded relaxed && satisfies latest relaxed
 
 end Deps.Model.Heuristic

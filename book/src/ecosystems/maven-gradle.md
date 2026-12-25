@@ -491,6 +491,23 @@ Versions are now ranked with correct Maven semantics:
 
 These fixes ensure hover's "Recent versions" list and completion sort order match Maven's actual version ordering.
 
+## `-jre` and `-android` Builds
+
+Libraries such as Guava publish each release as two builds, `-jre` and `-android`. The build you
+already use is kept: with `31.1-android` declared, the latest version is `33.8.0-android`, not
+`33.8.0-jre`. This applies to diagnostics, inlay hints, code lenses, hover, update actions and
+`deps-cli update`. Version completion also marks the declared build as `(latest)`.
+
+- The build is taken from the version in use: the Gradle lock file when it has one, otherwise the
+  declared version.
+- A newer release published only for the other build is not reported. Releases without either
+  suffix are still considered.
+- A package declared twice with different builds gets no preference.
+
+Security fixes keep a build too, but choose it differently: it comes from the declared version, or
+from the registry's latest release if that names none, never from the lock file. See
+[`--security-only`](../cli.md#default-mode-vs---security-only).
+
 ## Version Range Matching
 
 `version_satisfies_requirement` recognizes bracket-interval range syntax instead of only exact string equality, so a dependency pinned to a range no longer always renders as "outdated":

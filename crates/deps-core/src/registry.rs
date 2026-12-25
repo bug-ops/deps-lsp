@@ -483,6 +483,67 @@ pub trait Registry: Send + Sync + RegistryAny {
         })
     }
 
+    /// [`prepare_selection`](Self::prepare_selection) for a document that already uses `in_use`
+    /// of the package.
+    ///
+    /// Overridden where one release ships as several builds (Maven's `-jre` and `-android`), so
+    /// that "latest" stays the build in use. Such a selection may skip releases
+    /// `select_latest_matching` would take, so it is exempt from the agreement
+    /// [`PreparedSelection::select`] states. `in_use` is empty when no version is known.
+    ///
+    /// Default: [`prepare_selection`](Self::prepare_selection), ignoring `in_use`.
+    ///
+    /// `in_use` entries are resolved versions or declared requirements, so an implementor must
+    /// accept text it cannot read as a version.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::{ConcreteVersion, Registry, SelectionContext, Version, VersionReq};
+    /// # use deps_core::ecosystem::BoxFuture;
+    /// # use deps_core::{Metadata, PackageName, Result};
+    ///
+    /// struct Newest;
+    /// # impl Registry for Newest {
+    /// #     fn get_versions<'a>(&'a self, _: &'a PackageName) -> BoxFuture<'a, Result<Vec<Box<dyn Version>>>> {
+    /// #         Box::pin(async { Ok(Vec::new()) })
+    /// #     }
+    /// #     fn get_latest_matching<'a>(&'a self, _: &'a PackageName, _: &'a VersionReq, _: &'a SelectionContext) -> BoxFuture<'a, Result<Option<Box<dyn Version>>>> {
+    /// #         Box::pin(async { Ok(None) })
+    /// #     }
+    /// #     fn search_raw<'a>(&'a self, _: &'a str, _: usize) -> BoxFuture<'a, Result<Vec<Box<dyn Metadata>>>> {
+    /// #         Box::pin(async { Ok(Vec::new()) })
+    /// #     }
+    /// #     fn select_latest_matching(&self, versions: &[Box<dyn Version>], _: &VersionReq, _: &SelectionContext) -> Option<usize> {
+    /// #         (!versions.is_empty()).then_some(0)
+    /// #     }
+    /// # }
+    ///
+    /// // `Newest` picks the first entry and keeps the default hook, so the hint changes nothing.
+    /// let in_use = [ConcreteVersion::new("1.0.0-android")];
+    /// let selection = Newest.prepare_selection_for(&[], &in_use);
+    /// let picked = selection.select(0..0, &VersionReq::new("*"), &SelectionContext::none());
+    /// assert_eq!(picked, None);
+    /// ```
+    fn prepare_selection_for<'a>(
+        &'a self,
+        versions: &'a [Box<dyn Version>],
+        _in_use: &[ConcreteVersion],
+    ) -> Box<dyn PreparedSelection + 'a> {
+        self.prepare_selection(versions)
+    }
+
+    /// Whether `used`, a version the project has, names the release listed as `listed`.
+    ///
+    /// Callers that look an in-use version up in [`get_versions`](Self::get_versions) results
+    /// compare with this. Implementors must accept equal texts; override where the ecosystem
+    /// spells one release several ways (Composer's `v6.4.0` and `6.4.0`).
+    ///
+    /// Default: equal texts.
+    fn is_same_release(&self, listed: &ConcreteVersion, used: &ConcreteVersion) -> bool {
+        listed == used
+    }
+
     /// Whether [`get_versions`](Self::get_versions) results carry meaningful
     /// per-version yank/deprecation data via [`Version::removal_status`].
     ///
@@ -624,7 +685,7 @@ impl FetchDeadline {
 
 /// Repeated "latest matching" selection over one prepared version list.
 ///
-/// Built by [`Registry::prepare_selection`].
+/// Built by [`Registry::prepare_selection`] or [`Registry::prepare_selection_for`].
 ///
 /// # Examples
 ///
