@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
-- **deps-composer, deps-core**: a bare partial Composer version such as `1.2` is now the exact version `1.2.0`, no longer a prefix (#2704)
+- **deps-composer, deps-core**: a bare partial Composer version such as `1.2` is now the exact version `1.2.0`, no longer a prefix (#2704, #2724)
 - **deps-core, deps-pypi**: `PipSource::UnreadInclude` carries its target, `OperatorNoticeCause` gains `SourceUnread`, `OperatorNotice::setting` returns an `Option`, and `DepsError` gains `IndexEntryMissing` (#2660, #2640, #2682)
 - **deps-cli**: `ReleaseAgeNote` gains `NoPublishDate` (#2640, #2682)
 - **deps-core, deps-cli**: `RewriteRestriction`, `VulnFixSkip` and `NotEditable` gain `CentralVersion` (#2655, #2682)
@@ -59,16 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
-- **deps-composer**: `<` and `>=` bounds and hyphen lower edges compare with the `-dev` form (#2694)
-- **deps-composer**: tilde compares all four numeric segments and ignores the stability suffix (#2700)
-- **deps-composer**: stability flags are stripped per `||` branch and no longer change caret verdicts (#2708, #2684)
-- **deps-composer**: a `@flag` on a comparator now sets the stability of its bound, and `1.0.0` no longer admits `1.0.0-patch` (#2694)
-- **deps-dart**: exclusive upper bounds reject pre-releases, `^0.0.x` is bounded at `0.1.0`, and tab or spaced-caret constraints parse correctly (#2693, #2698, #2697, #2709)
-- **deps-core**: caret rewrite strips a leading `v` (#2685)
-- **all ecosystems**: a single spaced caret `^ X` gets the same up-to-date verdict as `^X` (#2709)
-- **deps-maven, deps-core, deps-engine**: latest selection keeps the `-jre` or `-android` build in use (#2688)
-- **deps-gradle**: version catalog values with surrounding spaces are matched trimmed (#2707)
-- **deps-pypi**: `==V.*` and `!=V.*` zero-pad a shorter candidate version (#2699)
+- **deps-composer**: `<` and `>=` bounds and hyphen lower edges compare with the `-dev` form (#2694, #2724)
+- **deps-composer**: tilde compares all four numeric segments and ignores the stability suffix (#2700, #2724)
+- **deps-composer**: stability flags are stripped per `||` branch and no longer change caret verdicts (#2708, #2684, #2724)
+- **deps-composer**: a `@flag` on a comparator now sets the stability of its bound, and `1.0.0` no longer admits `1.0.0-patch` (#2694, #2724)
+- **deps-dart**: exclusive upper bounds reject pre-releases, `^0.0.x` is bounded at `0.1.0`, and tab or spaced-caret constraints parse correctly (#2693, #2698, #2697, #2709, #2724)
+- **deps-core**: caret rewrite strips a leading `v` (#2685, #2724)
+- **all ecosystems**: a single spaced caret `^ X` gets the same up-to-date verdict as `^X` (#2709, #2724)
+- **deps-maven, deps-core, deps-engine**: latest selection keeps the `-jre` or `-android` build in use (#2688, #2724)
+- **deps-gradle**: version catalog values with surrounding spaces are matched trimmed (#2707, #2724)
+- **deps-pypi**: `==V.*` and `!=V.*` zero-pad a shorter candidate version (#2699, #2724)
 - **deps-core, composer, npm, deno**: a leading `v` on the latest version or a caret requirement no longer reports the dependency outdated (#2687)
 - **deps-lsp**: package-name completion offers nothing when routing keeps the name off the public registry or no state of the manifest can be read (#2679)
 - **swift, pre-commit, github-actions**: a name the project takes from another git host, a local path or (Swift) a computed URL is no longer looked up on GitHub (#2679)
