@@ -862,11 +862,19 @@ name = "deps-formal-tests"
 version = "8.0.0"
 dependencies = [
  "deps-bundler",
+ "deps-composer",
  "deps-core",
+ "deps-dart",
+ "deps-go",
+ "deps-gradle",
  "deps-maven",
  "deps-nuget",
+ "deps-pypi",
+ "deps-swift",
+ "pep440_rs",
  "proptest",
  "serde_json",
+ "url",
 ]
 
 [[package]]
