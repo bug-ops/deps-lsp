@@ -34,6 +34,7 @@ impl Tree {
 
 /// `path` as a requirements line names it on every platform: without the Windows verbatim prefix
 /// and with forward slashes, as pip's splitting takes a `\` for an escape.
+#[cfg(feature = "test-util")]
 pub(crate) fn pip_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     path.strip_prefix(r"\\?\")
