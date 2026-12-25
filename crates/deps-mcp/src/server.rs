@@ -7,6 +7,7 @@ use std::time::Duration;
 use deps_cli::config::{CliConfig, ConfigError, check_config_lookup, load_for_check};
 use deps_cli::report::CheckContext;
 use deps_cli::runtime::{RuntimeHandles, build_runtime_handles};
+use deps_core::EcosystemRegistry;
 use deps_core::config_trust::OperatorPath;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::ProcessEnv;
@@ -66,6 +67,9 @@ impl From<UnusableRoot> for ServeError {
 pub(crate) struct State {
     pub(crate) root: WorkspaceRoot,
     pub(crate) handles: RuntimeHandles,
+    /// The registry that asks the indexes the operator configured, read by `resolve_latest`
+    /// only.
+    pub(crate) operator_ecosystems: EcosystemRegistry,
     pub(crate) policy: PolicyConfig,
     pub(crate) update_ignore: Vec<deps_cli::config::IgnoreRule>,
     pub(crate) docs: DocsSources,
@@ -134,7 +138,8 @@ fn start(cli: Cli) -> Result<State, ServeError> {
     let (handles, warnings) = build_runtime_handles(
         &config.policy,
         &ProcessEnv,
-        // No index queries: an operator's index is for the adapters that opt in (#2631).
+        // No index queries: an operator's index is for the adapters that opt in (#2631), here
+        // the second registry `resolve_latest` reads (#2575).
         deps_engine::routing::process_operator_routes(std::sync::Arc::new(ProcessEnv)),
         &osv_endpoint,
     );
@@ -146,9 +151,11 @@ fn start(cli: Cli) -> Result<State, ServeError> {
         OperatorPath::home(),
         Arc::new(ProcessEnv),
     ));
+    let operator_ecosystems = handles.operator_index_registry(root.path());
     Ok(State {
         root,
         routing,
+        operator_ecosystems,
         docs: DocsSources::new(Arc::clone(handles.cache())),
         handles,
         policy: config.policy,
@@ -224,8 +231,11 @@ impl Server {
                        registry, optionally also the latest satisfying a requirement. Pass \
                        `path`, a manifest in the workspace, to apply the configuration of a \
                        subproject. A name the workspace or the operator routes elsewhere, or \
-                       whose routing cannot be determined, is refused as `private_source` and \
-                       sent nowhere.",
+                       whose routing cannot be determined, is not sent to a public registry. It \
+                       is asked at the index the operator configured, where one serves it (pypi, \
+                       dart, composer, bundler, maven; cargo only with a `path` that declares \
+                       the crate from a registry of the operator's own configuration), and is \
+                       otherwise refused as `private_source` and sent nowhere.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     async fn resolve_latest(
@@ -327,6 +337,7 @@ mod tests {
             state: Arc::new(State {
                 root: WorkspaceRoot::new(root).unwrap(),
                 docs: DocsSources::new(Arc::clone(handles.cache())),
+                operator_ecosystems: handles.operator_index_registry(root),
                 handles,
                 policy,
                 update_ignore: Vec::new(),

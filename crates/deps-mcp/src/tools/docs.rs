@@ -387,7 +387,7 @@ fn failure(error: DocsError) -> Failure {
     Failure::new(kind, error.to_string())
 }
 
-async fn load(state: &Arc<State>, path: String) -> Result<LoadedManifest, Failure> {
+pub(super) async fn load(state: &Arc<State>, path: String) -> Result<LoadedManifest, Failure> {
     let shared = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         load_manifest(&shared.root, shared.handles.ecosystem_registry(), &path)

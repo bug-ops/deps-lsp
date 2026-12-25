@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::harness::{OFFLINE, Reply, Server, Setup, Tree};
+use crate::harness::{OFFLINE, Reply, Server, Setup, Tree, pip_path};
 
 const MARK: &str = "PUBLISHERTEXT";
 const INDEX: &str = "/index.crates.io/wi/dg/widget";
@@ -1312,16 +1312,21 @@ fn name_only_lookups_follow_project_routing() {
     }
 }
 
-/// Ecosystem, package, variables (a value without a scheme is a path in the root), and one file.
+/// Ecosystem, package, variables (a value without a scheme is a path in the root), one file, and
+/// the operator's host `resolve_latest` asks, if it serves every project, with the failure an
+/// empty index there gives.
 type OperatorCase<'a> = (
     &'a str,
     &'a str,
     &'a [(&'static str, &'a str)],
     &'a str,
     &'a str,
+    Option<(&'a str, &'a str)>,
 );
 
-/// #2602: a lookup follows what the operator's environment and settings route.
+/// #2602: a lookup follows what the operator's environment and settings route. #2575:
+/// `resolve_latest` asks the operator's own index instead of refusing, where one serves every
+/// project.
 #[test]
 fn lookups_follow_operator_routing() {
     let mirrors = "<settings><mirrors><mirror><mirrorOf>*</mirrorOf>\
@@ -1333,6 +1338,7 @@ fn lookups_follow_operator_routing() {
             &[("PIP_INDEX_URL", "https://pypi.corp.invalid/simple")],
             "unused",
             "",
+            Some(("pypi.corp.invalid", "package_not_found")),
         ),
         (
             "dart",
@@ -1340,6 +1346,7 @@ fn lookups_follow_operator_routing() {
             &[("PUB_HOSTED_URL", "https://pub.corp.invalid")],
             "unused",
             "",
+            Some(("pub.corp.invalid", "package_not_found")),
         ),
         (
             "npm",
@@ -1347,6 +1354,7 @@ fn lookups_follow_operator_routing() {
             &[("npm_config_registry", "https://npm.corp.invalid/")],
             "unused",
             "",
+            None,
         ),
         (
             "bundler",
@@ -1354,6 +1362,8 @@ fn lookups_follow_operator_routing() {
             &[("BUNDLE_MIRROR__ALL", "https://gems.corp.invalid")],
             "unused",
             "",
+            // A gem a mirror does not list is not checked, never unknown.
+            Some(("gems.corp.invalid", "registry_unavailable")),
         ),
         (
             "composer",
@@ -1361,6 +1371,8 @@ fn lookups_follow_operator_routing() {
             &[("COMPOSER_HOME", "composer")],
             "composer/config.json",
             r#"{"repositories":[{"type":"composer","url":"https://c.corp.invalid"}]}"#,
+            // A settings file inside the workspace is not the operator's own.
+            None,
         ),
         (
             "maven",
@@ -1368,9 +1380,11 @@ fn lookups_follow_operator_routing() {
             &[("MAVEN_HOME", "mvn")],
             "mvn/conf/settings.xml",
             mirrors,
+            // A settings file inside the workspace is not the operator's own.
+            None,
         ),
     ];
-    for (ecosystem, package, variables, file, content) in cases {
+    for (ecosystem, package, variables, file, content, asked) in cases {
         let mirror = Mirror::new();
         let root = Tree::new();
         root.write(file, content);
@@ -1386,8 +1400,164 @@ fn lookups_follow_operator_routing() {
             });
         let mut server = setup.start();
 
-        assert_never_looked_up(&mirror, &mut server, ecosystem, package);
+        let Some((host, failure)) = asked else {
+            assert_never_looked_up(&mirror, &mut server, ecosystem, package);
+            continue;
+        };
+        let arguments = json!({"ecosystem": ecosystem, "package": package});
+        assert_refused(docs(&mut server, arguments.clone()), "private_source");
+        assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+        assert_eq!(
+            server.call("resolve_latest", arguments).kind(),
+            failure,
+            "{ecosystem} {package}"
+        );
+        let requests = mirror.requests();
+        assert!(!requests.is_empty(), "{ecosystem}");
+        let prefix = format!("/{host}/");
+        assert!(
+            requests.iter().all(|path| path.starts_with(&prefix)),
+            "{ecosystem}: {requests:?}"
+        );
     }
+}
+
+/// #2575: a requirement the version list does not answer is asked at the operator's index too.
+#[test]
+fn resolve_latest_asks_the_operator_index_for_an_unlisted_requirement() {
+    const PAGE: &str = "/mirror.corp.invalid/simple/zzcorp/";
+    let mirror = Mirror::new();
+    let root = Tree::new();
+    mirror.ok(
+        PAGE,
+        "<!DOCTYPE html><html><body><a href=\"zzcorp-2.0.0.tar.gz\">zzcorp-2.0.0.tar.gz</a>\
+         </body></html>",
+    );
+    let mut server = mirror
+        .setup(&root)
+        .env("PIP_INDEX_URL", "https://mirror.corp.invalid/simple")
+        .start();
+    let arguments = json!({"ecosystem": "pypi", "package": "zzcorp", "requirement": ">=9"});
+
+    let body = server.call("resolve_latest", arguments).ok();
+
+    assert_eq!(body["latest"], "2.0.0", "{body:#}");
+    assert_eq!(body.get("latest_satisfying"), None, "{body:#}");
+    // The version list, then the requirement.
+    assert_eq!(mirror.requests(), [PAGE, PAGE]);
+}
+
+/// #2662: the reply to text a caller sends does not tell whether a file outside the workspace
+/// exists.
+#[test]
+fn check_manifest_of_unsaved_text_is_silent_about_outside_files() {
+    let mirror = Mirror::new();
+    let root = Tree::new();
+    let outside = Tree::new();
+    outside.write("folder.txt/child", "");
+    outside.write("options.txt", "--no-such-option\n");
+    let mut server = mirror.start(&root);
+    let mut reply = |include: &str| {
+        let text = format!("-r {include}\nzzcorp==1.0.0\n");
+        let source = json!({"text": text, "virtual_path": "requirements.txt"});
+        server
+            .call("check_manifest", json!({ "source": source }))
+            .ok()
+    };
+    let at = |name: &str| pip_path(&outside.path.join(name));
+
+    let missing = reply(&at("missing.txt"));
+    assert_eq!(missing.get("coverage_notices"), None, "{missing:#}");
+    let existing = [at("folder.txt"), at("options.txt")];
+    #[cfg(unix)]
+    let existing = {
+        // Climbs out of the workspace from wherever the text is read.
+        let climbing = |name: &str| {
+            let target = at(name);
+            format!("{}{}", "../".repeat(32), target.trim_start_matches('/'))
+        };
+        let mut existing = existing.to_vec();
+        existing.extend([
+            climbing("folder.txt"),
+            climbing("options.txt"),
+            climbing("missing.txt"),
+            format!("file:{}", climbing("folder.txt")),
+            format!("file://{}", at("folder.txt")),
+            // Redacted, this include is cut at the `?` and reads as a path inside the
+            // workspace.
+            format!("{}/x?/{}", root.path.display(), climbing("folder.txt")),
+        ]);
+        existing
+    };
+    for include in existing {
+        assert_eq!(reply(&include), missing, "{include}");
+    }
+
+    // A URL, and a relative include that stays in the workspace, are named.
+    for named in ["https://pins.corp.invalid/x.txt", "../kept.txt"] {
+        let source = json!({"text": format!("-r {named}\nzzcorp==1.0.0\n"), "virtual_path": "a/requirements.txt"});
+        let body = server
+            .call("check_manifest", json!({ "source": source }))
+            .ok();
+        assert_eq!(
+            body["coverage_notices"],
+            json!([{"kind": "index_source_unread", "source": named}]),
+            "{body:#}"
+        );
+    }
+}
+
+/// Only a crate that is itself inherited needs the workspace root: an unrelated
+/// `.workspace = true` dependency leaves the answer as it is.
+#[test]
+fn resolve_latest_needs_the_workspace_root_only_for_an_inherited_crate() {
+    const INDEX: &str = "/index.corp.invalid/idx/zz/co/zzcorp";
+    const PACKAGE: &str = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\n[dependencies]\n";
+    let mirror = Mirror::new();
+    mirror
+        .ok(
+            INDEX,
+            format!(
+                r#"{{"name":"zzcorp","vers":"2.0.0","cksum":"{}","deps":[],"features":{{}},"yanked":false}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .ok(
+            "/index.corp.invalid/idx/config.json",
+            r#"{"dl":"https://index.corp.invalid/dl"}"#,
+        );
+    let home = Tree::new();
+    home.write(
+        "config.toml",
+        "[registries.zzreg]\nindex = \"sparse+https://index.corp.invalid/idx/\"\n",
+    );
+    // The workspace root lies above the served directory, so it cannot be read.
+    let tree = Tree::new();
+    tree.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"direct\", \"inherited\"]\n",
+    );
+    tree.write(
+        "direct/Cargo.toml",
+        &format!("{PACKAGE}zzcorp = {{ version = \"1\", registry = \"zzreg\" }}\nserde.workspace = true\n"),
+    );
+    tree.write(
+        "inherited/Cargo.toml",
+        &format!("{PACKAGE}zzcorp.workspace = true\n"),
+    );
+    let resolve = |member: &str| {
+        let root = tree.path.join(member);
+        let mut server = Setup::new(&root)
+            .env("DEPS_CLI_TEST_HTTP_MIRROR", mirror.server.url())
+            .env("CARGO_HOME", home.path.to_string_lossy())
+            .start();
+        let arguments = json!({"ecosystem": "cargo", "package": "zzcorp", "path": "Cargo.toml"});
+        server.call("resolve_latest", arguments)
+    };
+
+    assert_eq!(resolve("inherited").kind(), "private_source");
+    assert!(mirror.requests().is_empty(), "{:?}", mirror.requests());
+    assert_eq!(resolve("direct").ok()["latest"], "2.0.0");
 }
 
 /// #2602: a parent POM beside the project declares where its dependencies come from.

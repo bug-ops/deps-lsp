@@ -24,6 +24,14 @@ const PACKAGIST: [&str; 2] = ["https://repo.packagist.org", "https://packagist.o
 const MIRROR_PREFIX: &str = "BUNDLE_MIRROR__";
 
 pub(super) fn bundler(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
+    Evidence::first(
+        std::iter::once_with(|| verdict(bundler_operator(oracle, Some(&project.dir))))
+            .chain(std::iter::once_with(|| bundler_project(oracle, project))),
+    )
+}
+
+/// The `Gemfile`s Bundler reads for `project`.
+pub(super) fn bundler_project(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     // Another Gemfile is read only when no manifest was named.
     let elsewhere = || {
         if project.manifest_named {
@@ -33,11 +41,7 @@ pub(super) fn bundler(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence
         }
     };
     let gemfiles = project.manifests.iter().map(|m| gemfile(&m.content));
-    Evidence::first(
-        std::iter::once_with(|| verdict(bundler_operator(oracle, Some(&project.dir))))
-            .chain(std::iter::once_with(elsewhere))
-            .chain(gemfiles),
-    )
+    Evidence::first(std::iter::once_with(elsewhere).chain(gemfiles))
 }
 
 /// Where Bundler's settings send gems: to the mirror that stands in for rubygems.org, else
@@ -274,10 +278,16 @@ pub(super) fn dart(oracle: &RoutingOracle) -> Evidence {
 }
 
 pub(super) fn composer(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
-    let manifests = project.manifests.iter().map(|m| repositories(&m.content));
-    Evidence::first(manifests.chain(std::iter::once_with(|| {
-        verdict(composer_operator(oracle, Some(&project.dir)))
-    })))
+    Evidence::first(
+        std::iter::once_with(|| composer_project(project)).chain(std::iter::once_with(|| {
+            verdict(composer_operator(oracle, Some(&project.dir)))
+        })),
+    )
+}
+
+/// The `repositories` of the project's manifests.
+pub(super) fn composer_project(project: &Project<'_>) -> Evidence {
+    Evidence::first(project.manifests.iter().map(|m| repositories(&m.content)))
 }
 
 /// Where Composer's settings send packages: to the repository that does nothing but replace

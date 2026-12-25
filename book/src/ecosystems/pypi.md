@@ -404,15 +404,24 @@ there, and you get a note that names it:
 https://example.com/constraints.txt was not read, so an index it may name is ignored and PyPI packages were checked as without it
 ```
 
-If your own settings already point away from public PyPI, the packages stay unchecked instead. An
-include that does not exist is ignored. `deps-mcp` shows no such note.
+If your own settings already point away from public PyPI, the packages stay unchecked instead.
+When those settings name [your own index](#your-own-package-index), the notice says what kept it
+from being queried, once for each such file or include:
+
+```text
+${BASE}/constraints.txt was not read, so the PyPI index set by PIP_INDEX_URL is not queried and packages were not checked
+```
+
+An include that does not exist is ignored. `deps-mcp` reports unread files of a manifest as
+[`index_source_unread` coverage notices](../mcp.md#coverage-notices).
 
 ## Your Own Package Index
 
 If your company serves packages from a mirror such as devpi or Artifactory, you probably point pip or
 uv at it outside the project. When that is all your settings do, `deps-cli` and `deps-lsp` ask your
-index for versions, and never public PyPI. `deps-mcp` does not: it keeps reporting these packages as
-unchecked.
+index for versions, and never public PyPI. In `deps-mcp`, only
+[`resolve_latest`](../mcp.md#your-own-index) asks your index; `check_manifest` keeps reporting these
+packages as unchecked.
 
 ```bash
 PIP_INDEX_URL=https://pypi.corp.example/simple deps-cli check requirements.txt

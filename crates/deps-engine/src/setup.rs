@@ -69,6 +69,10 @@ pub struct EcosystemRuntime {
     /// Dart, Composer, Maven and Gradle parsers away from the public registry (#2614). Judges
     /// nothing by default; set with [`Self::with_operator_routing`].
     pub operator_routes: OperatorRoutes,
+    /// Whether Cargo's alternate registries are asked with the operator's token. Defaults to
+    /// `Attach`; set with [`Self::with_cargo_registry_credentials`].
+    #[cfg(feature = "cargo")]
+    pub cargo_registry_credentials: deps_cargo::RegistryCredentials,
     /// Test-only: the base URL [`register_ecosystems`] gives the npm registry as its public tier
     /// instead of `registry.npmjs.org`; set with [`Self::with_npm_public_base_for_test`].
     #[cfg(all(feature = "test-util", feature = "npm"))]
@@ -122,6 +126,8 @@ impl EcosystemRuntime {
             scm_to_registry: Arc::default(),
             gradle_remote_scripts: Arc::default(),
             operator_routes: OperatorRoutes::default(),
+            #[cfg(feature = "cargo")]
+            cargo_registry_credentials: deps_cargo::RegistryCredentials::default(),
             #[cfg(all(feature = "test-util", feature = "npm"))]
             npm_public_base: None,
             #[cfg(all(feature = "test-util", feature = "pypi"))]
@@ -295,6 +301,32 @@ impl EcosystemRuntime {
         self
     }
 
+    /// Overrides [`Self::cargo_registry_credentials`]'s default (`Attach`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::net_policy::{ProcessEnv, RegistryEnvironment};
+    /// use deps_core::policy_config::PolicyConfig;
+    /// use deps_engine::setup::{EcosystemRuntime, RegistryCredentials};
+    ///
+    /// let credentials = RegistryCredentials::Withhold {
+    ///     workspace_root: "/work/project".into(),
+    /// };
+    /// let runtime = EcosystemRuntime::from_policy(&PolicyConfig::default(), &RegistryEnvironment::read(&ProcessEnv))
+    ///     .with_cargo_registry_credentials(credentials.clone());
+    /// assert_eq!(runtime.cargo_registry_credentials, credentials);
+    /// ```
+    #[cfg(feature = "cargo")]
+    #[must_use]
+    pub fn with_cargo_registry_credentials(
+        mut self,
+        credentials: deps_cargo::RegistryCredentials,
+    ) -> Self {
+        self.cargo_registry_credentials = credentials;
+        self
+    }
+
     /// Overrides [`Self::lockfile_cache`]'s default (a fresh, private cache) with an existing
     /// instance — see that field's own doc for why an adapter with its own long-lived cache
     /// wants to do this.
@@ -452,6 +484,7 @@ ecosystem!(
         CargoVersion,
         CrateInfo,
         CratesIoRegistry,
+        RegistryCredentials,
         parse_cargo_toml,
     ]
 );
@@ -801,7 +834,8 @@ pub fn register_ecosystems(
             Arc::clone(&policy),
             Arc::new(deps_cargo::config::ConfigFileCache::new()),
         )
-        .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown));
+        .with_native_cooldown_toggle(Arc::clone(&runtime.native_cooldown))
+        .with_registry_credentials(runtime.cargo_registry_credentials.clone());
         registry.register(Arc::new(CargoEcosystem::with_context(
             Arc::clone(&cache),
             context,

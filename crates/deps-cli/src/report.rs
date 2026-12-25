@@ -91,7 +91,7 @@ pub enum Category {
     Deprecated,
     /// The registry reports the package as quarantined (e.g. PEP 792 `quarantined`).
     Quarantined,
-    /// A `generate_diagnostics` finding that does not map to any category above.
+    /// A finding that does not map to any category above.
     Other,
 }
 
@@ -918,6 +918,10 @@ fn gap_note(gap: CoverageGap, count: usize) -> Option<String> {
             format!("vulnerability data unavailable for {dependencies} (OSV query failed)")
         }
         CoverageGap::LockAlternativesUnchecked => return None,
+        CoverageGap::InvalidAdvisoryRecord => format!(
+            "vulnerability data incomplete for {dependencies} (the advisory source returned an \
+             invalid record)"
+        ),
     })
 }
 
@@ -2364,6 +2368,43 @@ mod tests {
                 "{gap:?}"
             );
         }
+    }
+
+    /// #2658: an invalid record names its own cause, and another gap keeps its note beside it.
+    #[test]
+    fn invalid_advisory_record_is_noted_without_the_truncation_advice() {
+        let skipped = |name, reason| {
+            (
+                deps_core::test_util::vuln_key(name),
+                ScanOutcome::Skipped(reason),
+            )
+        };
+        let note = |map: VulnerabilityMap| {
+            OsvCoverage::from_vulnerabilities(
+                Some(&map),
+                deps_core::osv::LockPresence::Absent,
+                &HashSet::new(),
+            )
+            .note()
+        };
+        let invalid = "vulnerability data incomplete for 1 dependency (the advisory source \
+                       returned an invalid record)";
+
+        assert_eq!(
+            note(HashMap::from([skipped(
+                "a",
+                SkipReason::InvalidAdvisoryRecord
+            )]))
+            .as_deref(),
+            Some(invalid)
+        );
+        let mixed = note(HashMap::from([
+            skipped("a", SkipReason::InvalidAdvisoryRecord),
+            skipped("b", SkipReason::Truncated),
+        ]))
+        .expect("two gaps are noted");
+        assert!(mixed.contains("vulnerability scan incomplete for 1 dependency"));
+        assert!(mixed.ends_with(invalid), "{mixed}");
     }
 
     #[test]

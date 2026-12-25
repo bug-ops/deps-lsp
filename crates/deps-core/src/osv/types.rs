@@ -2408,18 +2408,22 @@ pub enum CoverageGap {
     QueryFailed,
     /// Not every lock-file entry satisfying the requirement was checked.
     LockAlternativesUnchecked,
+    /// The advisory source returned a record that cannot be used, a data defect that neither a
+    /// retry nor a token clears.
+    InvalidAdvisoryRecord,
 }
 
 impl CoverageGap {
     /// Every gap in declaration order, so `ALL[gap as usize] == gap` and a consumer can keep
     /// one counter per gap.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::UnverifiedRegistry,
         Self::PrivateRegistry,
         Self::ScanIncomplete,
         Self::UnqueryableRepository,
         Self::QueryFailed,
         Self::LockAlternativesUnchecked,
+        Self::InvalidAdvisoryRecord,
     ];
 }
 
@@ -2438,11 +2442,11 @@ impl SkipReason {
             Self::QueryFailed => Some(CoverageGap::QueryFailed),
             Self::UnresolvedRepositorySource => Some(CoverageGap::UnqueryableRepository),
             Self::LockAlternativesUnchecked => Some(CoverageGap::LockAlternativesUnchecked),
+            Self::InvalidAdvisoryRecord => Some(CoverageGap::InvalidAdvisoryRecord),
             Self::Truncated
             | Self::CanonicalNameUnconfirmed
             | Self::SiblingTagsUnknown
-            | Self::UnevaluableAdvisoryRange
-            | Self::InvalidAdvisoryRecord => Some(CoverageGap::ScanIncomplete),
+            | Self::UnevaluableAdvisoryRange => Some(CoverageGap::ScanIncomplete),
             Self::NoConcreteVersion => match lock {
                 LockPresence::Found => Some(CoverageGap::ScanIncomplete),
                 LockPresence::Absent => None,
@@ -2845,9 +2849,10 @@ mod skip_reason_unchecked_reason_tests {
         assert_eq!(reason.as_str(), "sibling-tags-unknown");
     }
 
-    /// #2587: a data defect is not a failed query, yet still trips the strict gate.
+    /// #2587, #2658: a data defect is not a failed query, yet still trips the strict gate with a
+    /// gap of its own.
     #[test]
-    fn invalid_advisory_record_is_an_incomplete_scan_not_a_failed_query() {
+    fn invalid_advisory_record_is_its_own_gap_not_a_failed_query() {
         use super::{CoverageGap, LockPresence, UnscannedClass};
 
         let reason = SkipReason::InvalidAdvisoryRecord;
@@ -2856,7 +2861,7 @@ mod skip_reason_unchecked_reason_tests {
         assert_eq!(reason.unscanned_class(), UnscannedClass::ScanIncomplete);
         assert_eq!(
             reason.coverage_gap(LockPresence::Absent),
-            Some(CoverageGap::ScanIncomplete)
+            Some(CoverageGap::InvalidAdvisoryRecord)
         );
     }
 

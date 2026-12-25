@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use url::Url;
 
+use crate::types::DependencySource;
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
 use deps_core::{
@@ -13,6 +14,7 @@ use deps_core::{
     WatchedConfigEffect,
 };
 
+use crate::config::RegistryCredentials;
 use crate::formatter::CargoFormatter;
 use crate::parser::{CargoParseContext, CargoParseResult};
 use crate::registry::CargoRegistry;
@@ -114,6 +116,19 @@ impl EcosystemBase for CargoEcosystem {
         self.registry.clone() as Arc<dyn Registry>
     }
 
+    fn queries_operator_registry(&self, source: &DependencySource) -> bool {
+        let DependencySource::AlternateRegistry {
+            index,
+            mirrors_public_registry: false,
+        } = source
+        else {
+            return false;
+        };
+        self.registry
+            .alternate_client(index)
+            .is_some_and(|client| client.is_confined())
+    }
+
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
         Some(Arc::new(crate::lockfile::CargoLockParser))
     }
@@ -155,10 +170,14 @@ impl TypedEcosystem for CargoEcosystem {
     ) -> deps_core::ecosystem::BoxFuture<'a, Result<CargoParseResult>> {
         Box::pin(async move {
             let result = crate::parser::parse_cargo_toml_with_context(content, uri, &self.context)?;
-            // Registers every alternate index this parse resolved (FR-002), including its
-            // credential. See `CargoParseResult::resolved_registries`'s docs.
+            // Registers every alternate index this parse resolved (FR-002), with its credential
+            // unless the context withholds them. See `CargoParseResult::resolved_registries`.
             for index in result.resolved_registries.clone() {
-                self.registry.register_alternate(index);
+                self.registry
+                    .register_alternate(match self.context.registry_credentials() {
+                        RegistryCredentials::Attach => index,
+                        RegistryCredentials::Withhold { .. } => index.without_credential(),
+                    });
             }
             Ok(result)
         })

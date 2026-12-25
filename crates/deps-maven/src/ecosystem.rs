@@ -2,7 +2,7 @@
 
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
-use deps_core::operator_routing::IndexReach;
+use deps_core::operator_routing::{IndexReach, IndexReporter, OperatorIndex};
 use deps_core::{
     EcosystemBase, Registry, Result, TypedEcosystem, is_safe_maven_coordinate_segment,
     lsp_helpers::warn_rejected_value,
@@ -64,6 +64,19 @@ impl MavenEcosystem {
     ) -> Self {
         self.operator_routes = routes;
         self
+    }
+
+    /// Registers the client of an operator's mirror, or `None` when it cannot serve a group of
+    /// Google's repository (`google`): a mirror of Central alone does not serve those.
+    fn register_mirror(
+        &self,
+        google: bool,
+        index: &OperatorIndex,
+        reporter: IndexReporter,
+    ) -> Option<String> {
+        (!google || index.reaches().any(|reach| reach == IndexReach::Every))
+            .then(|| self.registry.register_operator_index(index, reporter))
+            .flatten()
     }
 
     #[cfg(feature = "lsp-responses")]
@@ -305,6 +318,23 @@ impl EcosystemBase for MavenEcosystem {
         self.registry.clone() as Arc<dyn Registry>
     }
 
+    fn operator_lookup(
+        &self,
+        name: &deps_core::PackageName,
+        project: Option<&std::path::Path>,
+    ) -> Option<deps_core::RegistryLookup> {
+        let google = name
+            .as_str()
+            .split_once(':')
+            .is_some_and(|(group, _)| is_google_group(group));
+        let source = self.operator_routes.index_source(
+            deps_core::EcosystemId::Maven,
+            project,
+            |index, reporter| self.register_mirror(google, index, reporter),
+        )?;
+        Some(deps_core::RegistryLookup::new(name.clone(), source))
+    }
+
     fn fallback_completion_prefix<'a>(
         &self,
         content: &'a str,
@@ -424,20 +454,13 @@ impl TypedEcosystem for MavenEcosystem {
                 deps_core::EcosystemId::Maven,
                 uri,
                 central.into_iter().map(|dep| &mut dep.source),
-                |index, reporter| self.registry.register_operator_index(index, reporter),
+                |index, reporter| self.register_mirror(false, index, reporter),
             );
-            // A mirror of Central alone does not serve what Google's repository does.
             self.operator_routes.apply_with_index(
                 deps_core::EcosystemId::Maven,
                 uri,
                 google.into_iter().map(|dep| &mut dep.source),
-                |index, reporter| {
-                    index
-                        .reaches()
-                        .any(|reach| reach == IndexReach::Every)
-                        .then(|| self.registry.register_operator_index(index, reporter))
-                        .flatten()
-                },
+                |index, reporter| self.register_mirror(true, index, reporter),
             );
             Ok(result)
         })
@@ -560,6 +583,42 @@ fn extract_prefix(line: &str, character: u32) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct FixedIndex(OperatorIndex);
+
+    impl deps_core::operator_routing::OperatorRouting for FixedIndex {
+        fn judge(
+            &self,
+            _: deps_core::EcosystemId,
+            _: Option<&std::path::Path>,
+        ) -> deps_core::operator_routing::OperatorRoute {
+            deps_core::operator_routing::OperatorRoute::Index(self.0.clone())
+        }
+    }
+
+    /// A mirror of Central alone does not serve the groups of Google's repository (#2575).
+    #[test]
+    fn test_operator_lookup_google_group_needs_a_mirror_of_everything() {
+        use deps_core::operator_routing::{IndexVariable, OperatorRoutes};
+
+        let env = deps_core::net_policy::MapEnv::new()
+            .with_var("MAVEN_REPO_CENTRAL", "https://mirror.corp.invalid");
+        let central = OperatorIndex::from_env(&env, IndexVariable::MavenRepoCentral).unwrap();
+        let everything = central.clone().with_reach(IndexReach::Every);
+        let serves = |index: &OperatorIndex, name: &str| {
+            let routes =
+                OperatorRoutes::new(Arc::new(FixedIndex(index.clone()))).with_index_queries();
+            let ecosystem = MavenEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+                .with_operator_routing(routes);
+            let name = deps_core::PackageName::new(name);
+            deps_core::EcosystemBase::operator_lookup(&ecosystem, &name, None).is_some()
+        };
+
+        assert!(serves(&central, "com.example:widget"));
+        assert!(!serves(&central, "androidx.core:core"));
+        assert!(serves(&everything, "androidx.core:core"));
+    }
 
     /// Spec 076 FR-026/SC-018 (T005): `fallback_edit_excludes_newer` against Maven's REAL
     /// formatter and a real `EcosystemReparse`. `format_version_for_text_edit` writes a bare

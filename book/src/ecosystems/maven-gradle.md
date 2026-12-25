@@ -461,7 +461,8 @@ exhaust the budgets and stop every public lookup for the sample.
 ```
 
 It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+[common rules](../cli.md#operator-index). In
+[`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
 
 The settings file qualifies when exactly one mirror moves repositories elsewhere, it is not blocked,
 its `mirrorOf` is `*`, `external:*` or `central`, and no other repository is declared. `<servers>`

@@ -539,6 +539,19 @@ macro_rules! __impl_parse_result_dynamic_watched_paths {
     };
 }
 
+/// Emits [`impl_parse_result!`]'s `unread_index_sources` method body, or nothing when the
+/// field is omitted (the trait default applies) — not part of the public macro API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __impl_parse_result_unread_index_sources {
+    () => {};
+    ($field:ident) => {
+        fn unread_index_sources(&self) -> Vec<$crate::operator_routing::UnreadSource> {
+            self.$field.clone()
+        }
+    };
+}
+
 /// Implement `ParseResult` trait for a struct.
 ///
 /// # Arguments
@@ -569,11 +582,15 @@ macro_rules! __impl_parse_result_dynamic_watched_paths {
 ///   [`ecosystem::ParseResult::dynamic_watched_paths`](crate::ecosystem::ParseResult::dynamic_watched_paths)
 ///   override (#2551, #2552), read via `.clone()` — omit when the parser registers no dynamic
 ///   watches (the trait default empty `Vec` applies).
+/// * `unread_index_sources` - Optional: field name for the `Vec<UnreadSource>`
+///   [`ecosystem::ParseResult::unread_index_sources`](crate::ecosystem::ParseResult::unread_index_sources)
+///   override (#2662), read via `.clone()` — omit when the parser follows no file that may name
+///   an index (the trait default empty `Vec` applies).
 ///
 /// All optional fields are given in the fixed order shown above — `workspace_root`, then
 /// `dependency_truncation`, then `blocked_registries`, then `rejected_registries`, then
-/// `invalid_declarations`, then `dynamic_watched_paths` — any subset may be omitted, but a
-/// present field cannot appear out of order.
+/// `invalid_declarations`, then `dynamic_watched_paths`, then `unread_index_sources` — any
+/// subset may be omitted, but a present field cannot appear out of order.
 ///
 /// # Examples
 ///
@@ -618,6 +635,7 @@ macro_rules! impl_parse_result {
         $(, rejected_registries: $rejected_registries:ident)?
         $(, invalid_declarations: $invalid_declarations:ident)?
         $(, dynamic_watched_paths: $dynamic_watched_paths:ident)?
+        $(, unread_index_sources: $unread_index_sources:ident)?
         $(,)?
     }) => {
         impl $crate::ecosystem::ParseResult for $type {
@@ -643,6 +661,8 @@ macro_rules! impl_parse_result {
             $crate::__impl_parse_result_invalid_declarations!($($invalid_declarations)?);
 
             $crate::__impl_parse_result_dynamic_watched_paths!($($dynamic_watched_paths)?);
+
+            $crate::__impl_parse_result_unread_index_sources!($($unread_index_sources)?);
         }
 
         impl $crate::typed_boundary::TypedParseResult for $type {
@@ -933,6 +953,7 @@ mod tests {
         rejected_registries: Vec<crate::ecosystem::RejectedRegistryOccurrence>,
         invalid_declarations: Vec<crate::ecosystem::InvalidDeclarationOccurrence>,
         dynamic_watched_paths: Vec<crate::ecosystem::DynamicWatch>,
+        unread_index_sources: Vec<crate::operator_routing::UnreadSource>,
     }
 
     #[derive(Debug)]
@@ -1048,6 +1069,7 @@ mod tests {
             rejected_registries: rejected_registries,
             invalid_declarations: invalid_declarations,
             dynamic_watched_paths: dynamic_watched_paths,
+            unread_index_sources: unread_index_sources,
         }
     );
 
@@ -1286,8 +1308,10 @@ mod tests {
                 crate::ecosystem::DynamicWatchScope::ExactFile,
                 crate::WatchedConfigEffect::ChangesRouting,
             )],
+            unread_index_sources: vec![crate::operator_routing::UnreadSource::new("pins.txt")],
         };
 
+        assert_eq!(result.unread_index_sources().len(), 1);
         assert_eq!(result.rejected_registries().len(), 1);
         assert_eq!(result.invalid_declarations().len(), 1);
         assert_eq!(result.dynamic_watched_paths().len(), 1);

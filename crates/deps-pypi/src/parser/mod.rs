@@ -518,6 +518,9 @@ pub struct ParseResult {
     /// Files beyond the manifest that decided where its dependencies come from, set only when
     /// an operator index applies (#2644).
     pub(crate) dynamic_watches: Vec<deps_core::ecosystem::DynamicWatch>,
+    /// What may name an index and was not read while a package was looked up without an
+    /// operator setting, read by [`deps_core::ParseResult::unread_index_sources`].
+    pub(crate) unread_index_sources: Vec<deps_core::operator_routing::UnreadSource>,
 }
 
 deps_core::impl_parse_result!(
@@ -531,6 +534,7 @@ deps_core::impl_parse_result!(
         rejected_registries: rejected_registries,
         invalid_declarations: invalid_declarations,
         dynamic_watched_paths: dynamic_watches,
+        unread_index_sources: unread_index_sources,
     }
 );
 

@@ -48,3 +48,9 @@ Documentation (book, README, CHANGELOG) belongs to the tech-writer and the lead.
 
 - [[110-mcp-library-docs/spec|spec]]
 - [[MOC-specs]]
+
+## Delta 2026-12-25
+
+See [[110-mcp-library-docs/changes/archive/2026-12-25-index-notices|delta 2026-12-25]].
+
+- [x] Routing exception text and limitations aligned with 109 FR-021 (#2575)

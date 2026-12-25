@@ -16,8 +16,8 @@ use deps_core::ParsedView;
 #[cfg(feature = "lsp-responses")]
 use deps_core::completion::Completions;
 use deps_core::{
-    ConfigReach, EcosystemBase, Registry, Result, TypedEcosystem, WatchedConfig,
-    WatchedConfigEffect,
+    ConfigReach, EcosystemBase, PackageName, Registry, RegistryLookup, Result, TypedEcosystem,
+    WatchedConfig, WatchedConfigEffect,
 };
 
 use deps_core::ecosystem::{DynamicWatch, DynamicWatchScope};
@@ -203,8 +203,9 @@ impl PypiEcosystem {
     /// Without a setting, a dependency whose declarations outside its parser name another index
     /// is not asked anywhere (#2660): one of the default source when they add or replace it, and
     /// a chain reaching pypi.org only by the implicit fallback when they replace it. What could
-    /// not be read declares nothing and is noticed; with a setting it keeps packages
-    /// unresolved.
+    /// not be read declares nothing, is noticed and is listed in the parse result (#2662); with
+    /// a setting it keeps packages unresolved, and the notice of those it alone holds back names
+    /// it (#2678).
     fn apply_operator_routing(
         &self,
         result: &mut crate::parser::ParseResult,
@@ -270,6 +271,7 @@ impl PypiEcosystem {
         let replaces_public_sources =
             moves(IndexReach::Pipenv) && matches!(kind, PypiManifestKind::Pipfile);
         let mut unresolved_by_setting = false;
+        let mut held_by_unread = false;
         let mut looked_up_publicly = false;
         for dependency in &mut result.dependencies {
             if unresolved_by_manifest(dependency) {
@@ -292,13 +294,17 @@ impl PypiEcosystem {
                 && declarable
                 && declared == IndexDeclaration::Silent
                 && !unread.manifest_names_a_source
-                && unread.unread.is_empty()
             {
-                dependency.source = DependencySource::AlternateRegistry {
-                    index: key.clone(),
-                    mirrors_public_registry: false,
-                };
-                dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
+                if unread.unread.is_empty() {
+                    dependency.source = DependencySource::AlternateRegistry {
+                        index: key.clone(),
+                        mirrors_public_registry: false,
+                    };
+                    dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
+                } else {
+                    dependency.source = DependencySource::UnresolvedRepository;
+                    held_by_unread = true;
+                }
                 continue;
             }
             let dropped_by_declaration = match reach {
@@ -313,16 +319,21 @@ impl PypiEcosystem {
                 looked_up_publicly = true;
             }
         }
-        // With a setting, what was not read keeps packages unresolved, and the setting is noticed.
-        if setting.is_none() && looked_up_publicly {
+        if let Some(setting) = setting {
+            if held_by_unread {
+                for source in &unread.unread {
+                    self.operator_routes
+                        .note_index_unread(ecosystem, setting, source.clone());
+                }
+            }
+            if unresolved_by_setting {
+                self.operator_routes.note_rerouted(ecosystem, setting);
+            }
+        } else if looked_up_publicly {
             for source in &unread.unread {
                 self.operator_routes.note_unread(ecosystem, source.clone());
             }
-        }
-        if let Some(setting) = setting
-            && unresolved_by_setting
-        {
-            self.operator_routes.note_rerouted(ecosystem, setting);
+            result.unread_index_sources = unread.unread.into_iter().collect();
         }
         result.dynamic_watches = unread
             .inputs
@@ -448,14 +459,17 @@ fn included_declarations(path: Option<&std::path::Path>, content: &str) -> Unrea
             PipSource::FindLinks => IndexDeclaration::Adds,
             PipSource::NoIndex => IndexDeclaration::Replaces,
             PipSource::UnreadInclude(target) => {
-                found.unread.insert(UnreadSource::new(target));
+                found.unread.insert(match origin {
+                    PipOrigin::Walked => UnreadSource::new(target),
+                    PipOrigin::Included(file) => UnreadSource::included_by(target, file),
+                });
                 return None;
             }
             PipSource::UnknownOption => {
                 match origin {
                     PipOrigin::Walked => found.manifest_names_a_source = true,
                     PipOrigin::Included(file) => {
-                        found.unread.insert(UnreadSource::file(file));
+                        found.unread.insert(UnreadSource::unrecognised_option(file));
                     }
                 }
                 return None;
@@ -517,6 +531,34 @@ impl EcosystemBase for PypiEcosystem {
 
     fn registry(&self) -> Arc<dyn Registry> {
         self.registry.clone() as Arc<dyn Registry>
+    }
+
+    /// Only a setting every `PyPI` tool reads serves a bare name: one of uv, PDM or Pipenv
+    /// moves the manifests of its own tool.
+    fn operator_lookup(
+        &self,
+        name: &PackageName,
+        project: Option<&std::path::Path>,
+    ) -> Option<RegistryLookup> {
+        let source = self.operator_routes.index_source(
+            deps_core::EcosystemId::Pypi,
+            project,
+            |index, reporter| {
+                index
+                    .reaches()
+                    .any(|reach| reach == IndexReach::Every)
+                    .then(|| {
+                        PypiRegistry::register_operator_index(
+                            &self.registry,
+                            index,
+                            &self.policy,
+                            reporter,
+                        )
+                    })
+                    .flatten()
+            },
+        )?;
+        Some(RegistryLookup::new(name.clone(), source))
     }
 
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
@@ -1853,6 +1895,209 @@ dependencies = []
         }
     }
 
+    /// Writes `files` below a temporary directory and parses the first one under `routing`.
+    async fn parse_files_under(
+        files: &[(&str, &str)],
+        routing: Option<Arc<dyn deps_core::operator_routing::OperatorRouting>>,
+    ) -> (tempfile::TempDir, crate::parser::ParseResult, Vec<String>) {
+        use deps_core::operator_routing::OperatorRoutes;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (file, content) in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let routes = routing.map_or_else(OperatorRoutes::default, |routing| {
+            OperatorRoutes::new(routing).with_index_queries()
+        });
+        let ecosystem = PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+            .with_operator_routing(routes.clone());
+        let (file, content) = files[0];
+        let uri = Url::from_file_path(dir.path().join(file)).unwrap();
+        let parsed = ecosystem.parse(content, &uri).await.unwrap();
+        let notices = routes
+            .take_notices()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        (dir, parsed, notices)
+    }
+
+    fn unread_notice(source: &str) -> String {
+        format!(
+            "{source} was not read, so the PyPI index set by PIP_INDEX_URL is not queried and \
+             packages were not checked"
+        )
+    }
+
+    /// #2678: under an operator index the notice names what was not read, and a package held
+    /// for another reason still raises the generic one.
+    #[tokio::test]
+    async fn an_operator_index_notice_names_what_was_not_read() {
+        let (_dir, parsed, notices) = parse_files_under(
+            &[(
+                "requirements.txt",
+                "-r ${BASE}/x.txt\n-c https://u:hunter2@host.invalid/pins.txt\nrequests\n",
+            )],
+            Some(Arc::new(ReplacedDefault)),
+        )
+        .await;
+        assert_eq!(
+            parsed.dependencies[0].source,
+            DependencySource::UnresolvedRepository
+        );
+        assert_eq!(
+            notices,
+            [
+                unread_notice("${BASE}/x.txt"),
+                unread_notice("https://***@host.invalid/pins.txt"),
+            ]
+        );
+        assert!(deps_core::ParseResult::unread_index_sources(&parsed).is_empty());
+
+        let manifest = "[project]\ndependencies = [\"requests>=2\", \"flask>=2\"]\n\n\
+             [[tool.uv.index]]\nname = \"pub\"\nurl = \"https://pypi.org/simple\"\nexplicit = true\n\
+             [tool.uv.sources]\nflask = { index = \"pub\" }\n[tool.hatch]\nenvs = 1\n";
+        let (_dir, _, notices) = parse_files_under(
+            &[("pyproject.toml", manifest)],
+            Some(Arc::new(ReplacedDefault)),
+        )
+        .await;
+        assert_eq!(
+            notices,
+            [
+                unread_notice("[tool.hatch] of pyproject.toml"),
+                "PIP_INDEX_URL may send PyPI packages to another source, so they were not \
+                 checked against public registries"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    /// #2662: without a setting the parse result lists what was not read, with the file an
+    /// include is written in, and its `Debug` shows neither credentials nor that path.
+    #[tokio::test]
+    async fn the_parse_result_lists_unread_sources_without_a_setting() {
+        use deps_core::operator_routing::UnreadPlace;
+
+        const FILES: [(&str, &str); 2] = [
+            (
+                "requirements.txt",
+                "-r pins/base.txt\n-r ${BASE}/x.txt\n-r ${BASE}/x.txt\nrequests\n",
+            ),
+            (
+                "pins/base.txt",
+                "-r https://u:hunter2@host.invalid/pins.txt\n",
+            ),
+        ];
+        let (dir, parsed, notices) = parse_files_under(&FILES, None).await;
+        let sources = deps_core::ParseResult::unread_index_sources(&parsed);
+
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(
+            sources.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["${BASE}/x.txt", "https://***@host.invalid/pins.txt"]
+        );
+        assert_eq!(sources[0].place(), UnreadPlace::Manifest);
+        assert_eq!(
+            sources[1].place(),
+            UnreadPlace::IncludedBy(&dir.path().join("pins/base.txt"))
+        );
+        let shown = format!("{:?}", parsed.unread_index_sources);
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("base.txt"), "{shown}");
+
+        let (_dir, parsed, _) = parse_files_under(&FILES, Some(Arc::new(MovedDefault))).await;
+        assert!(deps_core::ParseResult::unread_index_sources(&parsed).is_empty());
+    }
+
+    /// The name of an included file with an unrecognised option comes from an include, which
+    /// may be written outside the workspace, so it is placed as one: an adapter then hides it
+    /// when the file is outside (`File` would show its name). The notice does not claim the
+    /// file was not read.
+    #[tokio::test]
+    async fn an_included_file_with_an_unrecognised_option_is_reported_as_such() {
+        use deps_core::operator_routing::{UnreadPlace, UnreadSource};
+
+        let (dir, parsed, notices) = parse_files_under(
+            &[
+                ("requirements.txt", "-r base.txt\nrequests\n"),
+                ("base.txt", "-r pins.txt\n"),
+                ("pins.txt", "--fancy-option x\n"),
+            ],
+            None,
+        )
+        .await;
+        let pins = dir.path().join("pins.txt");
+        let sources = deps_core::ParseResult::unread_index_sources(&parsed);
+
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(sources[0].place(), UnreadPlace::IncludedBy(&pins));
+        assert_eq!(
+            sources[0].to_string(),
+            UnreadSource::file(&pins).to_string()
+        );
+        assert_eq!(
+            notices,
+            [format!(
+                "{} has an unrecognised option, so an index it may name is ignored and PyPI \
+                 packages were checked as without it",
+                sources[0]
+            )]
+        );
+    }
+
+    #[derive(Debug)]
+    struct PdmOnly;
+
+    impl deps_core::operator_routing::OperatorRouting for PdmOnly {
+        fn judge(
+            &self,
+            ecosystem: deps_core::EcosystemId,
+            project: Option<&std::path::Path>,
+        ) -> OperatorRoute {
+            match ReplacedDefault.judge(ecosystem, project) {
+                OperatorRoute::Index(index) => {
+                    OperatorRoute::Index(index.with_reach(IndexReach::Pdm))
+                }
+                route => route,
+            }
+        }
+    }
+
+    /// #2575: a bare name is served only by an index every tool reads, under the source the
+    /// parser gives a plain declaration.
+    #[tokio::test]
+    async fn operator_lookup_answers_only_an_index_every_tool_reads() {
+        use deps_core::operator_routing::{OperatorRoutes, OperatorRouting};
+
+        let lookup = |routes: OperatorRoutes| {
+            PypiEcosystem::new(Arc::new(deps_core::HttpCache::new()))
+                .with_operator_routing(routes)
+                .operator_lookup(&deps_core::PackageName::new("requests"), None)
+        };
+        let routes = |routing: Arc<dyn OperatorRouting>| OperatorRoutes::new(routing);
+
+        let found = lookup(routes(Arc::new(ReplacedDefault)).with_index_queries()).unwrap();
+        let (_dir, parsed, _) = parse_files_under(
+            &[("requirements.txt", "requests\n")],
+            Some(Arc::new(ReplacedDefault)),
+        )
+        .await;
+        assert_eq!(*found.source(), parsed.dependencies[0].source);
+        assert_eq!(found.name().as_str(), "requests");
+
+        for refused in [
+            routes(Arc::new(ReplacedDefault)),
+            routes(Arc::new(PdmOnly)).with_index_queries(),
+            routes(Arc::new(MovedDefault)).with_index_queries(),
+            OperatorRoutes::default(),
+        ] {
+            assert_eq!(lookup(refused), None);
+        }
+    }
+
     /// The buffer's own Hatch environments declare for text that is not a file too.
     #[tokio::test]
     async fn an_untitled_pyproject_keeps_its_hatch_declarations() {
@@ -2679,6 +2924,7 @@ dependencies = []
             use deps_core::position::{Position as DomainPosition, Range as DomainRange};
             crate::parser::ParseResult {
                 dynamic_watches: Vec::new(),
+                unread_index_sources: Vec::new(),
                 dependencies: Vec::new(),
                 workspace_root,
                 uri,
@@ -2928,22 +3174,22 @@ dependencies = []
             }
         }
 
-        /// Polls `probe` until it returns a non-empty result or `attempts` polls have
-        /// elapsed, returning the last (possibly still empty) result. Used to wait out
-        /// the background index build without a flaky fixed sleep.
-        async fn poll_until_nonempty<F, Fut>(mut probe: F, attempts: u32) -> Vec<CompletionItem>
+        /// Polls `probe` until it returns a non-empty result, returning the last (still
+        /// empty) one after a deadline. Waits out the background index build, however loaded
+        /// the machine is, and gives up before nextest kills the test.
+        async fn poll_until_nonempty<F, Fut>(mut probe: F) -> Vec<CompletionItem>
         where
             F: FnMut() -> Fut,
             Fut: std::future::Future<Output = Vec<CompletionItem>>,
         {
-            for _ in 0..attempts {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+            loop {
                 let results = probe().await;
-                if !results.is_empty() {
+                if !results.is_empty() || tokio::time::Instant::now() >= deadline {
                     return results;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            probe().await
         }
 
         /// #419 regression: `test_complete_package_names_real_search` used to be
@@ -2972,8 +3218,7 @@ dependencies = []
             );
 
             let results =
-                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default()), 100)
-                    .await;
+                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default())).await;
             mock.assert_async().await;
             assert!(!results.is_empty());
             assert!(results.iter().any(|r| r.label == "requests"));
@@ -2999,11 +3244,9 @@ dependencies = []
             let index_url = format!("{}/simple/", server.url());
             let ecosystem = ecosystem_with_index_url(cache, index_url);
 
-            let results = poll_until_nonempty(
-                || search_names(&ecosystem, "zope.int", Range::default()),
-                100,
-            )
-            .await;
+            let results =
+                poll_until_nonempty(|| search_names(&ecosystem, "zope.int", Range::default()))
+                    .await;
 
             mock.assert_async().await;
             let item = results
@@ -3083,8 +3326,7 @@ dependencies = []
 
             // Give the (single-flight) background build a chance to finish.
             let ready =
-                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default()), 100)
-                    .await;
+                poll_until_nonempty(|| search_names(&ecosystem, "reque", Range::default())).await;
             assert!(
                 ready.iter().any(|r| r.label == "requests"),
                 "index should be ready and contain requests after warming"
@@ -3258,6 +3500,7 @@ dependencies = []
             use deps_core::position::{Position as DomainPosition, Range};
             crate::parser::ParseResult {
                 dynamic_watches: Vec::new(),
+                unread_index_sources: Vec::new(),
                 dependencies: vec![crate::types::PypiDependency {
                     name: pkg(name),
                     name_range: Range::new(DomainPosition::new(0, 0), DomainPosition::new(0, 0)),
@@ -3517,6 +3760,7 @@ dependencies = []
 
             let parse_result = crate::parser::ParseResult {
                 dynamic_watches: Vec::new(),
+                unread_index_sources: Vec::new(),
                 dependencies: vec![registry_dep, alternate_dep],
                 workspace_root: None,
                 uri: deps_core::test_util::test_uri("/test/requirements.txt"),
@@ -3578,11 +3822,9 @@ dependencies = []
                 "cold start must not block on the index download"
             );
 
-            let results = poll_until_nonempty(
-                || search_names(&ecosystem, "scikit-le", Range::default()),
-                100,
-            )
-            .await;
+            let results =
+                poll_until_nonempty(|| search_names(&ecosystem, "scikit-le", Range::default()))
+                    .await;
             mock.assert_async().await;
             assert!(results.iter().any(|r| r.label == "scikit-learn"));
         }
@@ -3782,21 +4024,18 @@ dependencies = ["requests"]
                 "cold start must not block on the index download"
             );
 
-            let completions = poll_until_nonempty(
-                || async {
-                    ecosystem
-                        .completions(
-                            ParsedView::new(&parse_result),
-                            position,
-                            content,
-                            deps_core::FreshnessSettings::default(),
-                            &deps_core::search_gate::SearchGate::unrestricted(),
-                        )
-                        .await
-                        .items
-                },
-                100,
-            )
+            let completions = poll_until_nonempty(|| async {
+                ecosystem
+                    .completions(
+                        ParsedView::new(&parse_result),
+                        position,
+                        content,
+                        deps_core::FreshnessSettings::default(),
+                        &deps_core::search_gate::SearchGate::unrestricted(),
+                    )
+                    .await
+                    .items
+            })
             .await;
 
             mock.assert_async().await;

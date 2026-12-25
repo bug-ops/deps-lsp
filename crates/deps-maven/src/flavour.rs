@@ -51,6 +51,10 @@ impl Flavour {
     }
 }
 
+fn without_flavour(version: &str) -> &str {
+    Flavour::split(version).map_or(version, |(base, _)| base)
+}
+
 /// Latest selection for a document whose in-use versions share one flavour (#2688): releases of
 /// the other flavour are skipped, unflavoured ones are not.
 ///
@@ -141,12 +145,12 @@ pub(crate) fn preferred_build<'v>(
         None => target,
     };
     let same_base = format!("{base}{}", wanted.suffix());
-    candidates
-        .on_line_of(target)
+    // Maven orders `-android` below `-jre`, so the bound by `latest` ignores the flavour (#2664).
+    let builds = || candidates.on_line_of_by_base(target, without_flavour);
+    builds()
         .find(|candidate| candidate.as_str() == same_base)
         .or_else(|| {
-            candidates
-                .on_line_of(target)
+            builds()
                 .filter(|candidate| {
                     let version = candidate.as_str();
                     Flavour::of(version) == Some(wanted)
@@ -391,6 +395,30 @@ mod tests {
         assert_eq!(
             target("32.0.0-android", "31.0-jre", GUAVA, &["32.0.0-jre"]).as_deref(),
             Some("32.1.0-jre")
+        );
+    }
+
+    const ANDROID_LATEST: &[&str] = &["33.0.0-android", "33.1.0-jre", "33.0.0-jre", "31.0-jre"];
+
+    #[test]
+    fn the_twin_of_an_android_latest_is_picked() {
+        assert_eq!(
+            target("33.0.0-android", "31.0-jre", ANDROID_LATEST, &[]).as_deref(),
+            Some("33.0.0-jre")
+        );
+    }
+
+    #[test]
+    fn a_build_above_the_base_of_latest_is_not_offered() {
+        assert_eq!(
+            target(
+                "33.0.0-android",
+                "31.0-jre",
+                ANDROID_LATEST,
+                &["33.0.0-jre"]
+            )
+            .as_deref(),
+            Some("33.0.0-android")
         );
     }
 

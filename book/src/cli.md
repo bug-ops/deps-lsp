@@ -235,13 +235,14 @@ leaving the packages unchecked:
 
 | Ecosystem | Setting | Details |
 |---|---|---|
-| PyPI | `PIP_INDEX_URL`, `UV_INDEX_URL`, pip, uv, PDM and Pipenv settings | [Your own package index](ecosystems/pypi.md#your-own-package-index) |
+| PyPI | `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX`, pip, uv, PDM and Pipenv settings | [Your own package index](ecosystems/pypi.md#your-own-package-index) |
 | Dart | `PUB_HOSTED_URL` | [Dart](ecosystems/dart.md#your-own-mirror) |
 | Composer | your global `config.json` | [Composer](ecosystems/composer.md#your-own-mirror) |
 | Bundler | a mirror for rubygems.org | [Bundler](ecosystems/bundler.md#your-own-mirror) |
 | Maven | `settings.xml` mirror, `MAVEN_REPO_CENTRAL` | [Maven](ecosystems/maven-gradle.md#your-own-mirror) |
 
-Gradle has no such setting, and `deps-mcp` never queries these indexes.
+Gradle has no such setting. In [`deps-mcp`](mcp.md#your-own-index), only `resolve_latest` queries
+these indexes.
 
 - The URL must use `https`, with no user name or password, query, fragment or `$`.
 - Access is anonymous: no credentials are read or sent, and a redirect to another origin is refused.
@@ -331,7 +332,9 @@ entries from private hosts. The
 gate also fails when vulnerability scanning is switched off with
 `diagnostics.vulnerabilities_enabled = false`, because then nothing was checked; `deps-cli` prints a
 stderr note naming the setting. When dependencies are unchecked, the stderr note lists each gap
-class, and for incomplete tag lookups it suggests setting `GITHUB_TOKEN`/`GITLAB_TOKEN`.
+class, and for incomplete tag lookups it suggests setting `GITHUB_TOKEN`/`GITLAB_TOKEN`. When the
+advisory source returns an invalid record, the line says so: `vulnerability data incomplete for N
+dependencies (the advisory source returned an invalid record)`.
 
 **OSV outage.** When `vulnerable` is among the gated categories (it is in the default set) and an
 OSV query fails (network error, timeout, server error, or the scan deadline expiring before the query ran), the run exits `1`, the same code as
@@ -663,7 +666,8 @@ explicit choice.
   For Maven and Gradle, a fix keeps the `-jre` or `-android` build of the dependency, taken from the
   declared version or, without one, from the registry's latest release. If the advisory names
   `32.0.0-android` and you use a `-jre` build, the fix is `32.0.0-jre`, or else the smallest higher
-  `-jre` release on the same compatibility line.
+  `-jre` release on the same compatibility line. This holds too when the latest release is the
+  other build of that same version.
 
   A floating version or range held in a property can already allow the fix:
 

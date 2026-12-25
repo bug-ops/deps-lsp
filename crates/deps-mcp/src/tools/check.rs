@@ -1,6 +1,6 @@
 //! `check_manifest`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,17 +12,31 @@ use deps_cli::report::{
 };
 use deps_core::deps_dev::ProvenanceStatus;
 use deps_core::lsp_helpers::LatestSatisfying;
-use deps_core::operator_routing::OperatorRoute;
+use deps_core::operator_routing::{OperatorRoute, UnreadSource};
 use deps_core::osv::observe_go_index_gap;
 use deps_core::parser::DependencySource;
 use deps_core::{Ecosystem, EcosystemId, parse_manifest_blocking};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::private::blocking;
 use super::{CoverageNotice, EcosystemParam, identity_name, unknown_ecosystem};
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
-use crate::workspace::{VirtualPath, hint_path, load_manifest, too_large};
+use crate::workspace::{
+    SourceName, VirtualPath, WorkspaceRoot, hint_path, load_manifest, too_large,
+};
+
+/// Most unread index sources listed in one reply.
+const MAX_UNREAD_SOURCES: usize = 20;
+
+/// Where the text of a manifest comes from.
+enum Origin {
+    /// A file in this directory of the workspace.
+    File(PathBuf),
+    /// Text the caller sent, read as if it lay in this directory of the workspace.
+    UnsavedText(PathBuf),
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -290,11 +304,15 @@ async fn analyze(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
             )
             .await?;
             let uri = url::Url::from_file_path(&loaded.uri_path).map_err(|()| unparsed())?;
-            let project = loaded.uri_path.parent().map(PathBuf::from);
+            let dir = loaded
+                .uri_path
+                .parent()
+                .unwrap_or_else(|| state.root.path());
+            let origin = Origin::File(dir.to_path_buf());
             let manifest = (&loaded.ecosystem, &uri, loaded.content.as_str());
             output
                 .coverage_notices
-                .extend(operator_notice(state, manifest, project).await?);
+                .extend(routing_notices(state, manifest, origin).await?);
             Ok(output)
         }
         Source::Text {
@@ -337,9 +355,11 @@ async fn analyze(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
             )
             .await?;
             let manifest = (&routed, virtual_path.uri(), text.as_str());
+            let mut dir = state.root.path().join(virtual_path.raw());
+            dir.pop();
             output
                 .coverage_notices
-                .extend(operator_notice(state, manifest, None).await?);
+                .extend(routing_notices(state, manifest, Origin::UnsavedText(dir)).await?);
             Ok(output)
         }
     }
@@ -349,30 +369,87 @@ fn unparsed() -> Failure {
     Failure::new(FailureKind::ParseFailed, "the manifest could not be parsed")
 }
 
-/// The notice that an operator setting kept dependencies of the manifest off public registries.
-///
-/// `project` is the manifest's directory, or `None` for unsaved text.
-async fn operator_notice(
+/// What the routing of the manifest's packages left unchecked: the operator setting that kept
+/// dependencies off public registries, else the index declarations that were not read.
+async fn routing_notices(
     state: &State,
     (ecosystem, uri, content): (&Arc<dyn Ecosystem>, &url::Url, &str),
-    project: Option<PathBuf>,
-) -> Result<Option<CoverageNotice>, Failure> {
+    origin: Origin,
+) -> Result<Vec<CoverageNotice>, Failure> {
+    let project = match &origin {
+        Origin::File(dir) => Some(dir.clone()),
+        Origin::UnsavedText(_) => None,
+    };
     let routes = state.handles.operator_routes().clone();
     let id = ecosystem.ecosystem_id();
-    let route = tokio::task::spawn_blocking(move || routes.judge(id, project.as_deref()))
-        .await
-        .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))?;
-    let OperatorRoute::NotPublic(setting) = route else {
-        return Ok(None);
-    };
+    let route = blocking(move || routes.judge(id, project.as_deref())).await?;
+    // Nothing to report, so the second parse is spared.
+    if !matches!(route, OperatorRoute::NotPublic(_)) && !records_unread_sources(id) {
+        return Ok(Vec::new());
+    }
     let parsed = parse_manifest_blocking(ecosystem, content, uri)
         .await
         .map_err(|_| unparsed())?;
-    let kept = parsed
-        .dependencies()
+    if let OperatorRoute::NotPublic(setting) = route {
+        let kept = parsed
+            .dependencies()
+            .iter()
+            .any(|dependency| dependency.source() == DependencySource::UnresolvedRepository);
+        return Ok(kept
+            .then_some(CoverageNotice::OperatorRouting { setting })
+            .into_iter()
+            .collect());
+    }
+    let sources = parsed.unread_index_sources();
+    let root = state.root.clone();
+    blocking(move || unread_notices(&root, &sources, &origin)).await
+}
+
+/// Whether the parser of `id` records the index declarations it did not read.
+const fn records_unread_sources(id: EcosystemId) -> bool {
+    match id {
+        EcosystemId::Pypi => true,
+        EcosystemId::Cargo
+        | EcosystemId::Npm
+        | EcosystemId::Deno
+        | EcosystemId::Go
+        | EcosystemId::Bundler
+        | EcosystemId::Dart
+        | EcosystemId::Maven
+        | EcosystemId::Gradle
+        | EcosystemId::Swift
+        | EcosystemId::Composer
+        | EcosystemId::NuGet
+        | EcosystemId::GithubActions
+        | EcosystemId::GitlabCi
+        | EcosystemId::PreCommit => false,
+    }
+}
+
+/// One notice per name the unread `sources` show, up to the cap, and the number left out.
+fn unread_notices(
+    root: &WorkspaceRoot,
+    sources: &[UnreadSource],
+    origin: &Origin,
+) -> Vec<CoverageNotice> {
+    let (Origin::File(dir) | Origin::UnsavedText(dir)) = origin;
+    let named: BTreeSet<String> = sources
         .iter()
-        .any(|dependency| dependency.source() == DependencySource::UnresolvedRepository);
-    Ok(kept.then_some(CoverageNotice::OperatorRouting { setting }))
+        .filter_map(|source| match (root.contain_source(source, dir), origin) {
+            (SourceName::Within(name), _) | (SourceName::Outside(name), Origin::File(_)) => {
+                Some(name)
+            }
+            // A caller must not learn from text of its own what is on disk outside the root.
+            (SourceName::Outside(_), Origin::UnsavedText(_)) => None,
+        })
+        .collect();
+    let omitted = named.len().saturating_sub(MAX_UNREAD_SOURCES);
+    named
+        .into_iter()
+        .take(MAX_UNREAD_SOURCES)
+        .map(|source| CoverageNotice::IndexSourceUnread { source })
+        .chain((omitted > 0).then_some(CoverageNotice::IndexSourcesOmitted { count: omitted }))
+        .collect()
 }
 
 async fn inspect(

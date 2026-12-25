@@ -253,6 +253,7 @@ impl PypiParser {
             None => {
                 return Ok(ParseResult {
                     dynamic_watches: Vec::new(),
+                    unread_index_sources: Vec::new(),
                     dependencies,
                     workspace_root: None,
                     uri: uri.clone(),
@@ -362,6 +363,7 @@ impl PypiParser {
 
         Ok(ParseResult {
             dynamic_watches: Vec::new(),
+            unread_index_sources: Vec::new(),
             dependencies,
             workspace_root: None,
             uri: uri.clone(),

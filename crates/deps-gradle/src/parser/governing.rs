@@ -1683,33 +1683,52 @@ pub(super) fn governing_restrictions(
     }
 }
 
-/// Whether a change of the script at `path` can change how other files are routed (#2405): it
-/// is a settings file, a build script below one or one that a parse read, or a script or
-/// build-logic source that a parse read (#2432), and what it declares differs from what was
-/// last seen.
-pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCache) -> bool {
-    let is_settings = is_settings_file(path);
-    let below_settings = || {
-        path.parent()
-            .is_some_and(|dir| fs_probe::config_ancestors(dir).any(has_settings_file))
-    };
+/// How a change of a file that was never seen before is judged.
+#[derive(Debug, Clone, Copy)]
+enum FirstSight {
+    /// Its presence alone changes routing: a settings file may have moved the build root, and a
+    /// build script beside a settings-less catalog becomes its root project (#2652).
+    Counts,
+    /// Only a file that declares something can change routing.
+    CountsIfDeclaring,
+}
+
+/// `None` when a change of the file at `path` cannot change how other files are routed.
+fn first_sight(path: &Path, cache: &GradlePropertiesCache) -> Option<FirstSight> {
+    if is_settings_file(path) {
+        return Some(FirstSight::Counts);
+    }
     let is_build_script = path.file_name().is_some_and(|name| {
         GradleBuildFile::ALL
             .iter()
             .any(|file| name == file.file_name())
     });
-    let relevant = if is_settings {
-        true
-    } else if is_build_script {
-        below_settings() || cache.has_read(path)
+    if is_build_script {
+        let dir = path.parent()?;
+        if fs_probe::config_ancestors(dir).any(has_settings_file) {
+            return Some(FirstSight::CountsIfDeclaring);
+        }
+        if fs_probe::is_file(&dir.join(CONVENTIONAL_CATALOG)) {
+            return Some(FirstSight::Counts);
+        }
     } else {
         // Any other script or source is watched by its extension, so only what a parse read
         // can matter.
-        SourceKind::of(path).is_some() && cache.has_read(path)
-    };
-    if !relevant {
-        return false;
+        SourceKind::of(path)?;
     }
+    cache
+        .has_read(path)
+        .then_some(FirstSight::CountsIfDeclaring)
+}
+
+/// Whether a change of the script at `path` can change how other files are routed (#2405): it
+/// is a settings file, a build script below one, beside a settings-less version catalog (#2652)
+/// or one that a parse read, or a script or build-logic source that a parse read (#2432), and
+/// what it declares differs from what was last seen.
+pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCache) -> bool {
+    let Some(first_sight) = first_sight(path, cache) else {
+        return false;
+    };
     let seen = if fs_probe::is_file(path) {
         cache
             .governance(path, |content| parse_governance(path, content))
@@ -1717,10 +1736,11 @@ pub(crate) fn governing_filters_changed(path: &Path, cache: &GradlePropertiesCac
     } else {
         SeenFilters::Missing
     };
-    // A settings file never seen may have moved the build root; a build script never seen
-    // matters only if it declares something.
     cache.replace_seen(path, seen).map_or_else(
-        || is_settings || seen != SeenFilters::of(&ScriptGovernance::default()),
+        || match first_sight {
+            FirstSight::Counts => true,
+            FirstSight::CountsIfDeclaring => seen != SeenFilters::of(&ScriptGovernance::default()),
+        },
         |previous| previous != seen,
     )
 }
@@ -2432,6 +2452,61 @@ mod tests {
 
         write(&script, FILTER);
         assert!(governing_filters_changed(&script, &cache));
+    }
+
+    fn parse_catalog(catalog: &Path, cache: &GradlePropertiesCache) {
+        parse_gradle_with_caches(
+            CATALOG,
+            &Url::from_file_path(catalog).unwrap(),
+            cache,
+            &SettingsCatalogCache::new(),
+        )
+        .unwrap();
+    }
+
+    /// #2652: the script becomes the catalog's root project, whatever it declares.
+    #[test]
+    fn a_build_script_created_beside_a_settingsless_catalog_reports_one_change() {
+        for build in ["build.gradle", "build.gradle.kts"] {
+            for content in ["plugins { id 'java' }\n", "", FILTER] {
+                let (_dir, root) = project(&[("gradle/libs.versions.toml", CATALOG)]);
+                let cache = GradlePropertiesCache::new();
+                parse_catalog(&root.join("gradle/libs.versions.toml"), &cache);
+                let script = root.join(build);
+
+                write(&script, content);
+                assert!(
+                    governing_filters_changed(&script, &cache),
+                    "{build}: {content:?}"
+                );
+                assert!(
+                    !governing_filters_changed(&script, &cache),
+                    "{build}: {content:?}"
+                );
+
+                std::fs::remove_file(&script).unwrap();
+                assert!(
+                    governing_filters_changed(&script, &cache),
+                    "{build}: {content:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_filterless_build_script_is_ignored_below_settings_or_without_a_catalog() {
+        let below_settings: &[(&str, &str)] = &[
+            ("settings.gradle", ""),
+            ("gradle/libs.versions.toml", CATALOG),
+        ];
+        for files in [below_settings, &[]] {
+            let (_dir, root) = project(files);
+            let cache = GradlePropertiesCache::new();
+            let script = root.join("build.gradle");
+
+            write(&script, "plugins { id 'java' }\n");
+            assert!(!governing_filters_changed(&script, &cache), "{files:?}");
+        }
     }
 
     #[test]

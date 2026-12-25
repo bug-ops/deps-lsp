@@ -16,6 +16,8 @@ use deps_engine::routing::Routing;
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::docs::load;
+use super::operator::operator_registry;
 use super::private::{route, route_in_manifest};
 use super::suggest::{Unchecked, scanned};
 use super::{
@@ -24,7 +26,6 @@ use super::{
 };
 use crate::failure::{Failure, FailureKind};
 use crate::server::State;
-use crate::workspace::load_manifest;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -161,34 +162,44 @@ async fn look_up(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
         .registry_lookup(&name)
         .ok_or_else(invalid_package_name)?;
     let name = lookup.name().clone();
-    let routing = match input.path {
-        Some(path) => {
-            let shared = Arc::clone(state);
-            let manifest = tokio::task::spawn_blocking(move || {
-                load_manifest(&shared.root, shared.handles.ecosystem_registry(), &path)
-            })
-            .await
-            .map_err(|_| Failure::new(FailureKind::ReadFailed, "reading the file failed"))??;
+    let manifest = match input.path {
+        Some(path) => Some(load(state, path).await?),
+        None => None,
+    };
+    let names = (&declared_name, &name);
+    let routing = match &manifest {
+        Some(manifest) => {
             if manifest.ecosystem.ecosystem_id() != id {
                 return Err(Failure::new(
                     FailureKind::EcosystemMismatch,
                     "the manifest belongs to another ecosystem",
                 ));
             }
-            let names = (&declared_name, &name);
-            Some(route_in_manifest(state, &ecosystem, &manifest, names).await?)
+            Some(route_in_manifest(state, &ecosystem, manifest, names).await?)
         }
         None if *lookup.source() == DependencySource::Registry => {
             Some(route(state, &ecosystem, &name, None).await?)
         }
         None => None,
     };
-    if routing == Some(Routing::Private) {
-        return Err(Failure::new(
-            FailureKind::PrivateSource,
-            "the package may come from a private source, so no public registry is asked",
-        ));
-    }
+    // A name kept off the public registry may still be asked at the operator's own.
+    let (ecosystem, source, by_operator) = if routing == Some(Routing::Private) {
+        let operator = if *lookup.source() == DependencySource::Registry {
+            operator_registry(state, id, names, manifest.as_ref()).await?
+        } else {
+            None
+        };
+        let operator = operator.ok_or_else(|| {
+            Failure::new(
+                FailureKind::PrivateSource,
+                "the package may come from a private source, so no public registry is asked",
+            )
+        })?;
+        (operator.ecosystem, operator.source, true)
+    } else {
+        (ecosystem, lookup.source().clone(), false)
+    };
+    let formatter = ecosystem.formatter();
 
     let key = PackageKey::new(&name, formatter);
     let normalized = key.normalized().clone();
@@ -199,7 +210,7 @@ async fn look_up(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     let Listing {
         versions,
         deprecation,
-    } = list_versions(state, ecosystem.as_ref(), key, lookup.source()).await?;
+    } = list_versions(state, ecosystem.as_ref(), key, &source).await?;
 
     // The same pick `check_manifest` makes. The registry is asked only where the version list
     // cannot answer, or to reject a requirement that matched nothing.
@@ -209,14 +220,14 @@ async fn look_up(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
     let latest_satisfying = match (&requirement, listed) {
         (_, Some(LatestSatisfying::Listed(version))) => Some(version),
         (Some(requirement), Some(unlisted))
-            if *lookup.source() == DependencySource::Registry
+            if (by_operator || source == DependencySource::Registry)
                 && is_judgeable_requirement(formatter, requirement)
                 && formatter.requirement_tag(requirement).is_none()
                 && registry.selects_by_requirement() =>
         {
             let matched = tokio::time::timeout(
                 timeout.as_duration(),
-                registry.get_latest_matching(&name, requirement, &selection),
+                registry.get_latest_matching_from(&name, &source, requirement, &selection),
             )
             .await;
             let unmodellable = unlisted == LatestSatisfying::Unmodellable;
@@ -259,7 +270,7 @@ async fn look_up(state: &Arc<State>, input: Input) -> Result<Output, Failure> {
         state,
         ecosystem.as_ref(),
         &declared_name,
-        lookup.source(),
+        &source,
         &versions.latest,
         latest_satisfying.as_ref(),
     )
