@@ -1,0 +1,14 @@
+event: oracle_divergence_found
+id: evt-2026-12-24T22-21-42Z-oracle_divergence_found
+created: "2026-12-24T22:21:42Z"
+package: Deps
+commit: "0f9e9b156814a8373576af600d4c00cfca8dc1bd"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-011]
+op: latest_satisfying
+input: "{\"ecosystem\":\"pep440\",\"requirement\":\"\",\"available\":[\"1.10.0\"],\"latest\":\"1.10.0\",\"yanked\":[],\"deprecated\":[],\"prereleases\":[],\"stableOnly\":true}"
+code_output: "\"unmodellable\""
+model_output: "{\"listed\":\"1.10.0\"}"
+verdict: model
+statements_sha256: "156a357cfca3b7cd67e310e3cabd67238ad616ebb5a51783df3ee7727268937f"

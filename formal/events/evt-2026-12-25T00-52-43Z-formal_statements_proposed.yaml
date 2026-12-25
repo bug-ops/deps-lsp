@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-25T00-52-43Z-formal_statements_proposed
+created: "2026-12-25T00:52:43Z"
+package: Deps
+commit: "0f9e9b156814a8373576af600d4c00cfca8dc1bd"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-006, VORD-007, VORD-008, VORD-009, VORD-010, VORD-011]
+statement_files: [Deps/Spec/Heuristic.lean]
+statements_sha256: "0774aa9c2553a555e694265244f11896df417c15eec5d66c54c087a417c62983"

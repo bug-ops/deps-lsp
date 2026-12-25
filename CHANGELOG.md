@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `Registry::search` and `complete_package_names_generic` take `&PublicQuery`, `completions`/`generate_completions` take `&SearchGate`, and `complete_package_name` and the `assert_completion_guard` closure take `PublicQuery` (#2679)
 
 ### Added
+- **formal**: Lean 4 model, differential tests and proofs for Composer, Go, Gradle, Dart, Swift and PEP 440 version ordering and ranges (#2670, #2671, #2672, #2673, #2674, #2675, #2713)
+- **ci**: a failed nightly formal verification run files a tracking issue (#2677, #2713)
 - **deps-cli, deps-lsp**: more operator PyPI settings are followed (pip, uv, PDM and Pipenv files and variables) when they name one anonymous replacement index (#2641, #2682)
 - **deps-cli, deps-lsp**: anonymous operator mirrors are queried for Dart, Composer, Bundler and Maven (#2640, #2682)
 - **formal**: Lean 4 model, oracle, differential tests and proofs for Maven, NuGet and RubyGems version ordering and ranges (#2642, #2682)

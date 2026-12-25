@@ -6,6 +6,16 @@ package: Deps
 #   NuGet    https://learn.microsoft.com/en-us/nuget/concepts/package-versioning
 #   RubyGems https://docs.ruby-lang.org/en/master/Gem/Version.html
 #            https://docs.ruby-lang.org/en/master/Gem/Requirement.html
+# Phase 2 (spec 112), retrieved 2026-12-24.
+#   Composer https://getcomposer.org/doc/articles/versions.md
+#   Go       https://go.dev/ref/mod  https://semver.org/
+#   Gradle   https://docs.gradle.org/current/userguide/dependency_versions.html
+#            https://docs.gradle.org/current/userguide/rich_versions.html
+#   Dart     https://dart.dev/tools/pub/dependencies  https://pub.dev/packages/pub_semver
+#   Swift    https://github.com/swiftlang/swift-package-manager/blob/main/Sources/Runtimes/PackageDescription/PackageDependency.swift
+#            https://docs.rs/semver/1.0.28/semver/struct.VersionReq.html
+#   PEP 440  https://packaging.python.org/en/latest/specifications/version-specifiers/
+#            https://python-poetry.org/docs/dependency-specification/
 requirements:
   VORD-001:
     source: specs/111-version-order-formal/spec.md
@@ -124,3 +134,248 @@ requirements:
       - prop: Deps.Spec.nugetResolveFloatMax
         theorem: Deps.Proofs.nugetResolveFloatMax
     witnesses: [Deps.Spec.nugetResolveFloat_witness]
+  VORD-006:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-composer/src/formatter.rs
+      - crates/deps-core/src/version_matcher.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+    oracle_ops: [compare, requirement, explicitly_excluded, latest_satisfying]
+    statements:
+      - prop: Deps.Spec.composerTotalPreorder
+        theorem: Deps.Proofs.composerTotalPreorder
+      - prop: Deps.Spec.composerDenotation
+        theorem: Deps.Proofs.composerDenotation
+      - prop: Deps.Spec.composerMatcher
+        theorem: Deps.Proofs.composerMatcher
+      - prop: Deps.Spec.composerExclusion
+        theorem: Deps.Proofs.composerExclusion
+      - prop: Deps.Spec.composerDocumentedForms
+        theorem: Deps.Proofs.composerDocumentedForms
+      - prop: Deps.Spec.composerClauseDenotation
+        theorem: Deps.Proofs.composerClauseDenotation
+      - prop: Deps.Spec.composerExclusionWhen
+        theorem: Deps.Proofs.composerExclusionWhen
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.composerDenotation_witness
+      - Deps.Spec.composerMatcher_witness
+      - Deps.Spec.composerExclusion_witness
+      - Deps.Spec.composerDocumented_witness
+      - Deps.Spec.composerClause_witness
+      - Deps.Spec.composerExclusionWhen_witness
+      - Deps.Spec.heuristic_witness
+  VORD-007:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-go/src/version.rs
+      - crates/deps-go/src/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+    oracle_ops: [compare, try_compare, requirement, latest_satisfying]
+    statements:
+      - prop: Deps.Spec.goTotalPreorder
+        theorem: Deps.Proofs.goTotalPreorder
+      - prop: Deps.Spec.goCompareAgreement
+        theorem: Deps.Proofs.goCompareAgreement
+      - prop: Deps.Spec.goCompareNotTransitive
+        theorem: Deps.Proofs.goCompareNotTransitive
+      - prop: Deps.Spec.goDenotation
+        theorem: Deps.Proofs.goDenotation
+      - prop: Deps.Spec.goDocumentedForms
+        theorem: Deps.Proofs.goDocumentedForms
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.goOrder_witness
+      - Deps.Spec.goCompareAgreement_witness
+      - Deps.Spec.goDenotation_witness
+      - Deps.Spec.goDocumented_witness
+      - Deps.Spec.heuristic_witness
+  VORD-008:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-gradle/src/version.rs
+      - crates/deps-gradle/src/range.rs
+      - crates/deps-gradle/src/formatter.rs
+      - crates/deps-maven/src/version.rs
+      - crates/deps-maven/src/interval.rs
+      - crates/deps-core/src/interval.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+    oracle_ops: [try_compare, requirement, latest_satisfying]
+    statements:
+      - prop: Deps.Spec.gradleNumericOrder
+        theorem: Deps.Proofs.gradleNumericOrder
+      - prop: Deps.Spec.gradleStrictPartialOrder
+        theorem: Deps.Proofs.gradleStrictPartialOrder
+      - prop: Deps.Spec.gradleDenotation
+        theorem: Deps.Proofs.gradleDenotation
+      - prop: Deps.Spec.gradleStrictIgnoresPreferred
+        theorem: Deps.Proofs.gradleStrictIgnoresPreferred
+      - prop: Deps.Spec.gradleUnionSatisfiesNothing
+        theorem: Deps.Proofs.gradleUnionSatisfiesNothing
+      - prop: Deps.Spec.gradleDocumentedForms
+        theorem: Deps.Proofs.gradleDocumentedForms
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.gradleOrder_witness
+      - Deps.Spec.gradleDenotation_witness
+      - Deps.Spec.gradleStrict_witness
+      - Deps.Spec.gradleUnion_witness
+      - Deps.Spec.gradleDocumented_witness
+      - Deps.Spec.heuristic_witness
+  VORD-009:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-dart/src/version.rs
+      - crates/deps-dart/src/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/version_matcher.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+    oracle_ops: [compare, requirement, latest_satisfying]
+    statements:
+      - prop: Deps.Spec.dartTotalPreorder
+        theorem: Deps.Proofs.dartTotalPreorder
+      - prop: Deps.Spec.dartDenotation
+        theorem: Deps.Proofs.dartDenotation
+      - prop: Deps.Spec.dartDocumentedForms
+        theorem: Deps.Proofs.dartDocumentedForms
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.dart_witness
+      - Deps.Spec.dartDocumented_witness
+      - Deps.Spec.dartDocumentedCaret_witness
+      - Deps.Spec.heuristic_witness
+  VORD-010:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-swift/src/formatter.rs
+      - crates/deps-swift/src/parser.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+    oracle_ops: [try_compare, requirement, latest_satisfying, swift_bound]
+    statements:
+      - prop: Deps.Spec.swiftTotalPreorder
+        theorem: Deps.Proofs.swiftTotalPreorder
+      - prop: Deps.Spec.swiftDenotation
+        theorem: Deps.Proofs.swiftDenotation
+      - prop: Deps.Spec.swiftDocumentedForms
+        theorem: Deps.Proofs.swiftDocumentedForms
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.swiftOrder_witness
+      - Deps.Spec.swift_witness
+      - Deps.Spec.swiftDocumented_witness
+      - Deps.Spec.heuristic_witness
+  VORD-011:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: algorithm
+    target: L2
+    modules:
+      - crates/deps-pypi/src/requirement.rs
+      - crates/deps-pypi/src/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatter.rs
+      - crates/deps-core/src/lsp_helpers/formatted_dependency.rs
+      - crates/deps-core/src/github.rs
+      - crates/deps-core/src/lsp_helpers/requirement_shape.rs
+    oracle_ops: [try_compare, requirement, explicitly_excluded, latest_satisfying]
+    statements:
+      - prop: Deps.Spec.pep440TotalPreorder
+        theorem: Deps.Proofs.pep440TotalPreorder
+      - prop: Deps.Spec.pep440TryCompare
+        theorem: Deps.Proofs.pep440TryCompare
+      - prop: Deps.Spec.pep440DocumentedOrder
+        theorem: Deps.Proofs.pep440DocumentedOrder
+      - prop: Deps.Spec.pep440Denotation
+        theorem: Deps.Proofs.pep440Denotation
+      - prop: Deps.Spec.pep440Exclusion
+        theorem: Deps.Proofs.pep440Exclusion
+      - prop: Deps.Spec.pep440DocumentedForms
+        theorem: Deps.Proofs.pep440DocumentedForms
+      - prop: Deps.Spec.heuristicWithoutCaret
+        theorem: Deps.Proofs.heuristicWithoutCaret
+      - prop: Deps.Spec.heuristicSatisfiedIsUpToDate
+        theorem: Deps.Proofs.heuristicSatisfiedIsUpToDate
+      - prop: Deps.Spec.heuristicCaretChecksUpperBound
+        theorem: Deps.Proofs.heuristicCaretChecksUpperBound
+      - prop: Deps.Spec.heuristicCaretOtherMajor
+        theorem: Deps.Proofs.heuristicCaretOtherMajor
+    witnesses:
+      - Deps.Spec.pep440_witness
+      - Deps.Spec.pep440Local_witness
+      - Deps.Spec.pep440Exclusion_witness
+      - Deps.Spec.pep440Documented_witness
+      - Deps.Spec.pep440DocumentedPoetry_witness
+      - Deps.Spec.heuristic_witness
+  VORD-012:
+    source: specs/112-version-order-formal-phase-2/spec.md
+    kind: invariant
+    target: L2
+    modules:
+      - crates/deps-swift/src/parser.rs
+    oracle_ops: [swift_bound]
+    statements:
+      - prop: Deps.Spec.swiftNextMajorNoOverflow
+        theorem: Deps.Proofs.swiftNextMajorNoOverflow
+      - prop: Deps.Spec.swiftNextMinorNoOverflow
+        theorem: Deps.Proofs.swiftNextMinorNoOverflow
+      - prop: Deps.Spec.swiftBoundRequirement
+        theorem: Deps.Proofs.swiftBoundRequirement
+    witnesses:
+      - Deps.Spec.swiftNoOverflow_witness

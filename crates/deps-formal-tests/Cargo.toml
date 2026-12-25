@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Differential tests of the version-order code against the Lean model (spec 111)"
+description = "Differential tests of the version-order code against the Lean model (specs 111, 112)"
 publish = false
 
 [lints]
@@ -17,8 +17,16 @@ workspace = true
 
 [dev-dependencies]
 deps-bundler = { workspace = true }
+deps-composer = { workspace = true }
 deps-core = { workspace = true }
+deps-dart = { workspace = true }
+deps-go = { workspace = true }
+deps-gradle = { workspace = true }
 deps-maven = { workspace = true }
 deps-nuget = { workspace = true }
+deps-pypi = { workspace = true }
+deps-swift = { workspace = true }
+pep440_rs = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }
+url = { workspace = true }
