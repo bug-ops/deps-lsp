@@ -26,9 +26,20 @@ def ComposerClause (c : Str) : Prop :=
   Composer.recognised c = true ∧ c.head? ≠ some '@' ∧
     ∀ x ∈ c, isSpace x = false ∧ x ≠ ',' ∧ x ≠ '|'
 
-/-- A clause without a leading `v` and without its `@stability` flag. -/
+/-- A clause without a leading `v` and, unless it is a comparator, without its `@stability`
+flag: the flag of a comparator moves its bound. -/
 def composerStem (clause : Str) : Str :=
-  (Composer.stripFlag (Composer.stripV clause)).1
+  match Composer.stripV clause with
+  | '>' :: rest => '>' :: rest
+  | '<' :: rest => '<' :: rest
+  | '=' :: rest => '=' :: rest
+  | '!' :: '=' :: rest => '!' :: '=' :: rest
+  | other => (Composer.stripFlag other).1
+
+/-- The candidate starts with a number after its `v`: `^`, `~` and wildcard ranges admit no
+other, so not `dev-master`. -/
+def ComposerStartsNumeric (v : Str) : Prop :=
+  (Composer.stripV (Composer.stripV v)).head?.any Char.isDigit = true
 
 /-- The dot segments of a text. -/
 def composerSegments (text : Str) : List Str :=
@@ -46,57 +57,123 @@ def composerCaretCeiling : List Nat → List Nat
 /-- `^bound`: from the bound, at `-dev` when it has no suffix, up to the `-dev` of the ceiling.
 A bound that is not numeric, or a ceiling that does not fit `u64`, admits nothing. -/
 def ComposerInCaret (v bound : Str) : Prop :=
+  ComposerStartsNumeric v ∧
   let parts := Composer.splitCore bound
-  let floor := (parts.2.map Composer.qualifier).getD (.dev, [])
+  let floor := (parts.2.map Composer.qualifier).getD (.dev, false, [])
   let key := Composer.versionKey (Composer.stripV v)
   match (composerSegments parts.1).mapM parseU64 with
   | some nums =>
     (∀ n ∈ composerCaretCeiling nums, n < 18446744073709551616) ∧
-      Composer.cmpKey key ⟨nums, floor.1, floor.2⟩ ≠ .lt ∧
-      Composer.cmpKey key ⟨composerCaretCeiling nums, .dev, []⟩ = .lt
+      Composer.cmpKey key ⟨nums, floor.1, floor.2.1, floor.2.2⟩ ≠ .lt ∧
+      Composer.cmpKey key ⟨composerCaretCeiling nums, .dev, false, []⟩ = .lt
   | none => False
 
-/-- A segment as `~` counts it: what is not a `u64` is `0`. -/
-def composerNumber (segment : Str) : Nat :=
-  (Heuristic.parseU64Plus segment).getD 0
+/-- The ceiling of `~`: the next-to-last component, or the only one, plus one. -/
+def composerTildeCeiling (nums : List Nat) : List Nat :=
+  match (nums.take (max (nums.length - 1) 1)).reverse with
+  | last :: init => ((last + 1) :: init).reverse
+  | [] => []
 
-/-- `~bound`: one segment fixes the first segment; two fix the major and floor the minor; more
-fix the first two as written and floor the third. -/
-def ComposerInTilde (v bound : Str) : Prop :=
-  let x := composerSegments (Composer.stripV v)
+/-- The text `~` reads: trailing wildcard segments count as one `0`. -/
+def composerTildeText (bound : Str) : Str :=
   match composerSegments bound with
-  | [] => False
-  | [major] => x.head? = some major
-  | [major, minor] =>
-    composerNumber (x.headD []) = composerNumber major ∧
-      composerNumber minor ≤ composerNumber (x.getD 1 [])
-  | major :: minor :: patch :: _ =>
-    x.head? = some major ∧ x[1]? = some minor ∧
-      composerNumber patch ≤ composerNumber (x.getD 2 [])
+  | [] => bound
+  | first :: rest =>
+    if rest.getLast?.any Heuristic.isWildcard = true then
+      List.intercalate ['.'] (first :: (rest.reverse.dropWhile Heuristic.isWildcard).reverse) ++
+        ['.', '0']
+    else bound
 
-/-- A clause without an operator: a trailing wildcard fixes the text before it, and any other
-text is a prefix by segments, with `X.Y.Z.0` read as `X.Y.Z`. -/
+/-- `~bound`: from the bound, at `-dev` when it has no suffix, up to the `-dev` of the ceiling.
+A bound that is not numeric, or a ceiling that does not fit `u64`, admits nothing. -/
+def ComposerInTilde (v bound : Str) : Prop :=
+  ComposerStartsNumeric v ∧
+  let parts := Composer.splitCore (composerTildeText bound)
+  let floor := (parts.2.map Composer.qualifier).getD (.dev, false, [])
+  let key := Composer.versionKey (Composer.stripV v)
+  match (composerSegments parts.1).mapM Heuristic.parseU64Plus with
+  | some nums =>
+    (∀ n ∈ composerTildeCeiling nums, n < 18446744073709551616) ∧
+      Composer.cmpKey key ⟨nums, floor.1, floor.2.1, floor.2.2⟩ ≠ .lt ∧
+      Composer.cmpKey key ⟨composerTildeCeiling nums, .dev, false, []⟩ = .lt
+  | none => False
+
+/-- The range of a wildcard clause whose text before the wildcards is `numbers`: from its `-dev`
+up to the `-dev` of its next value. -/
+def ComposerInWildcard (v : Str) (numbers : Str) : Prop :=
+  ComposerStartsNumeric v ∧
+  match (composerSegments (Composer.stripV numbers)).mapM Heuristic.parseU64Plus with
+  | some nums =>
+    let key := Composer.versionKey (Composer.stripV v)
+    nums.getLast?.getD 0 + 1 < 18446744073709551616 ∧
+      Composer.cmpKey key ⟨nums, .dev, false, []⟩ ≠ .lt ∧
+      Composer.cmpKey key
+        ⟨nums.dropLast ++ [nums.getLast?.getD 0 + 1], .dev, false, []⟩ = .lt
+  | none => False
+
+/-- A clause without an operator: a trailing wildcard gives the range of the text before it, and
+any other text is exact, the versions compared with zero padding when both have a numeric core. -/
 def ComposerInPlain (v stem : Str) : Prop :=
   if (composerSegments stem).getLast?.any Heuristic.isWildcard = true then
-    List.intercalate ['.']
-      ((composerSegments stem).reverse.dropWhile Heuristic.isWildcard).reverse ++ ['.']
-        <+: Composer.stripV v
+    ComposerInWildcard v (List.intercalate ['.']
+      ((composerSegments stem).reverse.dropWhile Heuristic.isWildcard).reverse)
   else
-    composerSegments (Composer.trimFourthZero stem) <+:
-      composerSegments (Composer.trimFourthZero (Composer.stripV v))
+    Composer.stripV v = stem ∨
+      (Composer.hasValidCore stem = true ∧ Composer.hasValidCore (Composer.stripV v) = true ∧
+        Composer.compareVersions (Composer.stripV v) stem = .eq)
+
+/-- The version `>=` and `<` compare against: `-dev` is added to a text without a suffix. -/
+def composerDevBound (a : Str) : Str :=
+  if (Composer.splitCore a).2 = none ∧ (Composer.splitCore a).1 ≠ [] then
+    (Composer.splitCore a).1 ++ ['-', 'd', 'e', 'v']
+  else a
+
+/-- The stability word a flag other than `@stable` adds to a bound. -/
+def composerFlagWord : Composer.Stability → Option Str
+  | .dev => some ['d', 'e', 'v']
+  | .alpha => some ['a', 'l', 'p', 'h', 'a']
+  | .beta => some ['b', 'e', 't', 'a']
+  | .rc => some ['R', 'C']
+  | .stable => none
+
+/-- The bound of the operand `a` of a comparator other than `=`: its flag qualifies a version
+with no suffix or a `stable` one; otherwise `plain` of the version as written. -/
+def composerQualifiedBound (plain : Str → Str) (a : Str) : Str :=
+  let written := Composer.stripFlag a
+  let text := Composer.stripV written.1
+  let parts := Composer.splitCore text
+  match written.2.bind composerFlagWord with
+  | some word =>
+    if parts.1 ≠ [] ∧
+        parts.2.all (fun s => s.map Char.toLower == ['s', 't', 'a', 'b', 'l', 'e']) = true then
+      parts.1 ++ '-' :: word
+    else plain text
+  | none => plain text
+
+/-- `v` against the bound of `>=` or `<`, which carries `-dev` when it has no suffix. -/
+def composerBoundOrder (v a : Str) : Ordering :=
+  Composer.rawCompare (Composer.stripV v) (composerQualifiedBound composerDevBound a)
+
+/-- `v` against the bound of `<=`, `>`, `!=` or `<>`. -/
+def composerStrictOrder (v a : Str) : Ordering :=
+  Composer.rawCompare (Composer.stripV v) (composerQualifiedBound id a)
+
+/-- `v` against the operand of `=` or `==`, whose flag changes nothing. -/
+def composerEqualOrder (v a : Str) : Ordering :=
+  Composer.compareVersions v (Composer.stripFlag a).1
 
 /-- The set one clause denotes, read on its `composerStem`. -/
 def ComposerInClause (v : Str) : Str → Prop
   | '^' :: bound => ComposerInCaret v (Composer.stripV bound)
   | '~' :: bound => ComposerInTilde v (Composer.stripV bound)
-  | '>' :: '=' :: a => Composer.compareVersions v a ≠ .lt
-  | '<' :: '=' :: a => Composer.compareVersions v a ≠ .gt
-  | '!' :: '=' :: a => Composer.compareVersions v a ≠ .eq
-  | '<' :: '>' :: a => Composer.compareVersions v a ≠ .eq
-  | '>' :: a => Composer.compareVersions v a = .gt
-  | '<' :: a => Composer.compareVersions v a = .lt
-  | '=' :: '=' :: a => Composer.compareVersions v a = .eq
-  | '=' :: a => Composer.compareVersions v a = .eq
+  | '>' :: '=' :: a => composerBoundOrder v a ≠ .lt
+  | '<' :: '=' :: a => composerStrictOrder v a ≠ .gt
+  | '!' :: '=' :: a => composerStrictOrder v a ≠ .eq
+  | '<' :: '>' :: a => composerStrictOrder v a ≠ .eq
+  | '>' :: a => composerStrictOrder v a = .gt
+  | '<' :: a => composerBoundOrder v a = .lt
+  | '=' :: '=' :: a => composerEqualOrder v a = .eq
+  | '=' :: a => composerEqualOrder v a = .eq
   | stem =>
     if stem = [] ∨ (composerSegments stem).all Heuristic.isWildcard = true then True
     else ComposerInPlain v stem
@@ -144,25 +221,25 @@ def composerExclusion : Prop :=
 /-- `clause` is a `!=` or `<>` that names `v`. -/
 def ComposerBans (v clause : Str) : Prop :=
   match composerStem clause with
-  | '!' :: '=' :: a => Composer.compareVersions v a = .eq
-  | '<' :: '>' :: a => Composer.compareVersions v a = .eq
+  | '!' :: '=' :: a => composerStrictOrder v a = .eq
+  | '<' :: '>' :: a => composerStrictOrder v a = .eq
   | _ => False
 
 /-- `v` is above what the comparator admits. -/
 def ComposerPast (v : Str) : Str → Prop
-  | '<' :: '=' :: a => Composer.compareVersions v a = .gt
+  | '<' :: '=' :: a => composerStrictOrder v a = .gt
   | '<' :: '>' :: _ => False
-  | '<' :: a => Composer.compareVersions v a ≠ .lt
-  | '=' :: '=' :: a => Composer.compareVersions v a = .gt
-  | '=' :: a => Composer.compareVersions v a = .gt
+  | '<' :: a => composerBoundOrder v a ≠ .lt
+  | '=' :: '=' :: a => composerEqualOrder v a = .gt
+  | '=' :: a => composerEqualOrder v a = .gt
   | _ => False
 
 /-- `v` is below what the comparator admits. -/
 def ComposerShort (v : Str) : Str → Prop
-  | '>' :: '=' :: a => Composer.compareVersions v a = .lt
-  | '>' :: a => Composer.compareVersions v a ≠ .gt
-  | '=' :: '=' :: a => Composer.compareVersions v a = .lt
-  | '=' :: a => Composer.compareVersions v a = .lt
+  | '>' :: '=' :: a => composerBoundOrder v a = .lt
+  | '>' :: a => composerStrictOrder v a ≠ .gt
+  | '=' :: '=' :: a => composerEqualOrder v a = .lt
+  | '=' :: a => composerEqualOrder v a = .lt
   | _ => False
 
 /-- One of `>=`, `>`, `<=`, `<`, `=`, `==`, `!=`, `<>`. -/
@@ -247,11 +324,13 @@ def composerCaretForm : Prop :=
     let floor := dotted a b c ++ ['-', 'd', 'e', 'v']
     let ceiling := fun x y z => dotted x y z ++ ['-', 'd', 'e', 'v']
     (natOf a ≠ 0 → natOf n = natOf a + 1 →
-      ComposerMeans v text (ComposerBetween v floor (ceiling n ['0'] ['0']))) ∧
+      ComposerMeans v text
+        (ComposerStartsNumeric v ∧ ComposerBetween v floor (ceiling n ['0'] ['0']))) ∧
     (natOf a = 0 → natOf b ≠ 0 → natOf n = natOf b + 1 →
-      ComposerMeans v text (ComposerBetween v floor (ceiling a n ['0']))) ∧
+      ComposerMeans v text
+        (ComposerStartsNumeric v ∧ ComposerBetween v floor (ceiling a n ['0']))) ∧
     (natOf a = 0 → natOf b = 0 → natOf n = natOf c + 1 →
-      ComposerMeans v text (ComposerBetween v floor (ceiling a b n)))
+      ComposerMeans v text (ComposerStartsNumeric v ∧ ComposerBetween v floor (ceiling a b n)))
 
 /-- `~a.b` allows the minor and everything after it to grow, for a stable version. -/
 def composerTildeMinorForm : Prop :=
@@ -260,23 +339,39 @@ def composerTildeMinorForm : Prop :=
       ComposerMeans v ('~' :: composerRelease [a, b])
         (ComposerBetween v (composerRelease [a, b]) (composerRelease [n, ['0']]))
 
-/-- `~a.b.c` allows the patch to grow, for a stable version of at least two components, with
-the major and minor of both written without leading zeros. -/
+/-- `~a.b.c` allows the patch to grow, for a stable version. -/
 def composerTildePatchForm : Prop :=
-  ∀ (v x y : Str) (rest : List Str) (a b c n : Str), IsStableVersion v (x :: y :: rest) →
+  ∀ (v : Str) (version : List Str) (a b c n : Str), IsStableVersion v version →
     IsComponent a → IsComponent b → IsComponent c → isNumeric n = true → natOf n = natOf b + 1 →
-      IsCanonicalNumber x → IsCanonicalNumber y → IsCanonicalNumber a → IsCanonicalNumber b →
-        ComposerMeans v ('~' :: dotted a b c)
-          (ComposerBetween v (dotted a b c) (dotted a n ['0']))
+      ComposerMeans v ('~' :: dotted a b c)
+        (ComposerBetween v (dotted a b c) (dotted a n ['0']))
 
-/-- `a.b.*`, for a stable version of at least three components, with the major and minor of both
-written without leading zeros. -/
+/-- `a.b.*`, for a stable version. -/
 def composerWildcardForm : Prop :=
-  ∀ (v x y z : Str) (rest : List Str) (a b n : Str), IsStableVersion v (x :: y :: z :: rest) →
+  ∀ (v : Str) (version : List Str) (a b n : Str), IsStableVersion v version →
     IsComponent a → IsComponent b → isNumeric n = true → natOf n = natOf b + 1 →
-      IsCanonicalNumber x → IsCanonicalNumber y → IsCanonicalNumber a → IsCanonicalNumber b →
-        ComposerMeans v (composerRelease [a, b, ['*']])
-          (ComposerBetween v (composerRelease [a, b]) (composerRelease [a, n]))
+      ComposerMeans v (composerRelease [a, b, ['*']])
+        (ComposerBetween v (composerRelease [a, b]) (composerRelease [a, n]))
+
+/-- A bare version is exact, missing components being `0`, for a stable version: `1.2` is
+`1.2.0.0` and admits no `1.2.5`. -/
+def composerExactForm : Prop :=
+  ∀ (v : Str) (version bound : List Str), IsStableVersion v version → IsComposerRelease bound →
+    let a := composerRelease bound
+    ComposerMeans v a (Composer.compareVersions v a = .eq)
+
+/-- A branch name: `dev-*` or `*.x-dev`. -/
+def ComposerIsBranch (v : Str) : Prop :=
+  ['d', 'e', 'v', '-'] <+: v ∨ ['.', 'x', '-', 'd', 'e', 'v'] <:+ v
+
+/-- `>=a` and `<a` compare with `a-dev`, for every version text that is no branch name, so that
+`<2.0` excludes the pre-releases of `2.0` and `>=2.0` includes them. -/
+def composerDevBoundForm : Prop :=
+  ∀ (v : Str) (bound : List Str), ¬ComposerIsBranch v → IsComposerRelease bound →
+    let a := composerRelease bound
+    let cmp := Composer.compareVersions v (a ++ ['-', 'd', 'e', 'v'])
+    ComposerMeans v (['>', '='] ++ a) (cmp ≠ .lt) ∧
+    ComposerMeans v ('<' :: a) (cmp = .lt)
 
 /-- `low - high`, for a stable version: a `high` of three or more components is included, a
 shorter one stands for everything below its next value. -/
@@ -296,7 +391,37 @@ def composerHyphenForm : Prop :=
 documentation, stated on the text, without the model's requirement parser. -/
 def composerDocumentedForms : Prop :=
   composerStrictComparators ∧ composerStableComparators ∧ composerCaretForm ∧
-    composerTildeMinorForm ∧ composerTildePatchForm ∧ composerWildcardForm ∧ composerHyphenForm
+    composerTildeMinorForm ∧ composerTildePatchForm ∧ composerWildcardForm ∧ composerHyphenForm ∧
+    composerExactForm ∧ composerDevBoundForm
+
+/-- VORD-006, the up-to-date verdict: the shared heuristic of `Deps.Spec.Heuristic` on the
+requirement without the `@stability` flags of its non-comparator terms. Without an `@` it is that
+heuristic on the requirement with no space after `>`, `<` or `=`; a flag on a single caret term,
+`^8@beta` as `^1.2.3@beta`, changes no verdict; and a `@flag` branch beside a caret admits every
+version, so it is up to date. -/
+def composerUpToDate : Prop :=
+  (∀ r latest : Str, '@' ∉ r →
+    Composer.upToDate r latest =
+      Heuristic.upToDate .leftmostNonZero Composer.satisfies (Composer.normalizeOps false r)
+        latest) ∧
+  (∀ operand flag latest : Str,
+    (∀ x ∈ operand, isSpace x = false ∧ x ≠ ',' ∧ x ≠ '|' ∧ x ≠ '@') →
+    (Composer.parseStability flag).isSome = true →
+      Composer.upToDate ('^' :: operand ++ '@' :: flag) latest =
+        Composer.upToDate ('^' :: operand) latest) ∧
+  ∀ a b c flag v : Str, IsComponent a → IsComponent b → IsComponent c →
+    (Composer.parseStability flag).isSome = true →
+      let r := '^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag
+      Composer.satisfies v r = true ∧ Composer.upToDate r v = true
+
+/-- `composerUpToDate` is not vacuous: `^8.0.0@beta` is up to date at `8.2.0`, not at `9.0.0`. -/
+theorem composerUpToDate_witness :
+    ∃ eight zero flag v w : Str, IsComponent eight ∧ IsComponent zero ∧
+      (Composer.parseStability flag).isSome = true ∧
+      Composer.upToDate ('^' :: dotted eight zero zero ++ '@' :: flag) v = true ∧
+      Composer.upToDate ('^' :: dotted eight zero zero ++ '@' :: flag) w = false :=
+  ⟨['8'], ['0'], ['b', 'e', 't', 'a'], ['8', '.', '2', '.', '0'], ['9', '.', '0', '.', '0'],
+    by unfold IsComponent; decide⟩
 
 /-- `composerDenotation` is not vacuous: `^1.0 !=1.5.0 || ~3.1` admits `v1.6.0`, not `1.5.0`. -/
 theorem composerDenotation_witness :
@@ -331,8 +456,9 @@ theorem composerClause_witness :
     ∀ pair ∈ ([(['^', '1'], ['1', '.', '5']), (['^', '1', '.', '5'], ['1', '.', '6']),
       (['~', '1'], ['1', '.', '2']), (['=', '1', '.', '0'], ['1', '.', '0']),
       (['=', '=', '1', '.', '0'], ['1', '.', '0']), (['<', '>', '1'], ['2']),
-      (['1', '.', '*'], ['1', '.', '5']), (['1', '.', '2'], ['1', '.', '2', '.', '3']),
-      (['*'], ['1'])] : List (Str × Str)),
+      (['1', '.', '*'], ['1', '.', '5']), (['1', '.', '2'], ['1', '.', '2', '.', '0']),
+      (['*'], ['1']),
+      (['<', '2', '.', '0', '@', 'b', 'e', 't', 'a'], ['1', '.', '5'])] : List (Str × Str)),
       ComposerClause pair.1 ∧ isBounded pair.1 = true ∧
         Composer.satisfies pair.2 pair.1 = true := by
   unfold ComposerClause
@@ -368,12 +494,14 @@ theorem composerDocumented_witness :
       ComposerAccepted ('~' :: composerRelease [one, one]) ∧
       ComposerAccepted ('~' :: dotted one one one) ∧
       ComposerAccepted (composerRelease [one, one, ['*']]) ∧
+      ComposerAccepted (composerRelease [one, two]) ∧
+      ¬ComposerIsBranch (composerRelease [one, one, one]) ∧
       ComposerAccepted (a ++ [' ', '-', ' '] ++ b) ∧
       ComposerAccepted (a ++ [' ', '-', ' '] ++ composerRelease [two, one]) ∧
       ComposerAccepted (a ++ [' ', '-', ' '] ++ composerRelease [two, one, one]) :=
   ⟨['1'], ['2'], by
     unfold IsComponent IsCanonicalNumber IsStableVersion IsComposerRelease ComposerAccepted
-      IsComponent
+      ComposerIsBranch IsComponent
     decide⟩
 
 end Deps.Spec

@@ -9,6 +9,7 @@ use crate::lockfile::compare_parsed_versions;
 use crate::lsp_helpers::{
     BoundedVersionReq, CandidateSet, DependencyFormatter, EcosystemFormatter, LockCandidates,
     OwnerPreference, PinResolution, ResolvedCandidatesMap, ResolvedPin,
+    requirement_contains_template_placeholder,
 };
 use crate::osv::{AlternativeCoverage, MAX_LOCK_ALTERNATIVES, SiblingCoverage};
 use crate::{ConcreteVersion, Dependency, EcosystemId, LockScope, NormalizedName, PackageKey};
@@ -48,10 +49,10 @@ enum BareRequirementPolicy {
 /// semantics too, is deliberately kept out of this group anyway; see
 /// [`BareRequirementPolicy::Concrete`]'s doc for why.
 ///
-/// GitHub Actions, GitLab CI, npm, Composer, and Deno all get
+/// GitHub Actions, GitLab CI, npm, and Deno all get
 /// [`BareRequirementPolicy::ConcreteIfFullVersion`] instead — see that
 /// variant's docs for the shared "full version is a pin, partial version is
-/// a range" rule, and below for why each of the five qualifies:
+/// a range" rule, and below for why each of the four qualifies:
 ///
 /// - GitHub Actions: a bare `v4` (a moving-major tag) genuinely is a range,
 ///   so it must not be queried as if it were the concrete version `4`, but a
@@ -67,23 +68,19 @@ enum BareRequirementPolicy {
 ///   same honest "unknown" `None` as GitHub Actions' bare SHA, and
 ///   `~latest`/a branch-shaped ref never look like a full version shape
 ///   either, so both also correctly fall through to `None`.
-/// - npm and Composer (#664): unlike Cargo, a bare version is **not**
-///   unconditionally a range under either ecosystem's own semver grammar. A
-///   bare *full* `major.minor.patch` (e.g. npm's `"4.17.0"`,
-///   `deps-npm::formatter`'s `node_semver::Range` compiles it to an exact
-///   match; Composer's `version_satisfies_requirement` treats a full bare
-///   version identically) is an exact pin. Only a bare *partial* version
-///   (`"4.17"`, `"4"`) expands to an implicit range/prefix match — npm's
-///   X-range semantics, Composer's `ver_parts.starts_with(&req_parts)`
-///   prefix match in `deps-composer::formatter`. Before this fix both
-///   ecosystems were grouped with Cargo under `AlwaysRange`, which silently
-///   dropped `in_use_version` resolution (and therefore hover License/OSV
-///   sections) for any bare-pinned npm/Composer manifest with no lock file.
+/// - npm (#664): unlike Cargo, a bare version is **not** unconditionally a
+///   range under its own semver grammar. A bare *full* `major.minor.patch`
+///   (`"4.17.0"`, which `deps-npm::formatter`'s `node_semver::Range` compiles
+///   to an exact match) is an exact pin. Only a bare *partial* version
+///   (`"4.17"`, `"4"`) expands to an implicit X-range. Before this fix npm was
+///   grouped with Cargo under `AlwaysRange`, which silently dropped
+///   `in_use_version` resolution (and therefore hover License/OSV sections)
+///   for any bare-pinned npm manifest with no lock file.
 /// - Deno (#667): `DenoFormatter::compile_bounded_requirement`
 ///   (`crates/deps-deno/src/formatter.rs`) compiles both its `jsr:` and
 ///   `npm:` specifiers through the identical `node_semver::Range` grammar
 ///   npm itself uses, so the same full-vs-partial distinction applies
-///   unchanged. This matters more for Deno than for npm/Composer:
+///   unchanged. This matters more for Deno than for npm:
 ///   `deno.lock` only resolves ranges (`DenoLockParser`, #1924), so for a
 ///   project without one `concrete_pin_version` is the *only* possible source
 ///   of an in-use version for a Deno dependency — a
@@ -97,9 +94,10 @@ enum BareRequirementPolicy {
 ///   independent, already-correct downstream filter.
 ///
 /// A bare PyPI requirement comes from Poetry or a `Pipfile` (PEP 508 always carries an
-/// operator), where it is exact, partial forms such as `1.2` included.
+/// operator), where it is exact, partial forms such as `1.2` included. Composer reads a bare
+/// version the same way: `1.2` is `1.2.0.0` (#2704).
 ///
-/// Every remaining ecosystem (Pypi, Go, Bundler, Dart, Maven, Gradle, Swift,
+/// Every remaining ecosystem (Pypi, Composer, Go, Bundler, Dart, Maven, Gradle, Swift,
 /// NuGet) gets plain [`BareRequirementPolicy::Concrete`]. Gradle in
 /// particular: a bare coordinate version (e.g. `"2.14.1"`) is an exact match
 /// under `GradleFormatter`'s own `version_satisfies_requirement` unless it
@@ -114,7 +112,7 @@ enum BareRequirementPolicy {
 /// `test_version_satisfies_bare_floor` shows `satisfies("2.5.0", "1.0.0")`
 /// and `satisfies("9.9.9", "1.0.0")` are both `true`, which would put it
 /// under `AlwaysRange` (Cargo's group) by the same reasoning that moved
-/// npm/Composer/Deno to `ConcreteIfFullVersion`. It is deliberately kept
+/// npm/Deno to `ConcreteIfFullVersion`. It is deliberately kept
 /// under `Concrete` anyway, as a documented approximation rather than an
 /// oversight: `NuGetFormatter::is_bounded_requirement_up_to_date` (this crate's
 /// sibling `deps-nuget`) already treats a bare floor as a pin for the
@@ -155,9 +153,9 @@ const fn bare_requirement_policy(ecosystem: EcosystemId) -> BareRequirementPolic
         | EcosystemId::GitlabCi
         | EcosystemId::PreCommit
         | EcosystemId::Npm
-        | EcosystemId::Composer
         | EcosystemId::Deno => BareRequirementPolicy::ConcreteIfFullVersion,
-        EcosystemId::Pypi
+        EcosystemId::Composer
+        | EcosystemId::Pypi
         | EcosystemId::Go
         | EcosystemId::Bundler
         | EcosystemId::Dart
@@ -302,8 +300,20 @@ fn looks_like_a_single_version(s: &str, ecosystem: EcosystemId) -> bool {
     if !plus_suffix_meaning(ecosystem).accepts(s) {
         return false;
     }
+    if matches!(ecosystem, EcosystemId::Composer) && is_decorated_composer_text(s) {
+        return false;
+    }
     let core = crate::github::normalize_tag(s);
     core.chars().next().is_some_and(|c| c.is_ascii_digit()) && !has_wildcard_component(core)
+}
+
+/// Whether Composer text carries more than a release: a `#<reference>`, an `@stability` flag, a
+/// templating placeholder or a `dev` suffix (`1.0-dev`, `1.2dev`), which no release and no
+/// advisory stands for.
+fn is_decorated_composer_text(s: &str) -> bool {
+    s.contains(['#', '@'])
+        || s.to_ascii_lowercase().ends_with("dev")
+        || requirement_contains_template_placeholder(s)
 }
 
 /// Whether `version` carries an `x`/`X` wildcard: any `x`/`X` in the numeric core (before the
@@ -2090,14 +2100,14 @@ mod tests {
 
     #[test]
     fn is_concrete_version_rejects_partials_and_wildcards() {
-        // Critique C2: npm/Composer "1.x"/"1.2.x" and bare partials like "1.2" are ranges
-        // (rejected by the wildcard-component check and `ConcreteIfFullVersion`'s
-        // `is_full_semver_shape` gate respectively, #664), and Gradle's "1.+" is dynamic.
+        // Critique C2: npm/Composer "1.x"/"1.2.x" are ranges (rejected by the
+        // wildcard-component check), npm's bare partial "1.2" too (`ConcreteIfFullVersion`,
+        // #664), and Gradle's "1.+" is dynamic.
         for eco in [EcosystemId::Npm, EcosystemId::Composer] {
             assert!(!is_concrete_version("1.x", eco), "{eco:?}");
             assert!(!is_concrete_version("1.2.x", eco), "{eco:?}");
-            assert!(!is_concrete_version("1.2", eco), "{eco:?}");
         }
+        assert!(!is_concrete_version("1.2", EcosystemId::Npm));
         assert!(!is_concrete_version("1.+", EcosystemId::Gradle));
     }
 
@@ -2348,7 +2358,7 @@ mod tests {
         );
     }
 
-    // --- concrete_pin_version: BareRequirementPolicy::ConcreteIfFullVersion (npm/Composer, #664) ---
+    // --- concrete_pin_version: npm (#664) and Composer bare versions ---
 
     #[test]
     fn concrete_pin_version_npm_full_bare_version_is_concrete() {
@@ -2382,12 +2392,60 @@ mod tests {
         );
     }
 
+    /// #2704: Composer reads a bare partial version as exact (`2.0` is `2.0.0.0`).
     #[test]
-    fn concrete_pin_version_composer_partial_bare_version_is_a_range() {
-        // Composer's prefix-match semantics: a bare partial version matches
-        // any version sharing that prefix, not a single version.
-        assert_eq!(concrete_pin_version("2.0", EcosystemId::Composer), None);
-        assert_eq!(concrete_pin_version("2", EcosystemId::Composer), None);
+    fn concrete_pin_version_composer_partial_bare_version_is_concrete() {
+        for requirement in ["2.0", "2"] {
+            assert_eq!(
+                concrete_pin_version(requirement, EcosystemId::Composer),
+                Some(requirement)
+            );
+        }
+    }
+
+    /// A Composer branch is no release, so there is nothing to scan.
+    #[test]
+    fn concrete_pin_version_composer_dev_branch_is_not_concrete() {
+        for requirement in [
+            "1.0-dev",
+            "1.0-dev#abc123",
+            "1.0.0-DEV",
+            "=1.0-dev",
+            "1.0-dev@dev",
+        ] {
+            assert_eq!(
+                concrete_pin_version(requirement, EcosystemId::Composer),
+                None,
+                "{requirement}"
+            );
+        }
+        assert_eq!(
+            concrete_pin_version("1.0-beta", EcosystemId::Composer),
+            Some("1.0-beta")
+        );
+    }
+
+    /// Constraint decorations are not part of a version, so the text is never queried with them.
+    #[test]
+    fn concrete_pin_version_composer_decorated_text_is_not_concrete() {
+        for requirement in [
+            "7.4.0.1#abc",
+            "7.4.0.1@stable",
+            "=1.2.3@beta",
+            "1.2dev",
+            "1.2.3.dev",
+            "1.0.${PATCH}",
+        ] {
+            assert_eq!(
+                concrete_pin_version(requirement, EcosystemId::Composer),
+                None,
+                "{requirement}"
+            );
+        }
+        assert_eq!(
+            concrete_pin_version("7.4.0.1", EcosystemId::Composer),
+            Some("7.4.0.1")
+        );
     }
 
     #[test]
@@ -3297,7 +3355,7 @@ mod tests {
 
     /// Regression guard: Cargo's identically-shaped bare full version must still resolve
     /// to no concrete pin end-to-end (not just via `concrete_pin_version` in isolation) —
-    /// #664 only reclassified npm/Composer, not Cargo's real implicit-caret default.
+    /// #664 did not reclassify Cargo's real implicit-caret default.
     #[test]
     fn in_use_version_cargo_bare_full_version_no_lockfile_still_none() {
         use crate::VersionReq;

@@ -6,8 +6,8 @@
 #![expect(clippy::expect_used, reason = "test code")]
 
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use deps_core::net_policy::{MapEnv, PRIVATE_REGISTRY_HOSTS_ENV};
 use deps_lsp::Backend;
 use deps_lsp::document::ServerState;
 use deps_lsp::lsp_types_interop::to_lsp_uri;
+use futures::StreamExt as _;
 use serde_json::json;
+use tokio::sync::oneshot;
 use tower::Service as _;
 use tower_lsp_server::jsonrpc::Request;
 use tower_lsp_server::ls_types::{
@@ -30,27 +32,31 @@ const MANIFEST: &str =
 const DEP_LINE: u32 = 5;
 const COLUMN: u32 = 9;
 
+/// Armed by a test to keep one index response back: the first sender reports that the request
+/// arrived, and the response goes out once the sender paired with the receiver is dropped.
+type Hold = Arc<Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>>;
+
 struct Fixture {
     service: LspService<Backend>,
     uri: Uri,
-    slow: Arc<AtomicBool>,
-    index_requests: Arc<AtomicUsize>,
+    hold: Hold,
     _dir: tempfile::TempDir,
     _index: mockito::ServerGuard,
     _mock: mockito::Mock,
 }
 
 async fn fixture() -> Fixture {
-    let slow = Arc::new(AtomicBool::new(false));
-    let index_requests = Arc::new(AtomicUsize::new(0));
+    let hold = Hold::default();
     let mut index = mockito::Server::new_async().await;
-    let (delayed, hits) = (Arc::clone(&slow), Arc::clone(&index_requests));
+    let held = Arc::clone(&hold);
     let mock = index
         .mock("GET", "/rm/cp/rmcp")
         .with_chunked_body(move |writer| {
-            hits.fetch_add(1, Ordering::SeqCst);
-            if delayed.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(800));
+            let armed = held.lock().expect("hold").take();
+            if let Some((arrived, release)) = armed {
+                arrived.send(()).ok();
+                // Bounded, so that a failing test cannot leave the server thread blocked.
+                release.recv_timeout(Duration::from_secs(30)).ok();
             }
             let lines = ["2.0.0", "1.0.0"].map(|v| {
                 format!(r#"{{"name":"rmcp","vers":"{v}","yanked":false,"features":{{}},"deps":[],"pubtime":"2020-01-01T00:00:00Z"}}"#)
@@ -82,8 +88,19 @@ async fn fixture() -> Fixture {
         host.split(':').next().expect("host"),
     );
     let state = ServerState::from_env_source(&env);
-    let (mut service, _socket) =
+    let (mut service, mut socket) =
         LspService::build(|client| Backend::with_state(client, state)).finish();
+    let (published_tx, published) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut published_tx = Some(published_tx);
+        while let Some(message) = socket.next().await {
+            if message.method() == "textDocument/publishDiagnostics"
+                && let Some(published_tx) = published_tx.take()
+            {
+                published_tx.send(()).ok();
+            }
+        }
+    });
     let initialize = Request::build("initialize")
         .id(1_i64)
         .params(json!({
@@ -103,13 +120,17 @@ async fn fixture() -> Fixture {
     let fx = Fixture {
         uri: to_lsp_uri(&url::Url::from_file_path(&path).expect("file url")),
         service,
-        slow,
-        index_requests,
+        hold,
         _dir: dir,
         _index: index,
         _mock: mock,
     };
     fx.open(MANIFEST.to_owned()).await;
+    // The open's background fetch publishes last: after this, only completion queries the index.
+    tokio::time::timeout(Duration::from_secs(30), published)
+        .await
+        .expect("the open publishes diagnostics")
+        .expect("client socket is open");
     tokio::time::timeout(Duration::from_secs(10), async {
         while fx.completion(DEP_LINE).await.items == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -184,23 +205,27 @@ impl Fixture {
         format!("# one\n# two\n{MANIFEST}")
     }
 
-    /// Runs completion against a slow registry and `disturb` while it waits.
+    /// Runs completion, and `disturb` while the completion's index request is unanswered.
+    ///
+    /// The completion is not polled while `disturb` runs, so it cannot finish before `disturb`
+    /// does, however long that takes.
     async fn completion_disturbed_by(&self, disturb: impl Future<Output = ()>) -> Completion {
-        self.slow.store(true, Ordering::SeqCst);
-        let before = self.index_requests.load(Ordering::SeqCst);
-        let (completion, ()) = tokio::join!(self.completion(DEP_LINE), async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while self.index_requests.load(Ordering::SeqCst) == before {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("completion queries the registry");
-            self.slow.store(false, Ordering::SeqCst);
-            disturb.await;
-        });
-        completion
+        let (arrived_tx, arrived) = oneshot::channel();
+        let (release, release_rx) = mpsc::channel();
+        *self.hold.lock().expect("hold") = Some((arrived_tx, release_rx));
+        let mut completion = std::pin::pin!(self.completion(DEP_LINE));
+        tokio::select! {
+            _ = &mut completion => panic!("completion finished while the index held its answer"),
+            arrived = arrived => arrived.expect("completion queries the index"),
+        }
+        disturb.await;
+        drop(release);
+        completion.await
     }
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 fn assert_withheld(completion: &Completion) {
@@ -211,22 +236,40 @@ fn assert_withheld(completion: &Completion) {
     assert!(completion.is_incomplete, "the client must ask again");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn completion_waits_for_a_change_that_is_still_committing() {
-    let fx = fixture().await;
-    // Large enough that the first poll leaves the change pending, well inside the 200 ms wait.
-    let content = format!("{}{}", Fixture::moved_down(), "# filler\n".repeat(2_000));
-    let mut change = std::pin::pin!(fx.change(content));
-    let first = std::future::poll_fn(|cx| Poll::Ready(change.as_mut().poll(cx))).await;
-    assert!(first.is_pending(), "the change must still be in flight");
+// A hand-built runtime: with one blocking thread, a test job occupying it keeps the change's parse
+// queued, so the change stays in flight until the test releases that job.
+#[test]
+fn completion_waits_for_a_change_that_is_still_committing() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let fx = fixture().await;
+        let (release, release_rx) = mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            release_rx.recv_timeout(Duration::from_secs(30)).ok();
+        });
+        let mut change = std::pin::pin!(fx.change(Fixture::moved_down()));
+        let first = poll_once(change.as_mut()).await;
+        assert!(first.is_pending(), "the change must still be in flight");
 
-    // Line `DEP_LINE + 2` holds a version only in the new text.
-    let (completion, ()) = tokio::join!(fx.completion(DEP_LINE + 2), change);
+        // Line `DEP_LINE + 2` holds a version only in the new text.
+        let mut completion = std::pin::pin!(fx.completion(DEP_LINE + 2));
+        let first = poll_once(completion.as_mut()).await;
+        assert!(first.is_pending(), "completion waits for the change");
+        // Not polled until the change has committed, so its bounded wait cannot run out first.
+        drop(release);
+        change.await;
+        let completion = completion.await;
 
-    assert!(
-        completion.items > 0,
-        "completion is computed on the new text"
-    );
+        assert!(
+            completion.items > 0,
+            "completion is computed on the new text"
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -962,7 +962,7 @@ theorem goDenotation : Deps.Spec.goDenotation := by
         rw [stop] at this
         cases this
       · exact mem
-    refine heuristicWithoutCaret Go.satisfies r v fun caret => ?_
+    refine heuristicWithoutCaret .leftmostNonZero Go.satisfies r v fun caret => ?_
     have trimmed : '^' ∈ trim r := by
       have space : isSpace '^' = false := by decide
       exact List.mem_reverse.mpr (keep (List.mem_reverse.mpr (keep caret space)) space)

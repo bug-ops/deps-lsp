@@ -946,7 +946,10 @@ async fn fetch_and_classify_package(
                     in_use_versions.iter().find_map(|iv| {
                         versions
                             .iter()
-                            .find(|v| v.version_string() == iv && v.removal_status().is_flagged())
+                            .find(|v| {
+                                registry.is_same_release(v.version_string(), iv)
+                                    && v.removal_status().is_flagged()
+                            })
                             .map(|v| (iv.clone(), v.removal_status()))
                     })
                 })
@@ -958,8 +961,9 @@ async fn fetch_and_classify_package(
             // Computed first so the common case (not flagged) reuses this index below with
             // zero extra `select_latest_matching` calls; captured as an owned `ConcreteVersion`
             // since `Version` has no `clone_box` and `versions` is moved further down.
-            let unfiltered_pick_idx =
-                registry.select_latest_matching(&versions, wildcard_req, selection_context);
+            let unfiltered_pick_idx = registry
+                .prepare_selection_for(&versions, &in_use_versions)
+                .select(0..versions.len(), wildcard_req, selection_context);
             let unfiltered_pick_version: Option<ConcreteVersion> = unfiltered_pick_idx
                 .and_then(|idx| versions.get(idx))
                 .map(|v| v.version_string().clone());
@@ -1207,7 +1211,7 @@ fn gossip_floor_protected_pick(
     // `compute_cooldown_candidates`'s own D2 floor (issue #1551 finding 2). Spec 076 FR-018:
     // this GOSSIP site floors at `newest_located` even under `Unlocatable` (byte-identical
     // to the pre-`InUseFloor` behavior) — `compute_cooldown_candidates` alone tightens further.
-    let floor = match in_use_floor(in_use_versions, &versions) {
+    let floor = match in_use_floor(registry, in_use_versions, &versions) {
         InUseFloor::Located(floor)
         | InUseFloor::Unlocatable {
             newest_located: Some(floor),
@@ -1236,8 +1240,9 @@ fn gossip_floor_protected_pick(
         }
     }
 
-    let filtered_pick_idx =
-        registry.select_latest_matching(&filtered_versions, wildcard_req, &selection_context);
+    let filtered_pick_idx = registry
+        .prepare_selection_for(&filtered_versions, in_use_versions)
+        .select(0..filtered_versions.len(), wildcard_req, &selection_context);
     // Reject a filtered pick older than the floor (FR-003e) — a downgrade.
     let pick_at_or_above_floor = filtered_pick_idx
         .and_then(|idx| filtered_indices.get(idx))
@@ -1370,7 +1375,11 @@ enum InUseFloor {
 /// (spec 076 FR-018): the GOSSIP filter still floors at `newest_located`, while
 /// `compute_cooldown_candidates` fails closed to no fallback at all — stricter than silently
 /// flooring at only the locatable entries and ignoring the unplaceable one.
-fn in_use_floor(in_use_versions: &[ConcreteVersion], versions: &[Box<dyn Version>]) -> InUseFloor {
+fn in_use_floor(
+    registry: &dyn Registry,
+    in_use_versions: &[ConcreteVersion],
+    versions: &[Box<dyn Version>],
+) -> InUseFloor {
     if in_use_versions.is_empty() {
         return InUseFloor::Absent;
     }
@@ -1378,7 +1387,10 @@ fn in_use_floor(in_use_versions: &[ConcreteVersion], versions: &[Box<dyn Version
     let mut newest_located: Option<usize> = None;
     let mut all_located = true;
     for iv in in_use_versions {
-        match versions.iter().position(|v| v.version_string() == iv) {
+        match versions
+            .iter()
+            .position(|v| registry.is_same_release(v.version_string(), iv))
+        {
             Some(idx) => newest_located = Some(newest_located.map_or(idx, |cur| cur.min(idx))),
             None => all_located = false,
         }
@@ -1395,7 +1407,7 @@ fn in_use_floor(in_use_versions: &[ConcreteVersion], versions: &[Box<dyn Version
 
 /// Collects the versions that may stand in for `latest` while a release-age window holds it.
 ///
-/// Each entry is the ecosystem's own pick ([`Registry::prepare_selection`]) among the
+/// Each entry is the ecosystem's own pick ([`Registry::prepare_selection_for`]) among the
 /// versions older than the previous one, so prereleases and the like are ranked by the
 /// ecosystem's rules rather than by list position. Windows (GOSSIP included) are judged at read
 /// time, not here. The search stops, marking the list truncated, at an ecosystem-unsafe pick (no
@@ -1414,7 +1426,7 @@ fn compute_cooldown_candidates(
         return CooldownCandidates::default();
     };
     // Entries must stay strictly newer than the version in use (spec 076 FR-018).
-    let end = match in_use_floor(in_use_versions, versions) {
+    let end = match in_use_floor(registry, in_use_versions, versions) {
         InUseFloor::Located(floor) => floor,
         InUseFloor::Absent => versions.len(),
         InUseFloor::Unlocatable { .. } => return CooldownCandidates::default(),
@@ -1424,7 +1436,7 @@ fn compute_cooldown_candidates(
     let mut entries: Vec<CooldownFallback> = Vec::new();
     let mut next = latest_at + 1;
     let mut previous = latest;
-    let selection = registry.prepare_selection(versions);
+    let selection = registry.prepare_selection_for(versions, in_use_versions);
     // Bounds every turn, duplicates included: each one scans the rest of the list.
     for _ in 0..2 * MAX_COOLDOWN_CANDIDATES {
         let Some(rest) = versions.get(next..end).filter(|rest| !rest.is_empty()) else {
@@ -3848,6 +3860,120 @@ mod tests {
             let prep = prepare_fetch(document.as_ref(), &HashMap::new(), &HashMap::new());
 
             assert_eq!(prep.selection_context.minimum_stability(), None);
+        }
+
+        /// Packagist's release identity over a fixed list of `v`-prefixed tags.
+        struct TaggedReleases(deps_composer::PackagistRegistry);
+
+        impl Registry for TaggedReleases {
+            fn get_versions<'a>(
+                &'a self,
+                _name: &'a PackageName,
+            ) -> deps_core::ecosystem::BoxFuture<
+                'a,
+                deps_core::Result<Vec<Box<dyn deps_core::Version>>>,
+            > {
+                let now = deps_core::PublishTime::now().as_unix_secs();
+                let versions: Vec<Box<dyn deps_core::Version>> =
+                    [("6.5.0", 60), ("6.4.1", 30), ("6.4.0", 40), ("6.3.0", 50)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (release, age))| {
+                            let age = if index == 0 { age } else { age * 24 * 60 * 60 };
+                            let version = deps_composer::ComposerVersion::new(
+                                format!("v{release}").into(),
+                                format!("{release}.0"),
+                            )
+                            .with_published_at(deps_core::PublishTime::from_unix_secs(now - age));
+                            let version = if release == "6.4.0" {
+                                version.with_deprecation(deps_core::Deprecation {
+                                    reason: None,
+                                    replacement: None,
+                                })
+                            } else {
+                                version
+                            };
+                            Box::new(version) as Box<dyn deps_core::Version>
+                        })
+                        .collect();
+                Box::pin(async move { Ok(versions) })
+            }
+
+            fn get_latest_matching<'a>(
+                &'a self,
+                _name: &'a PackageName,
+                _req: &'a VersionReq,
+                _selection_context: &'a SelectionContext,
+            ) -> deps_core::ecosystem::BoxFuture<
+                'a,
+                deps_core::Result<Option<Box<dyn deps_core::Version>>>,
+            > {
+                Box::pin(async move { Ok(None) })
+            }
+
+            fn search_raw<'a>(
+                &'a self,
+                _query: &'a str,
+                _limit: usize,
+            ) -> deps_core::ecosystem::BoxFuture<
+                'a,
+                deps_core::Result<Vec<Box<dyn deps_core::Metadata>>>,
+            > {
+                Box::pin(async move { Ok(vec![]) })
+            }
+
+            fn select_latest_matching(
+                &self,
+                versions: &[Box<dyn deps_core::Version>],
+                _req: &VersionReq,
+                _selection_context: &SelectionContext,
+            ) -> Option<usize> {
+                (!versions.is_empty()).then_some(0)
+            }
+
+            fn is_same_release(&self, listed: &ConcreteVersion, used: &ConcreteVersion) -> bool {
+                self.0.is_same_release(listed, used)
+            }
+        }
+
+        /// #2704: a bare `6.4` is padded to `6.4.0`, which Packagist lists as `v6.4.0`; the
+        /// release-age fallback and the abandoned check must still find it.
+        #[tokio::test]
+        async fn test_padded_in_use_version_is_located_among_v_tags() {
+            let name = NormalizedName::for_test("pkg");
+            let in_use = HashMap::from([(name.clone(), vec![ConcreteVersion::from("6.4.0")])]);
+            let registry = TaggedReleases(deps_composer::PackagistRegistry::new(Arc::new(
+                deps_core::HttpCache::new(),
+            )));
+
+            let result = fetch_latest_versions_parallel(
+                deps_core::EcosystemId::Composer,
+                Arc::new(registry),
+                vec![(package_key("pkg"), DependencySource::Registry)],
+                &in_use,
+                None,
+                deps_core::freshness::FreshnessSettings::Enabled {
+                    cooldown: deps_core::CooldownWindow::from_secs(3 * 24 * 60 * 60),
+                },
+                deps_core::PublishTimeDemand::NotRequired,
+                secs(5),
+                conc(1),
+                &SelectionContext::none(),
+                None,
+            )
+            .await;
+
+            let fallbacks: Vec<&str> = result.versions[&name]
+                .cooldown_candidates
+                .entries()
+                .iter()
+                .map(|entry| entry.version.as_str())
+                .collect();
+            assert_eq!(fallbacks, ["v6.4.1"]);
+            assert_eq!(
+                result.yanked_versions.get(&name).map(|(v, _)| v.as_str()),
+                Some("6.4.0")
+            );
         }
     }
     mod yanked_check_tests {

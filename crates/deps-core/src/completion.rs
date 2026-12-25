@@ -1818,6 +1818,107 @@ pub async fn complete_versions_generic_replacing(
     replacement: Option<&VersionReplacement>,
     selection_context: &crate::SelectionContext,
 ) -> Vec<CompletionItem> {
+    version_items(
+        ecosystem,
+        registry,
+        formatter,
+        package_name,
+        source,
+        prefix,
+        operator_chars,
+        freshness,
+        replacement,
+        selection_context,
+        &[],
+    )
+    .await
+}
+
+/// Version completion for `dependency`, whose declared requirement tells the registry which
+/// build of a release is in use ([`crate::Registry::prepare_selection_for`]).
+///
+/// Behaves like [`complete_versions_generic_replacing`] against `dependency`'s own name and
+/// source, except that the "(latest)" item is picked with that hint: an ecosystem publishing
+/// several builds of one version marks and preselects the declared one (#2688).
+///
+/// # Examples
+///
+/// ```no_run
+/// use deps_core::completion::complete_versions_for_dependency;
+/// use deps_core::lsp_helpers::EcosystemFormatter;
+/// use deps_core::{Dependency, EcosystemId, FreshnessSettings, Registry, SelectionContext};
+///
+/// # async fn example(
+/// #     registry: &dyn Registry,
+/// #     formatter: &dyn EcosystemFormatter,
+/// #     dependency: &dyn Dependency,
+/// # ) {
+/// let items = complete_versions_for_dependency(
+///     EcosystemId::Maven,
+///     registry,
+///     formatter,
+///     dependency,
+///     "3",
+///     &[],
+///     FreshnessSettings::default(),
+///     None,
+///     &SelectionContext::none(),
+/// )
+/// .await;
+/// # }
+/// ```
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors complete_versions_generic_replacing with the dependency in place of its \
+              name and source"
+)]
+pub async fn complete_versions_for_dependency(
+    ecosystem: EcosystemId,
+    registry: &dyn crate::Registry,
+    formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
+    dependency: &dyn crate::Dependency,
+    prefix: &str,
+    operator_chars: &[char],
+    freshness: FreshnessSettings,
+    replacement: Option<&VersionReplacement>,
+    selection_context: &crate::SelectionContext,
+) -> Vec<CompletionItem> {
+    let declared = dependency
+        .version_requirement()
+        .map(|requirement| ConcreteVersion::new(requirement.as_str()));
+    version_items(
+        ecosystem,
+        registry,
+        formatter,
+        dependency.name(),
+        &dependency.source(),
+        prefix,
+        operator_chars,
+        freshness,
+        replacement,
+        selection_context,
+        declared.as_slice(),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared body of the public version-completion entry points"
+)]
+async fn version_items(
+    ecosystem: EcosystemId,
+    registry: &dyn crate::Registry,
+    formatter: &dyn crate::lsp_helpers::EcosystemFormatter,
+    package_name: &PackageName,
+    source: &crate::parser::DependencySource,
+    prefix: &str,
+    operator_chars: &[char],
+    freshness: FreshnessSettings,
+    replacement: Option<&VersionReplacement>,
+    selection_context: &crate::SelectionContext,
+    in_use: &[ConcreteVersion],
+) -> Vec<CompletionItem> {
     if !formatter.can_resolve_source(source) {
         return vec![];
     }
@@ -1867,18 +1968,22 @@ pub async fn complete_versions_generic_replacing(
     // right below), so a prefix match still gets the correct stable/non-deprecated entry
     // tagged within itself rather than unconditionally the first one shown.
     let wildcard_req = crate::existence_wildcard_req();
+    let display = |versions: &[Box<dyn Version>]| {
+        let latest_idx = registry.prepare_selection_for(versions, in_use).select(
+            0..versions.len(),
+            &wildcard_req,
+            selection_context,
+        );
+        prepare_version_display_items(versions, package_name, latest_idx)
+    };
     let display_items = if has_prefix_match {
         let filtered_versions: Vec<Box<dyn Version>> = versions
             .into_iter()
             .filter(|v| version_matches_prefix(v.version_string().as_str()))
             .collect();
-        let latest_idx =
-            registry.select_latest_matching(&filtered_versions, &wildcard_req, selection_context);
-        prepare_version_display_items(&filtered_versions, package_name, latest_idx)
+        display(&filtered_versions)
     } else {
-        let latest_idx =
-            registry.select_latest_matching(&versions, &wildcard_req, selection_context);
-        prepare_version_display_items(&versions, package_name, latest_idx)
+        display(&versions)
     };
 
     let now = PublishTime::now();
@@ -2015,7 +2120,7 @@ pub async fn complete_versions_generic_from(
 ///
 /// Finds the dependency in `parse_result` whose `version_range` contains `position` — the
 /// same containment check [`detect_completion_context`] used to decide this is a `Version`
-/// context in the first place — then completes through [`complete_versions_generic_from`],
+/// context in the first place — then completes through [`complete_versions_for_dependency`],
 /// threading `parse_result`'s own [`crate::ParseResult::selection_context`] (#1433) against
 /// that dependency's own [`crate::Dependency::source`]. Unlike a name join (the old
 /// per-ecosystem `resolve_completion_source` pattern this replaces), two dependencies sharing
@@ -2097,15 +2202,15 @@ pub async fn complete_versions_at_position(
         return vec![];
     };
 
-    complete_versions_generic_from(
+    complete_versions_for_dependency(
         ecosystem,
         registry,
         formatter,
-        dep.name(),
-        &dep.source(),
+        dep,
         prefix,
         operator_chars,
         freshness,
+        None,
         &parse_result.selection_context(),
     )
     .await
@@ -2275,6 +2380,97 @@ mod tests {
         ) -> Option<usize> {
             crate::select_latest_for_existence(versions, |v| v.as_ref())
         }
+    }
+
+    struct SecondForHint;
+
+    impl crate::PreparedSelection for SecondForHint {
+        fn select(
+            &self,
+            _range: std::ops::Range<usize>,
+            _req: &crate::VersionReq,
+            _selection_context: &crate::SelectionContext,
+        ) -> Option<usize> {
+            Some(1)
+        }
+    }
+
+    /// Lists two builds of one release; only the hinted selection takes the second.
+    struct BuildsRegistry;
+
+    impl crate::Registry for BuildsRegistry {
+        fn get_versions<'a>(
+            &'a self,
+            _name: &'a crate::PackageName,
+        ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Version>>>>
+        {
+            Box::pin(async move {
+                Ok(["2.0.0-jre", "2.0.0-android"]
+                    .map(|v| {
+                        Box::new(crate::test_util::MockVersion::new(v)) as Box<dyn crate::Version>
+                    })
+                    .into())
+            })
+        }
+
+        fn get_latest_matching<'a>(
+            &'a self,
+            _name: &'a crate::PackageName,
+            _req: &'a crate::VersionReq,
+            _selection_context: &'a crate::SelectionContext,
+        ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Option<Box<dyn crate::Version>>>>
+        {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn search_raw<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> crate::ecosystem::BoxFuture<'a, crate::error::Result<Vec<Box<dyn crate::Metadata>>>>
+        {
+            Box::pin(async move { Ok(vec![]) })
+        }
+
+        fn prepare_selection_for<'a>(
+            &'a self,
+            _versions: &'a [Box<dyn crate::Version>],
+            in_use: &[ConcreteVersion],
+        ) -> Box<dyn crate::PreparedSelection + 'a> {
+            assert_eq!(in_use, [ConcreteVersion::new("1.0")]);
+            Box::new(SecondForHint)
+        }
+    }
+
+    /// #2688: version completion for a dependency takes its declared requirement as the hint.
+    #[tokio::test]
+    async fn completion_for_a_dependency_selects_latest_with_its_requirement_as_hint() {
+        let dependency = MockDependency {
+            name: pkg("guava"),
+            name_range: crate::position::Range::default(),
+            version_range: None,
+            features_range: None,
+        };
+
+        let items = complete_versions_for_dependency(
+            EcosystemId::Maven,
+            &BuildsRegistry,
+            &MOCK_FORMATTER,
+            &dependency,
+            "",
+            &[],
+            FreshnessSettings::default(),
+            None,
+            &crate::SelectionContext::none(),
+        )
+        .await;
+
+        let preselected: Vec<_> = items
+            .iter()
+            .filter(|item| item.preselect == Some(true))
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(preselected, ["2.0.0-android (latest)"]);
     }
 
     /// Registry stub whose `search` returns preconfigured metadata, used to verify

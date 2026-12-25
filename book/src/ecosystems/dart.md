@@ -17,6 +17,15 @@ dependencies:
   provider: ^6.1.1
 ```
 
+Version ranges follow pub_semver:
+
+- A caret allows changes up to the next breaking version: `^1.2.0` is `<2.0.0`, `^0.3.2` is
+  `<0.4.0`, and `^0.0.3` is `<0.1.0`.
+- An exclusive upper bound rejects the pre-releases of that version: `<2.0.0` does not admit
+  `2.0.0-alpha`. The exception is a lower bound that is itself a pre-release of it, as in
+  `>=2.0.0-alpha <2.0.0`.
+- Clauses can be separated by spaces, tabs or newlines, and `^ 1.2.0` means `^1.2.0`.
+
 pub_semver requires all three version components, so `^0` and `^0.0` are not valid pub
 constraints; an update writes the full version (`^0.3.2`).
 

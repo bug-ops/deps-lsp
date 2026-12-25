@@ -99,9 +99,10 @@ def heuristicEco (compare : Option (Str → Str → Ordering))
     (tryCompare : Option (Str → Str → Option Ordering)) (recognised : Str → Bool)
     (satisfies : Str → Str → Bool) (compiles : Str → Bool)
     (matches_ : Str → Str → Option Bool) (excluded : Option (Str → Str → Bool))
-    (unresolved : Str → Bool) : Eco :=
+    (unresolved : Str → Bool)
+    (upToDate : Str → Str → Bool := Heuristic.upToDate .leftmostNonZero satisfies) : Eco :=
   ⟨compare, tryCompare, recognised, satisfies, fun _ r => compiles r, matches_,
-    fun v r => matches_ v r == some true, Heuristic.upToDate satisfies, fun _ => false, excluded,
+    fun v r => matches_ v r == some true, upToDate, fun _ => false, excluded,
     unresolved⟩
 
 /-- Selects the ecosystem. -/
@@ -122,7 +123,7 @@ def eco (input : Json) : Except String Eco := do
   | "composer" => pure (heuristicEco (some Composer.compareVersions)
       (none) Composer.recognised Composer.satisfies
       Composer.compiles Composer.compiledMatches (some Composer.explicitlyExcluded)
-      Composer.isUnresolved)
+      Composer.isUnresolved Composer.upToDate)
   | "go" => pure (heuristicEco (some Go.compareVersions)
       (some Go.tryCompare) Go.recognised Go.satisfies
       Go.compiles Go.compiledMatches (none)
@@ -134,7 +135,7 @@ def eco (input : Json) : Except String Eco := do
   | "dart" => pure (heuristicEco (some Dart.compareVersions)
       (none) Dart.recognised Dart.satisfies
       Dart.compiles Dart.compiledMatches (none)
-      hasPlaceholder)
+      hasPlaceholder Dart.upToDate)
   | "swift" => pure (heuristicEco (none)
       (some Swift.tryCompare) Swift.recognised Swift.satisfies
       Swift.compiles Swift.compiledMatches (none)

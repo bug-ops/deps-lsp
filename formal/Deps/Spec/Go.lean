@@ -69,7 +69,7 @@ def goDenotation : Prop :=
     (Go.compiledMatches v r = none ↔
       Go.isPseudoVersion r = true ∨ Go.tryCompare r r = none) ∧
     (∀ b, Go.compiledMatches v r = some b → b = Go.satisfies v r) ∧
-    Heuristic.upToDate Go.satisfies r v = Go.satisfies v r
+    Heuristic.upToDate .leftmostNonZero Go.satisfies r v = Go.satisfies v r
 
 /-- The premise of `goDenotation` holds for a pin that admits `v1.2.3+incompatible` and rejects
 `v1.2.30`, and for a pseudo-version, which has no matcher. -/

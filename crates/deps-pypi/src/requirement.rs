@@ -168,7 +168,8 @@ impl PoetryRequirement {
 
     /// Whether some branch admits `version`.
     pub(crate) fn contains(&self, version: &Version) -> bool {
-        self.branches().any(|branch| branch.contains(version))
+        self.branches()
+            .any(|branch| branch.iter().all(|spec| specifier_contains(spec, version)))
     }
 
     /// Whether some branch bans `version` with a `!=`/`!=X.*` specifier. Any branch counts, not
@@ -176,8 +177,30 @@ impl PoetryRequirement {
     pub(crate) fn explicitly_excludes(&self, version: &Version) -> bool {
         self.specifiers().any(|spec| {
             matches!(spec.operator(), Operator::NotEqual | Operator::NotEqualStar)
-                && !spec.contains(version)
+                && !specifier_contains(spec, version)
         })
+    }
+}
+
+/// [`VersionSpecifier::contains`] with PEP 440's zero padding for `==V.*` and `!=V.*`, which
+/// `pep440_rs` 0.7 compares only up to the shorter release (#2699).
+fn specifier_contains(spec: &VersionSpecifier, version: &Version) -> bool {
+    let in_series = || {
+        let prefix = spec.version();
+        let release = version.release();
+        let padded = release.iter().copied().chain(std::iter::repeat(0));
+        prefix.epoch() == version.epoch()
+            && prefix
+                .release()
+                .iter()
+                .copied()
+                .zip(padded)
+                .all(|(p, v)| p == v)
+    };
+    match spec.operator() {
+        Operator::EqualStar => in_series(),
+        Operator::NotEqualStar => !in_series(),
+        _ => spec.contains(version),
     }
 }
 
@@ -313,6 +336,43 @@ mod tests {
         assert!(!requirement.contains(&version("2.0")));
         assert!(requirement.explicitly_excludes(&version("1.5")));
         assert!(!requirement.explicitly_excludes(&version("2.0")));
+    }
+
+    /// Regression for #2699: a candidate shorter than the wildcard prefix is zero-padded.
+    #[test]
+    fn wildcard_zero_pads_a_shorter_candidate() {
+        for (version, prefix, in_series) in [
+            ("1", "1.2", false),
+            ("1", "1.0", true),
+            ("1", "1.0.0", true),
+            ("1.2", "1.2.0", true),
+            ("1.2", "1.2.1", false),
+            ("1.2rc1", "1.2.0", true),
+            ("1.2.post1", "1.2.1", false),
+            ("1.2+local", "1.2.0", true),
+            ("1.2.5", "1.2", true),
+            ("1.3", "1.2", false),
+            ("1!1", "1.0", false),
+            ("1!1", "1!1.0", true),
+        ] {
+            let candidate = Version::from_str(version).unwrap();
+            for (requirement, expected) in [
+                (format!("=={prefix}.*"), in_series),
+                (format!("!={prefix}.*"), !in_series),
+            ] {
+                let parsed = parse_requirement(&requirement).unwrap();
+                assert_eq!(
+                    parsed.contains(&candidate),
+                    expected,
+                    "{version} {requirement}"
+                );
+                assert_eq!(
+                    parsed.explicitly_excludes(&candidate),
+                    requirement.starts_with("!=") && !expected,
+                    "{version} {requirement}"
+                );
+            }
+        }
     }
 
     #[test]

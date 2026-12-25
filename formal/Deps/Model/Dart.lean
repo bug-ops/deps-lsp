@@ -1,5 +1,6 @@
 import Deps.Model.Order
 import Deps.Model.Placeholder
+import Deps.Model.Heuristic
 
 /-!
 # Dart (VORD-009)
@@ -85,15 +86,15 @@ def cmpVersion (a b : Version) : Ordering :=
 def compareVersions (a b : Str) : Ordering :=
   cmpVersion (parse a) (parse b)
 
-/-- `normalize_operator_spacing`; `afterOperator` says that `<`, `>` or `=` came last, up to
-whitespace. -/
+/-- `normalize_constraint`: `normalize_operator_spacing` and the join of `^` to its operand;
+`afterOperator` says that `<`, `>`, `=` or `^` came last, up to whitespace. -/
 def dropSpaceAfterOperator (afterOperator : Bool) : Str → Str
   | [] => []
   | c :: cs =>
     if afterOperator && isSpace c then dropSpaceAfterOperator true cs
-    else c :: dropSpaceAfterOperator (c == '<' || c == '>' || c == '=') cs
+    else c :: dropSpaceAfterOperator (c == '<' || c == '>' || c == '=' || c == '^') cs
 
-/-- The text the comparators are read from: `normalize_operator_spacing` of the trimmed
+/-- The text the comparators are read from: `normalize_constraint` of the trimmed
 requirement. -/
 def normalize (requirement : Str) : Str :=
   dropSpaceAfterOperator false (trim requirement)
@@ -122,22 +123,45 @@ def stripRepeated (first second : Char) : Str → Str
     if a == first && b == second then stripRepeated first second rest else a :: b :: rest
   | s => s
 
-/-- `match_single_constraint`. -/
-def matchSingle (version constraint : Str) : Bool :=
-  match trim constraint with
+/-- `is_prerelease`. -/
+def isPrerelease (version : Str) : Bool :=
+  (parse version).pre.isSome
+
+/-- `same_core`. -/
+def sameCore (a b : Str) : Bool :=
+  padCmp compare 0 (parse a).core (parse b).core == .eq
+
+/-- A character `has_prerelease_floor_of` strips from a floor clause. -/
+def isFloorOperatorChar (c : Char) : Bool :=
+  c == '>' || c == '=' || c == '^'
+
+/-- `has_prerelease_floor_of`. -/
+def hasPrereleaseFloorOf (constraint maximum : Str) : Bool :=
+  ((splitWhitespace constraint).filter fun clause => clause.head? != some '<').any fun clause =>
+    let floor := clause.dropWhile isFloorOperatorChar
+    isPrerelease floor && sameCore floor maximum
+
+/-- `is_excluded_prerelease`. -/
+def isExcludedPrerelease (version maximum constraint : Str) : Bool :=
+  !isPrerelease maximum && !maximum.contains '+' && isPrerelease version &&
+    sameCore version maximum && !hasPrereleaseFloorOf constraint maximum
+
+/-- `match_single_constraint`; `constraint` is the whole conjunction. -/
+def matchSingle (version constraint clause : Str) : Bool :=
+  match trim clause with
   | '^' :: rest => matchesCaret version (rest.dropWhile (· == '^'))
   | '>' :: '=' :: rest => compareVersions version (trim (stripRepeated '>' '=' rest)) != .lt
   | '>' :: rest => compareVersions version (trim (rest.dropWhile (· == '>'))) == .gt
   | '<' :: '=' :: rest => compareVersions version (trim (stripRepeated '<' '=' rest)) != .gt
-  | '<' :: rest => compareVersions version (trim (rest.dropWhile (· == '<'))) == .lt
+  | '<' :: rest =>
+    let maximum := trim (rest.dropWhile (· == '<'))
+    compareVersions version maximum == .lt && !isExcludedPrerelease version maximum constraint
   | exact => compareVersions version exact == .eq
 
-/-- `version_matches_normalized_constraint`: only an ASCII space splits clauses, and then on any
-whitespace. -/
+/-- `version_matches_normalized_constraint`: clauses are split on any whitespace. -/
 def matchesNormalized (version constraint : Str) : Bool :=
   if constraint.isEmpty || constraint == "any".toList || constraint == "*".toList then true
-  else if constraint.contains ' ' then (splitWhitespace constraint).all (matchSingle version)
-  else matchSingle version constraint
+  else (splitWhitespace constraint).all (matchSingle version constraint)
 
 /-- A character `ComparatorOperator::split` takes as part of the operator. -/
 def isOperatorChar (c : Char) : Bool :=
@@ -185,5 +209,9 @@ def compiles (requirement : Str) : Bool :=
 /-- The matcher's answer; `none` when there is no matcher or it cannot judge the version. -/
 def compiledMatches (version requirement : Str) : Option Bool :=
   if compiles requirement then some (matchesNormalized version (normalize requirement)) else none
+
+/-- `is_bounded_requirement_up_to_date`: the shared heuristic with pub's caret bound. -/
+def upToDate (requirement latest : Str) : Bool :=
+  Heuristic.upToDate .nextBreaking satisfies requirement latest
 
 end Deps.Model.Dart

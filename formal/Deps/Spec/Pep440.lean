@@ -79,17 +79,22 @@ def Pep440Accepted (r : Str) : Prop :=
 def Pep440Agree (a b : List Nat) : Prop :=
   ∀ pair ∈ a.zip b, pair.1 = pair.2
 
-/-- The set one specifier denotes, as `pep440_rs` reads it. -/
+/-- `release` is in the series of `series`, a shorter release being padded with zeros. -/
+def Pep440InSeries (series release : List Nat) : Prop :=
+  Pep440Agree series (release ++ List.replicate series.length 0)
+
+/-- The set one specifier denotes: as `pep440_rs` reads it, except that `==V.*` and `!=V.*` pad a
+shorter candidate with zeros. -/
 def Pep440InSpecifier (x : Version) (spec : Specifier) : Prop :=
   let bound := spec.version
   let candidate := if bound.localLabel = [] then pep440Public x else x
   let order := cmpVersion candidate bound
   match spec.op with
   | .equal => order = .eq
-  | .equalStar => bound.epoch = x.epoch ∧ Pep440Agree bound.release x.release
+  | .equalStar => bound.epoch = x.epoch ∧ Pep440InSeries bound.release x.release
   | .exactEqual => bound = x
   | .notEqual => order ≠ .eq
-  | .notEqualStar => ¬(bound.epoch = x.epoch ∧ Pep440Agree bound.release x.release)
+  | .notEqualStar => ¬(bound.epoch = x.epoch ∧ Pep440InSeries bound.release x.release)
   | .tildeEqual =>
     bound.epoch = x.epoch ∧ Pep440Agree bound.release.dropLast x.release ∧ order ≠ .lt
   | .greaterThanEqual => order ≠ .lt
@@ -156,7 +161,7 @@ def Pep440Within (v requirement : Str) (x : Version) (lower upper : List Nat) : 
 
 /-- VORD-011, the operators of PEP 440 and a bare Poetry version. Stated on the text, without the
 model's requirement parser. The premises leave out where `pep440_rs` differs from the text of the
-specification: `==V.*` for a candidate shorter than `V`; `<V` for a pre-release of the same
+specification: `<V` for a pre-release of the same
 release numbers when `V` is a pre-release or of a higher epoch; `>V` for a post-release of the
 same release when `V` is a pre-release without a post segment. Pre-releases are not excluded
 implicitly. -/
@@ -186,8 +191,9 @@ def pep440DocumentedOperators : Prop :=
       (order va ≠ .lt ∧ x.epoch = va.epoch ∧
         (x.release ++ List.replicate va.release.length 0).take (va.release.length - 1) =
           va.release.dropLast) ∧
-    (va.pre = none → va.post = none → va.dev = none → va.release.length ≤ x.release.length →
-      let prefixed := x.epoch = va.epoch ∧ va.release <+: x.release
+    (va.pre = none → va.post = none → va.dev = none →
+      let prefixed := x.epoch = va.epoch ∧
+        va.release <+: x.release ++ List.replicate va.release.length 0
       Pep440Means v (['=', '='] ++ a ++ ['.', '*']) prefixed ∧
       Pep440Means v (['!', '='] ++ a ++ ['.', '*']) (¬prefixed)) ∧
     (belowCovered vb →

@@ -100,6 +100,10 @@ and a version that satisfies any one of them is accepted:
 urllib3 = "^1.26 || ^2.0"   # 1.26.x or any 2.x
 ```
 
+A `.*` pattern, in `==` or `!=` clauses too, reads missing release segments of a candidate as
+zeros, as PEP 440 requires. Version `1` therefore does not match `==1.2.*`, and does pass
+`!=1.2.*`.
+
 A dependency whose union already admits the latest release is not reported as outdated. A `!=`
 exclusion in any alternative is honored when deps-lsp picks a
 [release-age](../cross-ecosystem/version-diagnostics.md#release-age-holds) fallback version.

@@ -9,14 +9,15 @@ namespace Deps.Proofs
 
 open Deps.Model Deps.Model.Heuristic Deps.Spec
 
-theorem relaxToken_none {token : Str} (h : '^' ∉ token) : relaxToken token = none := by
+theorem relaxToken_none {bound : CaretBound} {token : Str} (h : '^' ∉ token) :
+    relaxToken bound token = none := by
   unfold relaxToken
   split
   · exact absurd (List.mem_cons_self ..) h
   · rfl
 
-theorem relaxFrom_unchanged {token text : Str} (ht : '^' ∉ token) (hs : '^' ∉ text) :
-    (relaxFrom token text).2 = false := by
+theorem relaxFrom_unchanged {bound : CaretBound} {token text : Str} (ht : '^' ∉ token)
+    (hs : '^' ∉ text) : (relaxFrom bound token text).2 = false := by
   induction text generalizing token with
   | nil => simp [relaxFrom, relaxToken_none (show '^' ∉ token.reverse by simpa using ht)]
   | cons c cs ih =>
@@ -28,22 +29,22 @@ theorem relaxFrom_unchanged {token text : Str} (ht : '^' ∉ token) (hs : '^' �
         ih (token := []) (by simp) hcs]
     · exact ih (by simp [ht, hc]) hcs
 
-theorem caretAdmits_none {latest requirement : Str} (h : requirement.head? ≠ some '^') :
-    caretAdmits latest requirement = none := by
+theorem caretAdmits_none {bound : CaretBound} {latest requirement : Str}
+    (h : requirement.head? ≠ some '^') : caretAdmits bound latest requirement = none := by
   unfold caretAdmits
   split
   · exact absurd rfl h
   · rfl
 
 theorem heuristicWithoutCaret : Deps.Spec.heuristicWithoutCaret := by
-  intro satisfies requirement latest h
+  intro bound satisfies requirement latest h
   have head : requirement.head? ≠ some '^' := fun e => h (List.mem_of_head? e)
-  have relaxed : relaxCaretFloors requirement = none := by
+  have relaxed : relaxCaretFloors bound requirement = none := by
     simp [relaxCaretFloors, relaxFrom_unchanged (token := []) (by simp) h]
   simp [upToDate, caretAdmits_none head, relaxed]
 
 theorem heuristicSatisfiedIsUpToDate : Deps.Spec.heuristicSatisfiedIsUpToDate := by
-  intro satisfies requirement latest head h
+  intro bound satisfies requirement latest head h
   simp [upToDate, caretAdmits_none head, h]
 
 section Components
@@ -158,20 +159,62 @@ theorem not_compound_prefixed {u M m p : Str} (hu : IsVPrefix u) (hM : IsCompone
   rw [List.any_append, pre, not_compound hM hm hp]
   rfl
 
+theorem trimmed_prefixed {g u M m p : Str} (hg : ∀ c ∈ g, isSpace c = true)
+    (hu : IsVPrefix u) (hM : IsComponent M) :
+    (g ++ (u ++ dotted M m p)).dropWhile isSpace = u ++ dotted M m p := by
+  rw [List.dropWhile_append_of_pos hg]
+  have head : ∃ c tail, u ++ dotted M m p = c :: tail ∧ isSpace c = false := by
+    rcases hu with rfl | rfl | rfl
+    · cases M with
+      | nil => exact absurd hM.1 (by decide)
+      | cons c cs =>
+        exact ⟨c, _, rfl, digit_not_space (digit_of_numeric hM.1 c (List.mem_cons_self ..))⟩
+    · exact ⟨'v', _, rfl, by decide⟩
+    · exact ⟨'V', _, rfl, by decide⟩
+  obtain ⟨c, tail, e, hc⟩ := head
+  simp [e, hc]
+
 end Components
 
 theorem heuristicCaretChecksUpperBound : Deps.Spec.heuristicCaretChecksUpperBound := by
-  intro satisfies u w M m p n q hu hw hM hm hp hn hq
+  intro bound satisfies g u w M m p n q hg hu hw hM hm hp hn hq
   have wild : truncateAtWildcard [M, m, p] = [M, m, p] := by
     simp [truncateAtWildcard, not_wildcard hM, not_wildcard hm, not_wildcard hp]
   have iM : increment (natOf M) = some (natOf M + 1) := by simp [increment, hM.2]
   have im : increment (natOf m) = some (natOf m + 1) := by simp [increment, hm.2]
   have ip : increment (natOf p) = some (natOf p + 1) := by simp [increment, hp.2]
-  simp only [upToDate, caretAdmits, not_compound_prefixed hu hM hm hp,
+  simp only [upToDate, caretAdmits, trimmed_prefixed hg hu hM, not_compound_prefixed hu hM hm hp,
     caretComponents_dotted hu hM hm hp, caretComponents_dotted hw hM hn hq,
     beq_self_eq_true, Bool.or_true, Bool.not_true, Bool.false_eq_true, ite_false, wild,
     List.isEmpty_cons, parse_three hM hm hp, parse_three hM hn hq, Option.getD_some]
   have self : ∀ x : Nat, compare x x = .eq := fun x => Nat.compare_eq_eq.mpr rfl
+  have major : compare (natOf M) (natOf M + 1) = .lt :=
+    Nat.compare_eq_lt.mpr (Nat.lt_succ_self _)
+  cases bound
+  case nextBreaking =>
+    simp only [CaretBound.upper, CaretBelow]
+    by_cases hA : natOf M = 0
+    · simp only [hA, ite_true, im, Option.map_some, Option.all_some, cmpTriple, self,
+        Ordering.then, beq_iff_eq, Nat.lt_irrefl, false_or]
+      cases h : compare (natOf n) (natOf m + 1) with
+      | lt =>
+        have := Nat.compare_eq_lt.mp h
+        simp only [true_iff]
+        omega
+      | eq =>
+        have := Nat.compare_eq_eq.mp h
+        cases h0 : compare (natOf q) 0 with
+        | lt => exact absurd (Nat.compare_eq_lt.mp h0) (Nat.not_lt_zero _)
+        | eq => simp only [reduceCtorEq, false_iff]; omega
+        | gt => simp only [reduceCtorEq, false_iff]; omega
+      | gt =>
+        have := Nat.compare_eq_gt.mp h
+        simp only [reduceCtorEq, false_iff]
+        omega
+    · simp only [hA, ite_false, iM, Option.map_some, Option.all_some, cmpTriple, major,
+        Ordering.then, beq_self_eq_true, true_iff]
+      omega
+  simp only [CaretBound.upper, CaretBelow]
   by_cases hA : natOf M = 0
   · by_cases hB : natOf m = 0
     · have bound : upperBound ⟨natOf M, natOf m, natOf p⟩ [M, m, p].length
@@ -215,14 +258,14 @@ theorem heuristicCaretChecksUpperBound : Deps.Spec.heuristicCaretChecksUpperBoun
   · have bound : upperBound ⟨natOf M, natOf m, natOf p⟩ [M, m, p].length
         = some ⟨natOf M + 1, 0, 0⟩ := by
       simp [upperBound, List.findIdx?_cons, hA, iM]
-    have lt : compare (natOf M) (natOf M + 1) = .lt := Nat.compare_eq_lt.mpr (Nat.lt_succ_self _)
     rw [bound]
-    simp only [Option.all_some, cmpTriple, lt, Ordering.then, beq_self_eq_true, true_iff]
+    simp only [Option.all_some, cmpTriple, major, Ordering.then, beq_self_eq_true, true_iff]
     omega
 
 theorem heuristicCaretOtherMajor : Deps.Spec.heuristicCaretOtherMajor := by
-  intro satisfies u w M m p N n q hu hw hM hm hp hN hn hq ne
-  simp [upToDate, caretAdmits, not_compound_prefixed hu hM hm hp,
+  intro bound satisfies g u w M m p N n q hg hu hw hM hm hp hN hn hq ne
+  have trimmed := trimmed_prefixed (m := m) (p := p) hg hu hM
+  simp [upToDate, caretAdmits, trimmed, not_compound_prefixed hu hM hm hp,
     caretComponents_dotted hu hM hm hp, caretComponents_dotted hw hN hn hq, not_wildcard hM,
     beq_false_of_ne ne]
 

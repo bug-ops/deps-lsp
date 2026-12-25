@@ -42,9 +42,7 @@ fn is_placeholder(requirement: &str) -> bool {
 /// satisfy the requirement" comparison in [`gradle_version_matches`] and
 /// [`GradleFormatter::compile_bounded_requirement`] must operate on the `strictlyVersion`
 /// constraint alone, never the preference. `requirement` is `trim_end`ed before the
-/// marker check: `libs.versions.toml` catalog values reach here un-trimmed
-/// (`catalog::extract_version` returns the raw string verbatim), unlike the DSL
-/// parsers, which already trim their capture.
+/// marker check, so a caller's trailing spaces don't reach the matcher.
 fn strip_strict_marker(requirement: &str) -> &str {
     requirement
         .trim_end()
@@ -267,7 +265,7 @@ impl PackageRendering for GradleFormatter {
     /// reads as though it were updated. There is no single rewrite that is safe in
     /// general without inspecting the strict range's bounds, which is out of scope
     /// here. `current` is `trim`med before the marker check for the same
-    /// un-trimmed-catalog-value reason as `strip_strict_marker` above. A no-op
+    /// reason as `strip_strict_marker` above. A no-op
     /// return here is safely excluded from `deps-core`'s `collect_update_all_edits`
     /// ("Update N outdated dependencies" lens) by its own no-op guard.
     ///
@@ -599,9 +597,7 @@ mod tests {
         );
     }
 
-    /// M1: a version-catalog entry's raw value is not trimmed by the parser
-    /// (unlike the Groovy/Kotlin DSL capture), so trailing whitespace must not
-    /// defeat the suffix-marker check.
+    /// M1: trailing whitespace must not defeat the suffix-marker check.
     #[test]
     fn test_format_version_replacing_preserves_strict_marker_with_trailing_whitespace() {
         let f = GradleFormatter;

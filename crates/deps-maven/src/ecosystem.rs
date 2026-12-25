@@ -468,7 +468,7 @@ impl TypedEcosystem for MavenEcosystem {
             // Exhaustive on purpose (#819/#793); each arm also picks the CompletionOrigin it maps to (#1195).
             let (items, origin) = match ctx_type {
                 MavenXmlContext::Version => {
-                    // #1134: finds+literal-checks the dependency; #1136: complete_versions_generic_from's own gate rejects a non-registry `dep.source()`.
+                    // #1134: finds+literal-checks the dependency; #1136: the completion's own gate rejects a non-registry `dep.source()`.
                     let items = match deps_core::completion::literal_version_dependency(
                         parse_result,
                         position,
@@ -476,15 +476,15 @@ impl TypedEcosystem for MavenEcosystem {
                         value_range,
                     ) {
                         Some(dep) => {
-                            deps_core::completion::complete_versions_generic_from(
+                            deps_core::completion::complete_versions_for_dependency(
                                 self.ecosystem_id(),
                                 self.registry.as_ref(),
                                 &self.formatter,
-                                dep.name(),
-                                &dep.source(),
+                                dep,
                                 value,
                                 VERSION_OPERATOR_CHARS,
                                 freshness,
+                                None,
                                 &parse_result.selection_context(),
                             )
                             .await
@@ -2309,6 +2309,60 @@ mod tests {
                 )
                 .await;
             assert_eq!(via_dispatch.items, direct);
+        }
+
+        /// #2688: completing an `-android` version marks and preselects the `-android` build.
+        #[tokio::test]
+        async fn test_generate_completions_version_preselects_the_declared_flavour() {
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", "/com/google/guava/guava/maven-metadata.xml")
+                .with_body(
+                    "<metadata><versioning><release>33.8.0-jre</release><versions>\
+                     <version>31.1-android</version><version>33.8.0-android</version>\
+                     <version>33.8.0-jre</version></versions></versioning></metadata>",
+                )
+                .create_async()
+                .await;
+            let cache = Arc::new(deps_core::HttpCache::new());
+            let mut eco = MavenEcosystem::new(Arc::clone(&cache));
+            eco.registry = Arc::new(
+                crate::MavenCentralRegistry::new(cache).with_central_base_for_test(server.url()),
+            );
+            let xml = r"<project>
+  <dependencies>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>31.1-android</version>
+    </dependency>
+  </dependencies>
+</project>";
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let parse_result = eco.parse(xml, &uri).await.unwrap();
+            let position: Position = parse_result.dependencies()[0]
+                .version_range()
+                .unwrap()
+                .start
+                .into();
+
+            let completions = eco
+                .completions(
+                    ParsedView::new(&parse_result),
+                    position,
+                    xml,
+                    deps_core::FreshnessSettings::default(),
+                    &deps_core::search_gate::SearchGate::unrestricted(),
+                )
+                .await;
+
+            let preselected: Vec<_> = completions
+                .items
+                .iter()
+                .filter(|item| item.preselect == Some(true))
+                .map(|item| item.label.as_str())
+                .collect();
+            assert_eq!(preselected, ["33.8.0-android (latest)"]);
         }
 
         // #1161: an empty `<version></version>` tag on its own line (a different line from
