@@ -27,10 +27,11 @@ use deps_core::edit::{
     dedup_overlapping_edits, held_fallback_updates,
 };
 use deps_core::lsp_helpers::{
-    CachedVersionsMap, CooldownBlocker, CooldownDisposition, CooldownPrecedence,
-    EcosystemFormatter, FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
+    CooldownBlocker, CooldownDisposition, CooldownPrecedence, EcosystemFormatter,
+    FormattedDependency, LatestVerdict, NewestEligible, cooldown_disposition,
 };
-use deps_core::{NormalizedName, PackageKey, PackageName};
+use deps_core::{FallbackView, NormalizedName, PackageKey, PackageName};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::analyze::ManifestAnalysis;
@@ -1202,20 +1203,6 @@ pub fn is_requested(
         })
 }
 
-/// The version [`deps_core::lsp_helpers::PackageVersions::gossip_excluded_version`] recorded
-/// for `key`, when the registry fetch's spec 074 GOSSIP-cooldown filter held one back from
-/// being `latest` (issue #1521 item 1) — mirrors `crate::report::to_finding`'s identical
-/// lookup for `check`'s own attribution.
-fn gossip_excluded_version(
-    analysis: &ManifestAnalysis,
-    key: &PackageKey,
-) -> Option<deps_core::ConcreteVersion> {
-    analysis
-        .cached_versions
-        .get(key.normalized())
-        .and_then(|v| v.gossip_excluded_version.clone())
-}
-
 /// Spec 075 FR-007/FR-008/FR-010: the fallback-substituted view [`plan_updates`] feeds through
 /// [`deps_core::ParsedManifest::collect_update_candidates`] alongside the real `latest` view — only `latest` swapped for
 /// each dependency's stored cooldown-fallback candidate, when one exists.
@@ -1240,7 +1227,7 @@ fn resolve_cooldown_fallback_view(
     analysis: &ManifestAnalysis,
     freshness: deps_core::FreshnessSettings,
     now: deps_core::PublishTime,
-) -> Option<CachedVersionsMap> {
+) -> Option<FallbackView> {
     if let Some(view) = analysis.cooldown_fallback_view.as_ref() {
         return Some(view.clone());
     }
@@ -1248,19 +1235,12 @@ fn resolve_cooldown_fallback_view(
         &analysis.cached_versions,
         &analysis.resolved_versions,
         &analysis.resolved_version_candidates,
-        &deps_core::native_cooldown::native_cooldowns_by_name(analysis.parse_result.as_ref()),
+        analysis.parse_result.as_ref(),
         Some(&analysis.gossip_findings),
         freshness,
         now,
     );
-    view.iter()
-        .any(|(name, v)| {
-            analysis
-                .cached_versions
-                .get(name)
-                .is_none_or(|c| c.latest != v.latest)
-        })
-        .then_some(view)
+    view.is_substituted().then_some(view)
 }
 
 /// Default-mode planner: every dependency [`deps_core::edit::collect_update_candidates`]
@@ -1525,7 +1505,7 @@ impl<'a> UpdatePlanner<'a> {
         let fallback_candidates = match fallback_view.as_ref() {
             Some(view) => analysis.parse_result.collect_update_candidates(
                 content,
-                analysis.version_data().for_fallback(view),
+                view.read(analysis.version_data()),
                 freshness,
             ),
             None => Vec::new(),
@@ -1750,17 +1730,31 @@ struct OccurrenceCooldown<'a> {
     disposition: CooldownDisposition<'a>,
 }
 
+/// The registry entry of `key` as the declaration `dep` reads it: its own build's "latest".
+fn declared_entry<'a>(
+    dep: Option<&dyn deps_core::Dependency>,
+    key: &PackageKey,
+    analysis: &'a ManifestAnalysis,
+) -> Option<Cow<'a, deps_core::lsp_helpers::PackageVersions>> {
+    let declared = dep.and_then(deps_core::Dependency::version_requirement);
+    let formatter = analysis.parse_result.formatter();
+    analysis
+        .cached_versions
+        .get(key.normalized())
+        .map(|versions| versions.for_declaration(declared, formatter))
+}
+
 /// The one place an occurrence's [`CooldownDisposition`] is computed, shared by the guard
 /// batching pass and `resolve_occurrence` so they cannot disagree on which occurrences
 /// reach the fallback guard.
 fn occurrence_cooldown<'a>(
     dep: Option<&'a dyn deps_core::Dependency>,
+    package_versions: Option<&'a deps_core::lsp_helpers::PackageVersions>,
     package_key: &PackageKey,
     analysis: &'a ManifestAnalysis,
     freshness: deps_core::FreshnessSettings,
     now: deps_core::PublishTime,
 ) -> OccurrenceCooldown<'a> {
-    let package_versions = analysis.cached_versions.get(package_key.normalized());
     let version_data = analysis.version_data();
     let native_gate = dep.and_then(|dep| {
         deps_core::native_cooldown::NativeGate::for_dependency(dep, package_key, &version_data)
@@ -1843,8 +1837,10 @@ fn fallback_guard_request<'a>(
     {
         return None;
     }
+    let entry = declared_entry(Some(bound.dependency()), package_key, analysis);
     let cooldown = occurrence_cooldown(
         Some(bound.dependency()),
+        entry.as_deref(),
         package_key,
         analysis,
         freshness,
@@ -1861,8 +1857,10 @@ fn fallback_guard_request<'a>(
     else {
         return None;
     };
-    let available = cooldown
-        .package_versions
+    // Every declaration's entry lists the same versions.
+    let available = analysis
+        .cached_versions
+        .get(package_key.normalized())
         .map_or(&[][..], |versions| &versions.available[..]);
     HeldFallbackRequest::new(fallback_candidate, fallback, bound, available)
 }
@@ -2089,7 +2087,17 @@ impl UpdatePlanner<'_> {
         let freshness = self.freshness;
         let vuln_keys = &self.vuln_keys;
         let package_key = candidate_key(&latest_candidate).clone();
-        let gossip_excluded = gossip_excluded_version(analysis, &package_key);
+        // ASSUMPTION: colliding constraints share one release-age window, so any one stands in.
+        let declaration = dep.map(|dep| dep.dependency()).or_else(|| {
+            matches!(latest_candidate, UpdateCandidate::ReportOnly { .. })
+                .then_some(group_dep)
+                .flatten()
+        });
+        let entry = declared_entry(declaration, &package_key, analysis);
+        // Spec 074: what GOSSIP kept from being this declaration's `latest` (#1521).
+        let gossip_excluded = entry
+            .as_deref()
+            .and_then(|versions| versions.gossip_excluded_version.clone());
 
         let dependency_kind = dep.and_then(|dep| dep.dependency().kind());
         let build = |current: CurrentVersion,
@@ -2127,13 +2135,8 @@ impl UpdatePlanner<'_> {
             native_gate,
             disposition,
         } = occurrence_cooldown(
-            // ASSUMPTION: the constraints of one multiple-constraints declaration share one
-            // release-age window, so any member of the colliding group stands in for the missing `dep`.
-            dep.map(|dep| dep.dependency()).or_else(|| {
-                matches!(latest_candidate, UpdateCandidate::ReportOnly { .. })
-                    .then_some(group_dep)
-                    .flatten()
-            }),
+            declaration,
+            entry.as_deref(),
             &package_key,
             analysis,
             freshness,
@@ -2600,7 +2603,7 @@ mod tests {
     use super::*;
     use deps_core::edit::writable_fallback_edit;
     use deps_core::licenses::LicensePolicy;
-    use deps_core::lsp_helpers::DependencyFormatter;
+    use deps_core::lsp_helpers::{CachedVersionsMap, DependencyFormatter};
     use deps_core::native_cooldown::{
         NativeCooldown, NativeCooldownSource, NativeLimit, TimeSpanValue, parse_time_span,
     };
@@ -3105,6 +3108,103 @@ mod tests {
         assert_eq!(
             plan.items[0].reason(),
             "update applied (a newer version was excluded from this pick by an active GOSSIP cooldown finding)"
+        );
+    }
+
+    /// #2721: a version GOSSIP excluded belongs to one build, so only the declaration of that
+    /// build is told about it.
+    #[cfg(feature = "maven")]
+    #[tokio::test]
+    async fn test_plan_updates_attributes_gossip_only_to_the_excluded_build() {
+        use deps_core::Ecosystem as _;
+
+        let dependency = |version: &str| {
+            format!(
+                "<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>\
+                 <version>{version}</version></dependency>\n"
+            )
+        };
+        let content = format!(
+            "<project><dependencies>\n{}{}</dependencies></project>\n",
+            dependency("31.1-jre"),
+            dependency("31.1-android"),
+        );
+        let available = ["33.9.0-jre", "33.8.0-jre", "33.8.0-android"];
+        let versions = HashMap::from([(
+            NormalizedName::for_test("com.google.guava:guava"),
+            PackageVersions::new(
+                "33.8.0-jre".into(),
+                available.map(ConcreteVersion::new).into(),
+            )
+            .with_gossip_excluded_version(ConcreteVersion::new("33.9.0-jre")),
+        )]);
+        let mut analysis = test_analysis(vec![], versions);
+        analysis.ecosystem_id = EcosystemId::Maven;
+        let cache = std::sync::Arc::new(deps_core::HttpCache::new());
+        analysis.parse_result = std::sync::Arc::new(deps_engine::setup::MavenEcosystem::new(cache))
+            .parse_manifest(&content, &deps_core::test_util::test_uri("/test/pom.xml"))
+            .await
+            .expect("pom.xml parses");
+
+        let plan = plan_updates_no_cooldown(&analysis, &content, &[], &IgnoreRules::empty());
+
+        let excluded: Vec<_> = plan
+            .items
+            .iter()
+            .map(|item| item.gossip_excluded_version.clone())
+            .collect();
+        assert_eq!(
+            excluded,
+            [Some(ConcreteVersion::new("33.9.0-jre")), None],
+            "{:?}",
+            plan.items
+        );
+    }
+
+    /// #2721: a release GOSSIP excluded is not written to the declaration of its build either,
+    /// although the package-wide "latest" belongs to the other build.
+    #[cfg(feature = "maven")]
+    #[tokio::test]
+    async fn test_plan_updates_never_writes_the_gossip_excluded_release_of_a_build() {
+        use deps_core::Ecosystem as _;
+
+        let content = "<project><dependencies>\n<dependency><groupId>com.google.guava</groupId>\
+                       <artifactId>guava</artifactId><version>31.1-android</version></dependency>\n\
+                       </dependencies></project>\n";
+        let available = [
+            "33.9.0-android",
+            "33.8.0-jre",
+            "33.8.0-android",
+            "31.1-android",
+        ];
+        let versions = HashMap::from([(
+            NormalizedName::for_test("com.google.guava:guava"),
+            PackageVersions::new(
+                "33.8.0-jre".into(),
+                available.map(ConcreteVersion::new).into(),
+            )
+            .with_gossip_excluded_version(ConcreteVersion::new("33.9.0-android")),
+        )]);
+        let mut analysis = test_analysis(vec![], versions);
+        analysis.ecosystem_id = EcosystemId::Maven;
+        let cache = std::sync::Arc::new(deps_core::HttpCache::new());
+        analysis.parse_result = std::sync::Arc::new(deps_engine::setup::MavenEcosystem::new(cache))
+            .parse_manifest(content, &deps_core::test_util::test_uri("/test/pom.xml"))
+            .await
+            .expect("pom.xml parses");
+
+        let plan = plan_updates_no_cooldown(&analysis, content, &[], &IgnoreRules::empty());
+
+        assert_eq!(plan.items.len(), 1, "{:?}", plan.items);
+        assert_eq!(
+            plan.items[0].target(),
+            Some(&ConcreteVersion::new("33.8.0-android")),
+            "{:?}",
+            plan.items[0]
+        );
+        assert_eq!(
+            plan.items[0].gossip_excluded_version,
+            Some(ConcreteVersion::new("33.9.0-android"))
         );
     }
 
@@ -4879,7 +4979,7 @@ mod tests {
             NormalizedName::for_test("pkg"),
             PackageVersions::latest_only("1.9.0"),
         );
-        analysis.cooldown_fallback_view = Some(divergent_view);
+        analysis.cooldown_fallback_view = Some(divergent_view.into());
 
         let plan = plan_updates(
             &analysis,

@@ -16,6 +16,7 @@ use deps_core::lsp_helpers::{
     CandidateSiblings, CandidateSiblingsUnknown, CandidateTagSource, OsvNameAvailability,
     TaggedVersions,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Snapshot of each vulnerable dependency's registry version data, keyed by
@@ -384,19 +385,19 @@ enum DepCheckClassification<'a> {
     /// not landed (`OsvNameAvailability::AwaitingRegistryData`) — transient, never structural.
     AwaitingOsvName {
         /// This dependency's registry-cached version list.
-        cached: &'a deps_core::lsp_helpers::PackageVersions,
+        cached: Cow<'a, deps_core::lsp_helpers::PackageVersions>,
     },
     /// A cached version list exists, but `formatter.osv_package_name` returned `None`.
     UnmappableName {
         /// This dependency's registry-cached version list, for a caller that still wants to
         /// report a real (if unmappable) candidate version.
-        cached: &'a deps_core::lsp_helpers::PackageVersions,
+        cached: Cow<'a, deps_core::lsp_helpers::PackageVersions>,
     },
     /// A cached version list exists, but the package name is an unexpanded template
     /// placeholder (#1902).
     TemplatedName {
         /// This dependency's registry-cached version list.
-        cached: &'a deps_core::lsp_helpers::PackageVersions,
+        cached: Cow<'a, deps_core::lsp_helpers::PackageVersions>,
     },
     /// A real, checkable target: the resolved OSV package name and this dependency's
     /// registry-cached version list.
@@ -404,15 +405,22 @@ enum DepCheckClassification<'a> {
         /// `formatter.osv_package_name(dep)`'s resolved value.
         osv_name: deps_core::osv::OsvPackageName,
         /// This dependency's registry-cached version list.
-        cached: &'a deps_core::lsp_helpers::PackageVersions,
+        cached: Cow<'a, deps_core::lsp_helpers::PackageVersions>,
     },
+}
+
+/// Where [`classify_dep_for_check_targets`] reads a declaration's registry entry from.
+#[derive(Clone, Copy)]
+enum Entries<'a> {
+    Cached(&'a deps_core::CachedVersionsMap),
+    Fallback(&'a deps_core::FallbackView),
 }
 
 /// The shared classification steps behind [`DepCheckClassification`]'s variants — see that
 /// type's doc.
 fn classify_dep_for_check_targets<'a>(
     bound: &dyn deps_core::FormattedDependency<'_>,
-    cached_versions: &'a deps_core::CachedVersionsMap,
+    entries: Entries<'a>,
     ecosystem: deps_core::EcosystemId,
 ) -> DepCheckClassification<'a> {
     let (dep, formatter) = (bound.dependency(), bound.formatter());
@@ -423,9 +431,16 @@ fn classify_dep_for_check_targets<'a>(
         return DepCheckClassification::NonPublicSource(bound.non_public_skip_reason(ecosystem));
     }
 
-    let Some(cached) =
-        cached_versions.get(deps_core::PackageKey::new(dep.name(), formatter).normalized())
-    else {
+    let key = deps_core::PackageKey::new(dep.name(), formatter);
+    // The "latest" to check is the one this declaration would take (#2721, #2722).
+    let declared = dep.version_requirement();
+    let entry = match entries {
+        Entries::Cached(cached) => cached
+            .get(key.normalized())
+            .map(|versions| versions.for_declaration(declared, formatter)),
+        Entries::Fallback(view) => view.declared_entry(key.normalized(), declared, formatter),
+    };
+    let Some(cached) = entry else {
         return DepCheckClassification::NoCachedVersions;
     };
 
@@ -507,6 +522,56 @@ pub fn build_latest_check_targets(
     Vec<deps_core::osv::ScanTarget>,
     deps_core::osv::LatestStatusMap,
 ) {
+    let entries = Entries::Cached(cached_versions);
+    build_check_targets(document, entries, vuln_keys, candidate_tags)
+}
+
+/// [`build_latest_check_targets`] for the substitutes of held releases, so each is verified
+/// exactly the way `latest` itself is.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::test_util::{stub_document, stub_parse_result};
+/// use deps_core::{FallbackView, NormalizedName, PackageVersions};
+/// use deps_engine::classify::osv::{build_fallback_check_targets, candidate_tag_sources};
+/// use std::collections::HashMap;
+///
+/// let parsed = stub_document(stub_parse_result(1));
+/// let view = FallbackView::from(HashMap::from([(
+///     NormalizedName::for_test("dep-0"),
+///     PackageVersions::latest_only("1.9.0"),
+/// )]));
+/// let vuln_keys = parsed.vulnerability_keys(&HashMap::new(), None);
+/// let candidate_tags = candidate_tag_sources(parsed.as_ref(), &vuln_keys);
+///
+/// let (targets, _) =
+///     build_fallback_check_targets(parsed.as_ref(), &view, &vuln_keys, &candidate_tags);
+///
+/// assert_eq!(targets[0].display_version, "1.9.0");
+/// ```
+pub fn build_fallback_check_targets(
+    document: &dyn deps_core::ParsedManifest,
+    view: &deps_core::FallbackView,
+    vuln_keys: &deps_core::osv::VulnKeys,
+    candidate_tags: &CandidateTagSources,
+) -> (
+    Vec<deps_core::osv::ScanTarget>,
+    deps_core::osv::LatestStatusMap,
+) {
+    let entries = Entries::Fallback(view);
+    build_check_targets(document, entries, vuln_keys, candidate_tags)
+}
+
+fn build_check_targets(
+    document: &dyn deps_core::ParsedManifest,
+    entries: Entries<'_>,
+    vuln_keys: &deps_core::osv::VulnKeys,
+    candidate_tags: &CandidateTagSources,
+) -> (
+    Vec<deps_core::osv::ScanTarget>,
+    deps_core::osv::LatestStatusMap,
+) {
     use deps_core::osv::{SkipReason, UpgradeStatus, vuln_key_for};
 
     let ecosystem = document.ecosystem_id();
@@ -518,7 +583,7 @@ pub fn build_latest_check_targets(
         let (dep, formatter) = (bound.dependency(), bound.formatter());
         let key = vuln_key_for(dep, Some(vuln_keys), formatter);
 
-        match classify_dep_for_check_targets(bound, cached_versions, ecosystem) {
+        match classify_dep_for_check_targets(bound, entries, ecosystem) {
             DepCheckClassification::NonPublicSource(reason) => {
                 structural.insert(key, UpgradeStatus::StructurallyUnchecked(reason));
             }
@@ -642,35 +707,38 @@ pub fn build_candidate_check_targets(
         let (dep, formatter) = (bound.dependency(), bound.formatter());
         let key = vuln_key_for(dep, Some(vuln_keys), formatter);
 
-        let (osv_name, package_versions) =
-            match classify_dep_for_check_targets(bound, cached_versions, ecosystem) {
-                DepCheckClassification::NonPublicSource(reason) => {
-                    structural.insert(key, CandidateStatuses::Structural(reason));
-                    return;
-                }
-                // No registry-cached version list yet — absence, not a structural skip (see
-                // doc above), matching `build_latest_check_targets`'s identical treatment.
-                // A selector is never checked; an absent cache or OSV name is transient. None
-                // of them is recorded as structural.
-                DepCheckClassification::VersionSelector
-                | DepCheckClassification::NoCachedVersions
-                | DepCheckClassification::AwaitingOsvName { .. } => return,
-                DepCheckClassification::TemplatedName { .. } => {
-                    structural.insert(
-                        key,
-                        CandidateStatuses::Structural(StructuralSkipReason::TemplatedName),
-                    );
-                    return;
-                }
-                DepCheckClassification::UnmappableName { .. } => {
-                    structural.insert(
-                        key,
-                        CandidateStatuses::Structural(StructuralSkipReason::UnmappableName),
-                    );
-                    return;
-                }
-                DepCheckClassification::Target { osv_name, cached } => (osv_name, cached),
-            };
+        let (osv_name, package_versions) = match classify_dep_for_check_targets(
+            bound,
+            Entries::Cached(cached_versions),
+            ecosystem,
+        ) {
+            DepCheckClassification::NonPublicSource(reason) => {
+                structural.insert(key, CandidateStatuses::Structural(reason));
+                return;
+            }
+            // No registry-cached version list yet — absence, not a structural skip (see
+            // doc above), matching `build_latest_check_targets`'s identical treatment.
+            // A selector is never checked; an absent cache or OSV name is transient. None
+            // of them is recorded as structural.
+            DepCheckClassification::VersionSelector
+            | DepCheckClassification::NoCachedVersions
+            | DepCheckClassification::AwaitingOsvName { .. } => return,
+            DepCheckClassification::TemplatedName { .. } => {
+                structural.insert(
+                    key,
+                    CandidateStatuses::Structural(StructuralSkipReason::TemplatedName),
+                );
+                return;
+            }
+            DepCheckClassification::UnmappableName { .. } => {
+                structural.insert(
+                    key,
+                    CandidateStatuses::Structural(StructuralSkipReason::UnmappableName),
+                );
+                return;
+            }
+            DepCheckClassification::Target { osv_name, cached } => (osv_name, cached),
+        };
 
         if !seen.insert(key.clone()) {
             return;

@@ -2,7 +2,8 @@
 
 use crate::types::DartDependency;
 use crate::version::{
-    normalize_constraint, version_matches_constraint, version_matches_normalized_constraint,
+    is_caret_combined, normalize_constraint, separate_clauses, version_matches_constraint,
+    version_matches_normalized_constraint,
 };
 use deps_core::ConcreteVersion;
 use deps_core::EcosystemId;
@@ -140,17 +141,20 @@ impl PackageRendering for DartFormatter {
 }
 
 impl RequirementResolution for DartFormatter {
-    /// `any`, or whitespace-separated `<`, `<=`, `>`, `>=`, `^` or bare comparators over
-    /// operands starting with a digit.
+    /// `any`, a lone `^` comparator, or a list of `<`, `<=`, `>`, `>=` or bare comparators, over
+    /// operands starting with a digit. Whitespace between comparators is optional, as in pub.
     fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
         use deps_core::lsp_helpers::ComparatorOperator;
 
-        let requirement = requirement.as_str().trim();
+        if is_caret_combined(&normalize_constraint(requirement.as_str())) {
+            return false;
+        }
+        let requirement = separate_clauses(requirement.as_str().trim());
         requirement == "any"
             || (!requirement.contains([',', '|'])
                 && !requirement.split_whitespace().any(|token| token == "-")
                 && deps_core::lsp_helpers::is_strict_comparator_list(
-                    requirement,
+                    &requirement,
                     |operator, operand| {
                         matches!(
                             operator,
@@ -168,7 +172,14 @@ impl RequirementResolution for DartFormatter {
     }
 
     fn is_well_formed_requirement(&self, requirement: &deps_core::VersionReq) -> bool {
-        deps_core::lsp_helpers::is_comparator_list(requirement.as_str())
+        deps_core::lsp_helpers::is_comparator_list(&separate_clauses(requirement.as_str()))
+    }
+
+    /// A placeholder, or `^` combined with another clause: pub_semver rejects the latter, so
+    /// there is no range to judge a version against (#2718).
+    fn bounded_requirement_is_unresolved(&self, requirement: BoundedVersionReq<'_>) -> bool {
+        self.bounded_requirement_is_placeholder(requirement)
+            || is_caret_combined(&normalize_constraint(requirement.as_str()))
     }
 
     /// pub bounds a caret at the next breaking version: `^0.0.3` is `<0.1.0`.
@@ -395,7 +406,6 @@ mod tests {
             ("^0.1.2", "0.2.0", false),
             ("^1.0.0", "1.5.0", true),
             ("^1.0.0", "2.0.0", false),
-            ("^0.0.3 <0.1.0", "0.0.9", true),
             ("^ 1.0.0", "1.0.0", true),
             ("^ 1.5.0", "1.4.9", true),
             ("^ 1.0.0", "2.0.0", false),
@@ -408,6 +418,61 @@ mod tests {
                 ),
                 expected,
                 "{requirement} vs latest {latest}"
+            );
+        }
+    }
+
+    /// #2717: clauses written without whitespace are judged like the spaced form.
+    #[test]
+    fn test_clauses_without_whitespace_are_judged() {
+        use deps_core::lsp_helpers::RequirementStatus;
+        let f = DartFormatter;
+        for (requirement, latest, expected) in [
+            (">=1.0.0<2.0.0", "2.4.0", RequirementStatus::Outdated),
+            (">= 1.0.0<2.0.0", "2.4.0", RequirementStatus::Outdated),
+            (">=1.0.0<2.0.0", "1.4.0", RequirementStatus::UpToDate),
+            ("1.0.0<2.0.0", "2.4.0", RequirementStatus::Outdated),
+        ] {
+            let requirement = VersionReq::new(requirement);
+            assert_eq!(
+                f.requirement_status(&requirement, &ConcreteVersion::new(latest)),
+                expected,
+                "{requirement:?} vs latest {latest}"
+            );
+            assert!(f.recognise_requirement(requirement.as_str()).is_some());
+            assert!(
+                f.is_well_formed_requirement(&requirement),
+                "{requirement:?}"
+            );
+        }
+    }
+
+    /// #2718: pub rejects `^` next to another clause, so there is no verdict to give.
+    #[test]
+    fn test_caret_combined_with_other_clauses_is_unresolved() {
+        use deps_core::lsp_helpers::RequirementStatus;
+        let f = DartFormatter;
+        for constraint in [
+            "^1.0.0 <2.0.0",
+            "^ 1.0.0 <2.0.0",
+            "^1.0.0<2.0.0",
+            ">=1.0.0 ^1.0.0",
+        ] {
+            let requirement = VersionReq::new(constraint);
+            for latest in ["1.5.0", "3.0.0"] {
+                assert_eq!(
+                    f.requirement_status(&requirement, &ConcreteVersion::new(latest)),
+                    RequirementStatus::Unresolved,
+                    "{constraint} vs latest {latest}"
+                );
+            }
+            assert!(
+                f.recognise_requirement(constraint).is_none(),
+                "{constraint}"
+            );
+            assert!(
+                f.compile_requirement(&requirement).is_none(),
+                "{constraint}"
             );
         }
     }

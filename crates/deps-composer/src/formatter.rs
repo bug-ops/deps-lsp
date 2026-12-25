@@ -1,4 +1,8 @@
 use crate::types::{ComposerDependency, PackagistReplacement};
+use crate::version::{
+    Number, Relation, VersionKey, branch_operand_series, compare_versions, is_stable_patch,
+    is_wildcard_segment, relate, split_core_and_suffix, strip_build,
+};
 use deps_core::ConcreteVersion;
 use deps_core::Dependency;
 use deps_core::EcosystemId;
@@ -20,7 +24,6 @@ use deps_core::osv::{NonPublicRoute, OsvPackageName};
 use deps_core::pagination::ListCoverage;
 use deps_core::parser::DependencySource;
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::ops::Bound;
 
 /// Whether `segment` matches Packagist's vendor/package name-segment charset: starts and ends
@@ -48,6 +51,9 @@ fn is_valid_composer_segment(segment: &str) -> bool {
 /// Symfony/Laminas component split), where every split package's `composer.json` requires
 /// its parent monorepo package as `self.version`. deps-lsp never resolves this itself.
 const COMPOSER_SELF_VERSION: &str = "self.version";
+
+/// Every operator Composer's grammar writes in front of a version.
+const OPERATORS: [&str; 10] = ["<>", "!=", ">=", "<=", "==", "=", ">", "<", "^", "~"];
 
 /// True when `requirement` is one of Composer's non-rewritable, non-numeric constraint
 /// forms that `deps-lsp` must never overwrite with a literal registry version:
@@ -112,7 +118,6 @@ fn requirement_names_dev_branch(requirement: &str) -> bool {
 }
 
 fn requirement_has_unknown_operator(requirement: &str) -> bool {
-    const OPERATORS: [&str; 10] = ["<>", "!=", ">=", "<=", "==", "=", ">", "<", "^", "~"];
     constraint_terms(&normalize_and_separators(requirement)).any(|term| {
         let operand = OPERATORS
             .iter()
@@ -146,7 +151,7 @@ fn strip_references(requirement: &str) -> Cow<'_, str> {
 
 /// Rewrites the normalized four-part form `X.Y.Z.0` (with any qualifier) to `X.Y.Z` (#2500).
 fn trim_fourth_zero(version: &str) -> Cow<'_, str> {
-    let (core, _) = split_composer_core_and_suffix(version);
+    let (core, _) = split_core_and_suffix(version);
     let core = core.trim_end_matches('.');
     match core.strip_suffix(".0") {
         Some(head) if head.split('.').count() == 3 => Cow::Owned(format!(
@@ -160,7 +165,7 @@ fn trim_fourth_zero(version: &str) -> Cow<'_, str> {
 /// Pads a one- or two-segment version with zeros (`1.2` -> `1.2.0`): the release a bare `1.2`
 /// installs (#2704), in the form OSV matches, which tells `2.0` from `2.0.0`.
 fn pad_to_patch(version: &str) -> Cow<'_, str> {
-    let (core, _) = split_composer_core_and_suffix(version);
+    let (core, _) = split_core_and_suffix(version);
     match numeric_segments(core) {
         Some(segments) if segments.len() < 3 => {
             let qualifier = version.strip_prefix(core).unwrap_or_default();
@@ -256,11 +261,13 @@ impl VersionGrammar for ComposerGrammar {
         version: &ConcreteVersion,
     ) -> bool {
         let version = version.as_str();
-        walk_requirement(&ExcludeLeaf, version, &compiled.requirement)
-            || compiled.or_gap_branches.as_deref().is_some_and(|branches| {
-                !walk_requirement(&AdmitLeaf, version, &compiled.requirement)
-                    && or_gap_excludes_version(branches, version)
-            })
+        // A `!=` or gap of one `||` branch excludes nothing another branch admits (#2705).
+        !walk_requirement(&AdmitLeaf, version, &compiled.requirement)
+            && (walk_requirement(&ExcludeLeaf, version, &compiled.requirement)
+                || compiled
+                    .or_gap_branches
+                    .as_deref()
+                    .is_some_and(|branches| or_gap_excludes_version(branches, version)))
     }
 }
 
@@ -307,11 +314,6 @@ fn strip_term_affixes(term: &str) -> Option<&str> {
     }
 }
 
-/// Composer spells a wildcard segment `*`, `x` or `X`.
-fn is_wildcard_segment(segment: &str) -> bool {
-    matches!(segment, "*" | "x" | "X")
-}
-
 /// The part of `clause` before its trailing wildcard segments (`"3.x"` -> `"3"`), or `None`
 /// without one.
 fn wildcard_prefix(clause: &str) -> Option<&str> {
@@ -324,17 +326,54 @@ fn wildcard_prefix(clause: &str) -> Option<&str> {
     (prefix.len() < clause.len()).then_some(prefix)
 }
 
+/// Drops the `@stability` flag of a term written apart from its operator: Composer reads a flag
+/// only on a term without spaces, so `>= 2.0@beta` is `>=2.0` (#2716).
+fn drop_spaced_flags(requirement: &str) -> Cow<'_, str> {
+    if !requirement.contains('@') {
+        return Cow::Borrowed(requirement);
+    }
+    let mut after_operator = false;
+    requirement
+        .split_inclusive(is_term_separator)
+        .map(|piece| {
+            let term = piece.trim_end_matches(is_term_separator);
+            if term.is_empty() {
+                return Cow::Borrowed(piece);
+            }
+            let spaced = std::mem::replace(&mut after_operator, OPERATORS.contains(&term));
+            match strip_stability_flag(term) {
+                (version, Some(_)) if spaced && !version.is_empty() => {
+                    let separator = piece.strip_prefix(term).unwrap_or_default();
+                    Cow::Owned(format!("{version}{separator}"))
+                }
+                _ => Cow::Borrowed(piece),
+            }
+        })
+        .collect::<String>()
+        .into()
+}
+
+/// [`normalize_operator_spacing`] that keeps what the spacing says about `@stability` flags.
+fn glue_operators(requirement: &str) -> Cow<'_, str> {
+    match drop_spaced_flags(requirement) {
+        Cow::Borrowed(requirement) => normalize_operator_spacing(requirement),
+        Cow::Owned(requirement) => {
+            Cow::Owned(normalize_operator_spacing(&requirement).into_owned())
+        }
+    }
+}
+
 /// Normalizes a top-level comma AND-separator to whitespace — Composer treats the two
 /// identically (`composer/semver`'s `VersionParser::parseConstraints`) — and runs the result
-/// through [`normalize_operator_spacing`]. Shared by [`walk_requirement`]'s AND-splitting and
+/// through [`glue_operators`]. Shared by [`walk_requirement`]'s AND-splitting and
 /// the OR-gap bound derivation ([`or_gap_branches`]) so both stay in sync, mirroring
 /// this project's #1596/#1598 admit/exclude-walker dedup precedent.
 fn normalize_and_separators(requirement: &str) -> Cow<'_, str> {
     if !requirement.contains(',') {
-        return normalize_operator_spacing(requirement);
+        return glue_operators(requirement);
     }
     let comma_normalized = requirement.replace(',', " ");
-    Cow::Owned(normalize_operator_spacing(&comma_normalized).into_owned())
+    Cow::Owned(glue_operators(&comma_normalized).into_owned())
 }
 
 /// Splits `s` on Composer's OR separator (#1609): `composer/semver`'s own
@@ -403,7 +442,7 @@ fn has_blank_or_branch(branches: &[&str]) -> bool {
 /// `"^1.0 - 2.0"` or `"abc - 2.0"` admit everything below `hi` instead of falling closed —
 /// exactly the fabricated-bound bug class #1610 already guards against for the upper edge.
 fn has_valid_version_core(s: &str) -> bool {
-    let (core, _suffix) = split_composer_core_and_suffix(strip_bound_v(s));
+    let (core, _suffix) = split_core_and_suffix(strip_bound_v(s));
     numeric_segments(core).is_some()
 }
 
@@ -418,40 +457,39 @@ pub(crate) fn is_same_release(a: &str, b: &str) -> bool {
 }
 
 /// The dot segments of a numeric core, or `None` when one is not a number.
-fn numeric_segments(core: &str) -> Option<Vec<u64>> {
-    core.split('.')
-        .map(|segment| segment.parse().ok())
-        .collect()
+fn numeric_segments(core: &str) -> Option<Vec<Number<'_>>> {
+    core.split('.').map(Number::parse).collect()
+}
+
+fn join_segments(segments: impl IntoIterator<Item = impl ToString>) -> String {
+    segments
+        .into_iter()
+        .map(|segment| segment.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// `version` with the `-dev` stability, unless it already names one. Composer compares `<`, `>=`
 /// and the lower edge of a hyphen range with this form, so they cover the bound's pre-releases.
 fn dev_form(version: &str) -> Cow<'_, str> {
-    match split_composer_core_and_suffix(version) {
+    match split_core_and_suffix(version) {
         (core, None) if !core.is_empty() => Cow::Owned(format!("{core}-dev")),
         _ => Cow::Borrowed(version),
     }
 }
 
-/// The half-open range `[lower, upper)` behind `^`, `~` and wildcard constraints: `lower` is
-/// `nums` at the stability of `suffix`, `upper` increments the last of the `locked` leading
-/// segments. An edge without a stability of its own takes `-dev`, the lowest one.
+/// The half-open range `[lower, upper)` behind `^`, `~` and wildcard constraints: `upper`
+/// increments the last of the `locked` leading segments and takes `-dev`, the lowest stability.
 struct SegmentRange {
     lower: String,
     upper: String,
 }
 
 impl SegmentRange {
-    fn new(nums: &[u64], locked: usize, suffix: Option<&str>) -> Option<Self> {
-        let join = |nums: &[u64]| {
-            nums.iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(".")
-        };
-        let upper = increment_last_segment(&join(nums.get(..locked)?))?;
+    fn new(nums: &[Number<'_>], locked: usize, lower: String) -> Option<Self> {
+        let upper = increment_last_segment(&join_segments(nums.get(..locked)?))?;
         Some(Self {
-            lower: format!("{}-{}", join(nums), suffix.unwrap_or("dev")),
+            lower,
             upper: format!("{upper}-dev"),
         })
     }
@@ -459,14 +497,49 @@ impl SegmentRange {
     /// The range of the wildcard constraint `prefix.*`.
     fn wildcard(prefix: &str) -> Option<Self> {
         let nums = numeric_segments(strip_bound_v(prefix))?;
-        Self::new(&nums, nums.len(), None)
+        Self::new(&nums, nums.len(), format!("{}-dev", join_segments(&nums)))
     }
 
+    /// A named branch is never inside a range.
     fn contains(&self, version: &str) -> bool {
-        // A named branch (`dev-main`) has no number to place in a range.
-        strip_bound_v(version).starts_with(|c: char| c.is_ascii_digit())
-            && compare_versions(version, &self.lower).is_ge()
-            && compare_versions(version, &self.upper).is_lt()
+        CmpOp::Ge.admits(relate(version, &self.lower))
+            && CmpOp::Lt.admits(relate(version, &self.upper))
+    }
+}
+
+/// The operand of `^` or `~`: its numbers and the lower edge of the range it opens.
+struct RangeOperand<'a> {
+    nums: Vec<Number<'a>>,
+    /// How many segments are written; a branch operand's trailing `x` counts as one.
+    segments: usize,
+    lower: String,
+}
+
+impl<'a> RangeOperand<'a> {
+    /// A numeric branch (`2.0.x-dev`) is its own lower edge. Otherwise the edge takes `-dev`
+    /// unless the operand names a stability or carries build metadata: Composer appends `-dev`
+    /// to the whole operand, where the metadata swallows it (#2716).
+    fn parse(operand: &'a str) -> Option<Self> {
+        if let Some(series) = branch_operand_series(operand) {
+            let nums = numeric_segments(series)?;
+            return Some(Self {
+                segments: nums.len() + 1,
+                nums,
+                lower: operand.to_owned(),
+            });
+        }
+        let (core, suffix) = split_core_and_suffix(operand);
+        let nums = numeric_segments(core)?;
+        let lower = match suffix {
+            Some(suffix) => format!("{core}-{suffix}"),
+            None if operand.contains('+') => core.to_owned(),
+            None => format!("{core}-dev"),
+        };
+        Some(Self {
+            segments: nums.len(),
+            nums,
+            lower,
+        })
     }
 }
 
@@ -502,7 +575,7 @@ fn hyphen_bounds_from_edges(lo: &str, hi: &str) -> Option<(Bound<String>, Bound<
 
     // Composer rejects a flag inside a hyphen range; it is ignored here.
     let hi_stripped = strip_bound_v(strip_stability_flag(hi).0);
-    let (hi_core, hi_suffix) = split_composer_core_and_suffix(hi_stripped);
+    let (hi_core, hi_suffix) = split_core_and_suffix(hi_stripped);
     let full = hi_suffix.is_some() || hi_core.split('.').count() >= 3;
     let upper = if full {
         Bound::Included(hi_stripped.to_string())
@@ -723,20 +796,13 @@ impl RequirementLeaf for AdmitLeaf {
     }
 
     fn eval_edge(&self, version: &str, edge: Bound<&str>, lower: bool) -> bool {
-        let (bound, inclusive) = match edge {
-            Bound::Included(b) => (b, true),
-            Bound::Excluded(b) => (b, false),
+        let (bound, op) = match edge {
+            Bound::Included(b) => (b, if lower { CmpOp::Ge } else { CmpOp::Le }),
+            Bound::Excluded(b) => (b, if lower { CmpOp::Gt } else { CmpOp::Lt }),
             // No constraint from this side at all.
             Bound::Unbounded => return true,
         };
-        let ord = compare_versions(version, bound);
-        if lower {
-            if inclusive { ord.is_ge() } else { ord.is_gt() }
-        } else if inclusive {
-            ord.is_le()
-        } else {
-            ord.is_lt()
-        }
+        op.admits(relate(version, bound))
     }
 
     fn eval_leaf(&self, version: &str, requirement: &str) -> bool {
@@ -751,18 +817,9 @@ impl RequirementLeaf for AdmitLeaf {
         }
 
         // `parse_comparator` strips its own `v`/`V` prefix independently of
-        // `walk_requirement`'s leading strip (e.g. ">=v1.0.0"), or it would fall into
-        // `split_composer_core_and_suffix`'s qualifier-suffix branch and compare as core `0`.
+        // `walk_requirement`'s leading strip (e.g. ">=v1.0.0"), or it would read as a branch name.
         if let Some(cmp) = parse_comparator(requirement) {
-            let ord = compare_versions(version, &cmp.bound());
-            return match cmp.op {
-                CmpOp::Ge => ord.is_ge(),
-                CmpOp::Le => ord.is_le(),
-                CmpOp::Gt => ord.is_gt(),
-                CmpOp::Lt => ord.is_lt(),
-                CmpOp::Eq => ord.is_eq(),
-                CmpOp::Ne => ord.is_ne(),
-            };
+            return cmp.op.admits(relate(version, &cmp.bound()));
         }
 
         if let Some(prefix) = wildcard_prefix(requirement) {
@@ -802,7 +859,7 @@ impl RequirementLeaf for ExcludeLeaf {
         let Some(cmp) = parse_comparator(requirement) else {
             return false;
         };
-        cmp.op == CmpOp::Ne && compare_versions(version, &cmp.bound()).is_eq()
+        cmp.op == CmpOp::Ne && !cmp.op.admits(relate(version, &cmp.bound()))
     }
 }
 
@@ -835,6 +892,25 @@ enum CmpOp {
     Ne,
 }
 
+impl CmpOp {
+    /// Composer's verdict: a named branch satisfies only `=` of its own name and `!=` of
+    /// anything else (#2714).
+    fn admits(self, relation: Relation) -> bool {
+        match relation {
+            Relation::Ordered(ord) => match self {
+                Self::Ge => ord.is_ge(),
+                Self::Le => ord.is_le(),
+                Self::Gt => ord.is_gt(),
+                Self::Lt => ord.is_lt(),
+                Self::Eq => ord.is_eq(),
+                Self::Ne => ord.is_ne(),
+            },
+            Relation::SameBranch => self == Self::Eq,
+            Relation::OtherBranch => self == Self::Ne,
+        }
+    }
+}
+
 /// A parsed comparator clause: `op`, the bound `version` text without its `v`/`V` prefix and
 /// surrounding whitespace (e.g. `">=v1.0.0"` -> `Ge` / `"1.0.0"`), and its `@stability` flag.
 struct Comparator<'a> {
@@ -844,15 +920,15 @@ struct Comparator<'a> {
 }
 
 impl<'a> Comparator<'a> {
-    /// The version Composer compares against: a stable bound takes the stability of a
-    /// non-`stable` flag (`<2.0@beta` is `<2.0-beta`), except under `=`, and otherwise see
-    /// [`dev_form`].
+    /// The version Composer compares against: a stable bound, `patch` releases included, takes
+    /// the stability of a non-`stable` flag (`<2.0@beta` is `<2.0-beta`), except under `=`, and
+    /// otherwise see [`dev_form`].
     fn bound(&self) -> Cow<'a, str> {
         if self.op != CmpOp::Eq
             && let Some(modifier) = self.flag.and_then(flag_modifier)
-            && let Some(core) = stable_core(self.version)
+            && let Some(base) = stable_base(self.version)
         {
-            return Cow::Owned(format!("{core}-{modifier}"));
+            return Cow::Owned(format!("{base}-{modifier}"));
         }
         match self.op {
             CmpOp::Ge | CmpOp::Lt => dev_form(self.version),
@@ -872,13 +948,18 @@ const fn flag_modifier(flag: StabilityFloor) -> Option<&'static str> {
     }
 }
 
-/// The numeric core of a `version` without a qualifier of its own.
-fn stable_core(version: &str) -> Option<&str> {
-    match split_composer_core_and_suffix(version) {
-        (core, None) => Some(core),
-        (core, Some(suffix)) => suffix.eq_ignore_ascii_case("stable").then_some(core),
+/// What a stability flag appends to, or `None` when `version` is not stable.
+fn stable_base(version: &str) -> Option<&str> {
+    let (core, suffix) = split_core_and_suffix(version);
+    if core.is_empty() {
+        return None;
     }
-    .filter(|core| !core.is_empty())
+    match suffix {
+        None => Some(core),
+        Some(suffix) if suffix.eq_ignore_ascii_case("stable") => Some(core),
+        Some(suffix) if is_stable_patch(suffix) => Some(strip_build(version)),
+        Some(_) => None,
+    }
 }
 
 /// Parses `clause`'s leading comparator operator (#1611 D1) — the single implementation shared
@@ -923,21 +1004,14 @@ fn parse_comparator(clause: &str) -> Option<Comparator<'_>> {
 /// [`SegmentRange`] or of a hyphen range's partial upper bound (`X - Y` -> `>=X <Y+1`, #1608).
 ///
 /// Returns `None` — rather than silently fabricating a `0` segment (#1610's root-cause bug
-/// class) — when any dot-segment is non-numeric (a malformed/typo'd bound like `"abc"`), or
-/// when the last segment is already `u64::MAX` and cannot be incremented further; both cases
-/// make the caller treat the clause/branch as an unrecognized shape, which only means detection
-/// through it is skipped, never a false positive.
+/// class) — when any dot-segment is non-numeric (a malformed/typo'd bound like `"abc"`), which
+/// makes the caller treat the clause/branch as an unrecognized shape: detection through it is
+/// skipped, never a false positive.
 fn increment_last_segment(prefix: &str) -> Option<String> {
-    let mut parts = numeric_segments(prefix)?;
-    let last = parts.last_mut()?;
-    *last = last.checked_add(1)?;
-    Some(
-        parts
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join("."),
-    )
+    let parts = numeric_segments(prefix)?;
+    let (last, head) = parts.split_last()?;
+    let head = head.iter().map(ToString::to_string);
+    Some(join_segments(head.chain([last.successor()])))
 }
 
 /// One AND-clause's contribution to its branch's overall admitted extent (#1601), expressed as
@@ -960,6 +1034,10 @@ fn clause_bound(clause: &str) -> Option<VersionRange<String>> {
     let compare_owned = |a: &String, b: &String| compare_versions(a, b);
     if let Some(cmp) = parse_comparator(clause) {
         let v = cmp.bound().into_owned();
+        // A branch name has no place in the order, so it gives no edge.
+        if matches!(VersionKey::parse(&v), VersionKey::Branch(_)) {
+            return None;
+        }
         return match cmp.op {
             CmpOp::Ge => range_from_edges(Bound::Included(v), Bound::Unbounded, compare_owned),
             CmpOp::Le => range_from_edges(Bound::Unbounded, Bound::Included(v), compare_owned),
@@ -1099,6 +1177,9 @@ fn or_gap_branches(requirement: &str) -> Option<Vec<VersionRange<String>>> {
 /// comparison.
 fn or_gap_excludes_version(branches: &[VersionRange<String>], version: &str) -> bool {
     let version = strip_bound_v(version);
+    if matches!(VersionKey::parse(version), VersionKey::Branch(_)) {
+        return false;
+    }
     let cmp = |a: &str, b: &String| compare_versions(a, b);
     deps_core::interval::union_gap_excludes(
         branches,
@@ -1541,18 +1622,22 @@ impl OsvNaming for ComposerFormatter {}
 /// - `~X.Y` — `>=X.Y <(X+1)` (bumps MAJOR, unlike npm)
 /// - `~X` — `>=X <(X+1)`
 ///
-/// Both edges carry `-dev` unless `req` names its own stability, as in [`satisfies_caret`].
+/// The edges are those of [`satisfies_caret`].
 fn satisfies_tilde_composer(version: &str, req: &str) -> bool {
     // ASSUMPTION: Composer rejects `~1.2.*`; a trailing wildcard keeps reading as `0`.
     let req = wildcard_prefix(req).map_or(Cow::Borrowed(req), |prefix| {
         Cow::Owned(format!("{prefix}.0"))
     });
-    let (core, suffix) = split_composer_core_and_suffix(&req);
-    let Some(nums) = numeric_segments(core) else {
+    let Some(RangeOperand {
+        nums,
+        segments,
+        lower,
+    }) = RangeOperand::parse(&req)
+    else {
         return false;
     };
-    let locked = nums.len().saturating_sub(1).max(1);
-    SegmentRange::new(&nums, locked, suffix).is_some_and(|range| range.contains(version))
+    let locked = segments.saturating_sub(1).max(1);
+    SegmentRange::new(&nums, locked, lower).is_some_and(|range| range.contains(version))
 }
 
 /// Caret operator — npm-style semantics (also Composer's own, per its docs and
@@ -1566,14 +1651,12 @@ fn satisfies_tilde_composer(version: &str, req: &str) -> bool {
 /// next boundary version too (not just its stable release), and appending it to the lower bound
 /// still admits a prerelease *of the requirement itself* (e.g. `^1.5` must admit `1.5.0-RC1`).
 ///
-/// Splits `req` through [`split_composer_core_and_suffix`] up front — not just `req.split('.')`
-/// — so a requirement whose last segment fuses a stability suffix onto its digits with no
-/// separator (e.g. `^0.0.3alpha1`) doesn't get parsed as a garbled numeric component. An
-/// overflowing segment has no [`SegmentRange`], and a non-numeric requirement (`^abc`) is
-/// rejected up front.
+/// [`RangeOperand`] splits `req`'s stability suffix off before reading numbers, so a suffix
+/// fused onto the last segment (`^0.0.3alpha1`) is not a garbled component, and rejects a
+/// non-numeric requirement (`^abc`). Both also read a numeric branch operand and drop the
+/// lower edge's `-dev` for build metadata.
 fn satisfies_caret(version: &str, req: &str) -> bool {
-    let (core, req_suffix) = split_composer_core_and_suffix(req);
-    let Some(nums) = numeric_segments(core) else {
+    let Some(RangeOperand { nums, lower, .. }) = RangeOperand::parse(req) else {
         return false;
     };
     let Some(&major) = nums.first() else {
@@ -1581,15 +1664,15 @@ fn satisfies_caret(version: &str, req: &str) -> bool {
     };
     let minor = nums.get(1).copied();
 
-    let lock_len = if major != 0 || nums.len() < 2 {
+    let lock_len = if !major.is_zero() || nums.len() < 2 {
         1
-    } else if minor.is_some_and(|m| m != 0) || nums.len() < 3 {
+    } else if minor.is_some_and(|m| !m.is_zero()) || nums.len() < 3 {
         2
     } else {
         3
     };
 
-    SegmentRange::new(&nums, lock_len, req_suffix).is_some_and(|range| range.contains(version))
+    SegmentRange::new(&nums, lock_len, lower).is_some_and(|range| range.contains(version))
 }
 
 /// Lenient, version-*qualifier* stability classification (matching Composer's `VersionParser`
@@ -1603,9 +1686,8 @@ fn satisfies_caret(version: &str, req: &str) -> bool {
 /// Deliberately distinct from [`StabilityFloor`]'s own strict [`std::str::FromStr`] impl
 /// (#1444): a `minimum-stability` *config value* (or `@flag`) must reject an unrecognized
 /// word, but a version string's own qualifier suffix has always been classified leniently —
-/// this function preserves that unchanged behavior for `compare_versions`/
-/// `composer_version_stability`, while `registry.rs`'s config-facing paths go through
-/// `StabilityFloor::from_str` instead.
+/// this function preserves that unchanged behavior for `composer_version_stability`, while
+/// `registry.rs`'s config-facing paths go through `StabilityFloor::from_str` instead.
 fn qualifier_stability(word: &str) -> StabilityFloor {
     match word.to_ascii_lowercase().as_str() {
         "dev" => StabilityFloor::Dev,
@@ -1616,25 +1698,24 @@ fn qualifier_stability(word: &str) -> StabilityFloor {
     }
 }
 
-/// A version string's own Composer stability floor, reusing
-/// [`split_composer_core_and_suffix`]/[`parse_composer_qualifier`] — the same
-/// separator-optional qualifier parser `compare_versions` already relies on, so a
-/// separator-less suffix (`1.0.0RC1`) classifies identically to its hyphenated form
-/// (`1.0.0-RC1`) with no separate classification path to drift out of sync (#424 S3).
+/// A version string's own Composer stability floor, read from the first word of the suffix
+/// [`split_core_and_suffix`] yields, so a separator-less suffix (`1.0.0RC1`) classifies
+/// identically to its hyphenated form (`1.0.0-RC1`) with no separate classification path to
+/// drift out of sync (#424 S3).
 ///
 /// `registry.rs` uses this instead of [`deps_core::Version::is_prerelease`] when filtering
 /// "latest version" candidates against an [`effective_minimum_stability`]-computed floor: a
 /// boolean prerelease flag cannot express "beta or newer, but not alpha" the way a
 /// `minimum-stability: beta` manifest setting requires.
 ///
-/// Strips a leading `v`/`V` before splitting — without this, `split_composer_core_and_suffix`
+/// Strips a leading `v`/`V` before splitting — without this, `split_core_and_suffix`
 /// finds its split point at that very first non-digit character, so a real candidate version
 /// like `v2.3.0-alpha.1` (Packagist tags are routinely `v`-prefixed, e.g. every `symfony/*`
 /// release) yields core `""` and qualifier word `"v"`, which [`qualifier_stability`] cannot
 /// recognize and classifies as fully stable — silently reopening #422 for every `v`-prefixed
 /// prerelease (#424 critique C1). `version_satisfies_requirement`'s own operator branches
 /// already strip `v` before reaching `compare_versions`/`satisfies_caret`, so this is the only
-/// caller of `split_composer_core_and_suffix` that needed the same guard added directly.
+/// caller of `split_core_and_suffix` that needed the same guard added directly.
 ///
 /// [`effective_minimum_stability`]: crate::registry::effective_minimum_stability
 pub(crate) fn composer_version_stability(version: &str) -> StabilityFloor {
@@ -1644,8 +1725,11 @@ pub(crate) fn composer_version_stability(version: &str) -> StabilityFloor {
     if lower.starts_with("dev-") || lower.ends_with("-dev") {
         return StabilityFloor::Dev;
     }
-    let (_, suffix) = split_composer_core_and_suffix(version);
-    suffix.map_or(StabilityFloor::Stable, |s| parse_composer_qualifier(s).rank)
+    let (_, suffix) = split_core_and_suffix(version);
+    suffix.map_or(StabilityFloor::Stable, |suffix| {
+        let rest = suffix.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        qualifier_stability(suffix.split_at(suffix.len() - rest.len()).0)
+    })
 }
 
 /// Splits a trailing Composer per-dependency stability flag (`@stable`, `@RC`, `@beta`,
@@ -1693,7 +1777,7 @@ pub(crate) fn strip_stability_flag(requirement: &str) -> (&str, Option<Stability
 /// version. A comparator's flag qualifies its bound and a flag on its own stands for `*`, so both
 /// stay.
 fn strip_version_flags(requirement: &str) -> String {
-    normalize_operator_spacing(requirement)
+    glue_operators(requirement)
         .split_inclusive(is_term_separator)
         .map(|piece| {
             let term = piece.trim_end_matches(is_term_separator);
@@ -1710,112 +1794,12 @@ fn strip_version_flags(requirement: &str) -> String {
         .collect()
 }
 
-/// A parsed Composer stability qualifier: a stability floor plus every numeric group in its
-/// suffix (Composer's modifier regex allows any number of them, e.g. `alpha1.5`), compared
-/// group by group so `beta10` outranks `beta2` and `alpha1.5` outranks `alpha1.2`.
-struct ComposerQualifier {
-    rank: StabilityFloor,
-    /// `patch`/`pl`/`p`: stable, but above the release it patches.
-    patch: bool,
-    numeric: Vec<u64>,
-}
-
-/// Parses a qualifier suffix (already stripped of its leading separator, e.g. `"beta1"`,
-/// `"RC.2"`, `"dev"`, `"alpha1.5"`) into its stability rank and every digit run that follows
-/// the keyword, in order.
-fn parse_composer_qualifier(suffix: &str) -> ComposerQualifier {
-    let alpha_len = suffix.bytes().take_while(u8::is_ascii_alphabetic).count();
-    let (word, rest) = suffix.split_at(alpha_len);
-    let numeric = rest
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().unwrap_or(0))
-        .collect();
-    ComposerQualifier {
-        rank: qualifier_stability(word),
-        patch: ["patch", "pl", "p"]
-            .iter()
-            .any(|alias| word.eq_ignore_ascii_case(alias)),
-        numeric,
-    }
-}
-
-/// Splits `version` into its bare numeric-dot core and, if present, its raw stability
-/// qualifier suffix (leading `-`/`_`/`.` separator stripped). Build metadata (after `+`) is
-/// discarded first.
-// `split_at` comes from `find` of an ASCII predicate (non-digit, non-`.`) or `.len()`, so
-// it is always a char boundary.
-fn split_composer_core_and_suffix(version: &str) -> (&str, Option<&str>) {
-    let without_build = version.split('+').next().unwrap_or(version);
-    let split_at = without_build
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(without_build.len());
-    #[expect(
-        clippy::string_slice,
-        reason = "`split_at` is a `find` result or `len`"
-    )]
-    let core = &without_build[..split_at];
-    #[expect(
-        clippy::string_slice,
-        reason = "`split_at` is a `find` result or `len`"
-    )]
-    let rest = without_build[split_at..].trim_start_matches(['-', '_', '.']);
-    if rest.is_empty() {
-        (core, None)
-    } else {
-        (core, Some(rest))
-    }
-}
-
-/// Simple semantic version comparison.
-///
-/// Compares the numeric-dot core segment by segment, then applies Composer's stability
-/// precedence to any qualifier suffix (`dev < alpha < beta < RC < stable`, see
-/// [`qualifier_stability`]) — a qualified version always sorts below its unqualified
-/// counterpart, and two qualifiers of the same stability compare by their numeric suffix
-/// (e.g. `beta2` < `beta10`).
-pub(crate) fn compare_versions(a: &str, b: &str) -> Ordering {
-    let (a_core, a_suffix) = split_composer_core_and_suffix(a);
-    let (b_core, b_suffix) = split_composer_core_and_suffix(b);
-
-    let a_parts: Vec<u64> = a_core.split('.').map(|s| s.parse().unwrap_or(0)).collect();
-    let b_parts: Vec<u64> = b_core.split('.').map(|s| s.parse().unwrap_or(0)).collect();
-
-    let len = a_parts.len().max(b_parts.len());
-    for i in 0..len {
-        let av = a_parts.get(i).copied().unwrap_or(0);
-        let bv = b_parts.get(i).copied().unwrap_or(0);
-        match av.cmp(&bv) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-    }
-
-    let a_q = a_suffix.map_or(
-        ComposerQualifier {
-            rank: StabilityFloor::Stable,
-            patch: false,
-            numeric: Vec::new(),
-        },
-        parse_composer_qualifier,
-    );
-    let b_q = b_suffix.map_or(
-        ComposerQualifier {
-            rank: StabilityFloor::Stable,
-            patch: false,
-            numeric: Vec::new(),
-        },
-        parse_composer_qualifier,
-    );
-
-    (a_q.rank, a_q.patch, a_q.numeric).cmp(&(b_q.rank, b_q.patch, b_q.numeric))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{ComposerDependency, ComposerSection};
     use deps_core::test_util::recognised;
+    use std::cmp::Ordering;
 
     const REQUIREMENTS: &[&str] = &[
         "^1.2",
@@ -2183,16 +2167,15 @@ mod tests {
         ));
     }
 
-    /// impl-critic S2: an overflowing requirement segment must not panic (debug) or silently
-    /// wrap to a bogus bound (release) — `increment_last_segment`'s `checked_add` guard makes
-    /// this simply unsatisfiable.
+    /// A major of `u64::MAX` or beyond bounds the range like any other (#2710).
     #[test]
-    fn test_caret_overflowing_major_does_not_panic() {
-        let f = ComposerFormatter;
-        assert!(!f.version_satisfies_requirement(
-            &ConcreteVersion::new("18446744073709551615.0.0"),
-            &VersionReq::new("^18446744073709551615")
-        ));
+    fn test_caret_huge_major_bounds_the_range() {
+        assert_admits(&[
+            ("^18446744073709551615", "18446744073709551615.0.0", true),
+            ("^18446744073709551615", "18446744073709551616.0.0", false),
+            ("^18446744073709551616", "18446744073709551616.5", true),
+            ("^18446744073709551616", "1.0", false),
+        ]);
     }
 
     #[test]
@@ -3294,8 +3277,11 @@ mod tests {
         assert_eq!(increment_last_segment("abc"), None);
         assert_eq!(increment_last_segment(""), None);
         assert_eq!(increment_last_segment("1.abc"), None);
-        // An already-maximal last segment must not saturate to a wrong, collapsed value.
-        assert_eq!(increment_last_segment(&format!("1.{}", u64::MAX)), None);
+        // A segment past any machine width carries instead of saturating (#2710).
+        assert_eq!(
+            increment_last_segment("1.18446744073709551615"),
+            Some("1.18446744073709551616".to_string())
+        );
     }
 
     /// A trailing/bare comma with nothing meaningful on one side must not panic or leave
@@ -3858,7 +3844,7 @@ mod tests {
     }
 
     /// #424 S3: a separator-less suffix classifies identically to its hyphenated form — the
-    /// same qualifier parser (`split_composer_core_and_suffix`) backs both.
+    /// same qualifier parser (`split_core_and_suffix`) backs both.
     #[test]
     fn test_composer_version_stability_separatorless_suffix() {
         assert_eq!(
@@ -3901,7 +3887,7 @@ mod tests {
     /// Regression test for impl-critic S1: a `v`-prefixed literal on the plain
     /// comparison-operator branches (`>=`, `<=`, `>`, `<`, `=`, `!=`) must be stripped the
     /// same way the caret/tilde branches already do, not fall into
-    /// `split_composer_core_and_suffix`'s qualifier-suffix branch and compare as core `0`.
+    /// `split_core_and_suffix`'s qualifier-suffix branch and compare as core `0`.
     #[test]
     fn test_v_prefix_on_comparison_operators() {
         let f = ComposerFormatter;
@@ -5139,7 +5125,8 @@ mod tests {
             ("<2.0@beta", "2.0.0-alpha", true),
             (">=1.0 <2.0@beta", "2.0.0-alpha", true),
             ("<2.0@beta >=1.0", "2.0.0-alpha", true),
-            ("< 2.0@beta", "2.0.0-alpha", true),
+            // A spaced flag is dropped, so this is `<2.0` (#2716).
+            ("< 2.0@beta", "2.0.0-alpha", false),
             (">=2.0@beta", "2.0.0-alpha", false),
             (">=2.0@beta", "2.0.0-dev", false),
             (">=2.0@beta", "2.0.0-beta", true),
@@ -5165,7 +5152,7 @@ mod tests {
         ));
         for (requirement, latest, expected) in [
             ("<2.0@beta", "2.0.0-alpha", RequirementStatus::UpToDate),
-            ("< 2.0@beta", "2.0.0-alpha", RequirementStatus::UpToDate),
+            ("< 2.0@beta", "1.9.0", RequirementStatus::UpToDate),
             (">=2.0@beta", "2.0.0-alpha", RequirementStatus::Outdated),
         ] {
             assert_eq!(
@@ -5316,5 +5303,102 @@ mod tests {
                 "{requirement}"
             );
         }
+    }
+
+    #[test]
+    fn huge_components_are_not_read_as_zero_2710() {
+        assert_admits(&[
+            (">=18446744073709551616.0", "1.0", false),
+            (">18446744073709551616.0", "1.0", false),
+            ("<18446744073709551616.0", "1.0", true),
+            ("18446744073709551616.0", "0", false),
+            ("=18446744073709551616", "0.0.0", false),
+            ("~18446744073709551616.0", "18446744073709551616.5", true),
+            ("~18446744073709551616.0", "1.0", false),
+            ("18446744073709551616.*", "18446744073709551616.9", true),
+            ("1.0 - 18446744073709551616.0", "2.0", true),
+            (">=1.0", "18446744073709551616.0", true),
+            ("<1.0", "18446744073709551616.0", false),
+            (">=1.0.0-beta18446744073709551616", "1.0.0-beta1", false),
+        ]);
+    }
+
+    #[test]
+    fn comparators_compare_a_named_branch_by_name_only_2714() {
+        assert_admits(&[
+            ("<2.0", "dev-master", false),
+            ("<=2.0", "dev-master", false),
+            (">=0", "dev-master", false),
+            (">0", "dev-master", false),
+            ("0 - 1.0", "dev-master", false),
+            ("=1.0", "dev-master", false),
+            ("!=1.0", "dev-master", true),
+            ("!=dev-master", "dev-master", false),
+            ("!=dev-master", "dev-main", true),
+            ("=dev-master", "dev-master", true),
+            (">=dev-master", "dev-master", false),
+            ("<dev-master", "1.0", false),
+        ]);
+        assert!(composer_explicitly_excludes("dev-master", "!=dev-master"));
+        assert!(!composer_explicitly_excludes("dev-master", "<1.0 || >=2.0"));
+    }
+
+    #[test]
+    fn comparators_read_a_numeric_branch_at_the_top_of_its_series_2714() {
+        assert_admits(&[
+            (">1.2.0", "1.2.x-dev", true),
+            ("!=1.2.0", "1.2.x-dev", true),
+            ("<=1.2.3", "1.2.x-dev", false),
+            ("<1.3", "1.2.x-dev", true),
+            (">=1.3", "1.2.x-dev", false),
+            ("1.2.x-dev", "1.2.x-dev", true),
+            ("!=1.2.x-dev", "1.2.x-dev", false),
+            (">=1.2.x-dev", "1.2.99", false),
+        ]);
+    }
+
+    #[test]
+    fn tilde_and_caret_handle_numeric_branches_2715() {
+        assert_admits(&[
+            ("~2.0.x-dev", "2.0.x-dev", true),
+            ("~2.0.x-dev", "2.1.x-dev", false),
+            ("~2.x-dev", "2.x-dev", true),
+            ("^2.0.x-dev", "2.0.x-dev", true),
+            ("^2.0.x-dev", "2.1.0", true),
+            ("^2.0.x-dev", "2.0.0", false),
+            ("^0.0.x-dev", "0.0.x-dev", true),
+            ("^0.0.x-dev", "0.1.0", false),
+            ("~1.2.3-beta", "1.2.x-dev", true),
+            ("^1.2.3", "1.2.x-dev", true),
+            ("^1.2.3", "2.x-dev", false),
+        ]);
+    }
+
+    #[test]
+    fn rare_shapes_follow_composer_2716() {
+        assert_admits(&[
+            ("^1.2.3+b", "1.2.3-beta", false),
+            ("^1.2.3+b", "1.2.3", true),
+            ("~1.2.3+b", "1.2.3-beta", false),
+            ("~1.2.3+b", "1.2.3", true),
+            (">=1.2.3+b", "1.2.3-beta", true),
+            ("<=1.0.0-patch1@beta", "1.0.0-patch1", false),
+            ("<=1.0.0-patch1@beta", "1.0.0-patch1-beta", true),
+            ("<=1.0.0-patch1@beta", "1.0.0", true),
+            (">= 2.0@beta", "2.0.0-alpha", true),
+            (">= 2.0@beta", "2.0.0-dev", true),
+            ("<= 2.0@beta", "2.0.0", true),
+            (">= 1.0, < 2.0@beta", "2.0.0-alpha", false),
+            ("< 2.0@beta || >= 3.0", "2.0.0-alpha", false),
+        ]);
+        assert!(!is_same_release("1.0.0-beta1-dev", "1.0.0-beta1"));
+        assert!(is_same_release("1.0.0-beta1-dev", "1.0.0-b1.dev"));
+    }
+
+    #[test]
+    fn union_does_not_exclude_what_it_admits_2705() {
+        assert_admits(&[("!=1.5.0 || >=1.0.0", "1.5.0", true)]);
+        assert!(!composer_explicitly_excludes("1.5.0", "!=1.5.0 || >=1.0.0"));
+        assert!(composer_explicitly_excludes("1.5.0", "!=1.5.0 || >=2.0.0"));
     }
 }

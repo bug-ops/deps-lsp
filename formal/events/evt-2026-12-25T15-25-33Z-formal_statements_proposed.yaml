@@ -1,0 +1,10 @@
+event: formal_statements_proposed
+id: evt-2026-12-25T15-25-33Z-formal_statements_proposed
+created: "2026-12-25T15:25:33Z"
+package: Deps
+commit: ab6b1888802384519315240b31b2e21bc4254497
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-006, VORD-007, VORD-009, VORD-011]
+statement_files: [Deps/Spec/Composer.lean, Deps/Spec/Dart.lean, Deps/Spec/Go.lean, Deps/Spec/Pep440.lean]
+statements_sha256: "2f9e9062fd25753cb80c34ce19e0e6991e2662ed15ed98258c1ee45cde24c784"

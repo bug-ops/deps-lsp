@@ -768,7 +768,6 @@ jobs:
     continue-on-error: ${{ github.event_name != 'schedule' }}
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -892,12 +891,24 @@ jobs:
           exclude: ${{ steps.unpublished.outputs.exclude }}
           release-type: major
 
+  # A separate job: one that exceeds `timeout-minutes` ends as `cancelled`, which `failure()` misses.
+  semver-report-failure:
+    name: semver-report-failure
+    needs: [semver]
+    # `!cancelled()`, not `always()`: a run superseded under `concurrency` files nothing.
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (needs.semver.result == 'failure' || needs.semver.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: File or update tracking issue on scheduled failure
-        if: failure() && github.event_name == 'schedule'
         run: |
           title="semver: cargo-semver-checks failed in scheduled run"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          body="Scheduled semver-check run ${run_url} failed.
+          body="Scheduled semver-check run ${run_url} failed or timed out.
 
           This job is part of the weekly regression sweep (\`.github/workflows/ci.yml\`, job \`semver\`), advisory-only on PR/push again since #1048. It compares the workspace against \`main\` as it was seven days earlier at release type minor (major when the workspace major version changed in that window, which only checks that the baseline builds), so every reported break landed this week: match each one against the \`### Breaking\` section of CHANGELOG.md and add the missing entry, or fix the unintended break. A build failure in the log is a separate, infrastructure-level problem."
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "in:title \"${title}\"" --state open --json number --jq '.[0].number // empty')
@@ -1501,7 +1512,6 @@ jobs:
     continue-on-error: ${{ github.event_name != 'schedule' }}
     permissions:
       contents: read
-      issues: write
     strategy:
       fail-fast: false
       matrix:
@@ -1583,23 +1593,42 @@ jobs:
             cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=60
           fi
 
+  # See `semver-report-failure`.
+  fuzz-report-failure:
+    name: fuzz-report-failure
+    needs: [fuzz]
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (needs.fuzz.result == 'failure' || needs.fuzz.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
       - name: File or update tracking issue on scheduled failure
-        if: failure() && github.event_name == 'schedule'
         run: |
-          title="fuzz: ${TARGET} failed in scheduled run"
+          # `needs.fuzz.result` covers the whole matrix, so the failed legs are read from the run.
+          targets=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" --jq '.jobs[] | select((.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") and (.name | startswith("Fuzz (bounded) ("))) | .name | ltrimstr("Fuzz (bounded) (") | rtrimstr(")")')
+          if [ -z "$targets" ]; then
+            echo "::error::No failed fuzz leg found in this run"
+            exit 1
+          fi
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          body="Scheduled fuzz run ${run_url} failed for target \`${TARGET}\`.
+          while IFS= read -r target; do
+            title="fuzz: ${target} failed in scheduled run"
+            body="Scheduled fuzz run ${run_url} failed or timed out for target \`${target}\`.
 
           This target is part of the weekly regression sweep (\`.github/workflows/ci.yml\`, job \`fuzz\`). See the run log for the crash/build failure detail."
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "in:title \"${title}\"" --state open --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --label security --label testing-infra
-          fi
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "in:title \"${title}\"" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --label security --label testing-infra
+            fi
+          done <<< "$targets"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET: ${{ matrix.target }}
 
   release-check:
     name: Release Build Check

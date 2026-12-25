@@ -9,6 +9,11 @@ use crate::{
 };
 
 pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
+    // #2702: an unparsed version sorts below a parsed one.
+    (
+        "compare",
+        r#"{"ecosystem": "go", "a": "v15", "b": "v2.0.0"}"#,
+    ),
     (
         "compare",
         r#"{"ecosystem": "go", "a": "v1.0.0-rc.1", "b": "v1.0.0"}"#,

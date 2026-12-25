@@ -17,6 +17,7 @@ pub mod parser;
 pub mod registry;
 /// Domain types for Composer dependencies (parsed `composer.json` entries, Packagist versions).
 pub mod types;
+mod version;
 
 pub use ecosystem::ComposerEcosystem;
 pub use formatter::ComposerFormatter;

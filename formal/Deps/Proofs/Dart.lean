@@ -244,6 +244,85 @@ theorem split_drop (s : Str) (flag : Bool) :
             exact splitWhitespace_token (by simp [ne]) (fun x hx =>
               (List.mem_append.mp hx).elim (solid x) (solid' x)) brk'
 
+/-- Dropping the spaces after operators and separating clauses commute. -/
+theorem separate_drop (s : Str) (flag : Bool) (p q : Char)
+    (flagged : flag = (q == '<' || q == '>' || q == '=' || q == '^'))
+    (related : p = q ∨ (flag = true ∧ isSpace p = true)) :
+    separateFrom q (dropSpaceAfterOperator flag s) =
+      dropSpaceAfterOperator flag (separateFrom p s) := by
+  induction s generalizing flag p q with
+  | nil => rfl
+  | cons c cs ih =>
+    by_cases skip : (flag && isSpace c) = true
+    · have both : flag = true ∧ isSpace c = true := by simpa using skip
+      have no : startsClause p c = false := by
+        have h : (c == '<' || c == '>' || c == '^') = false := by
+          apply Bool.eq_false_iff.mpr
+          intro h
+          simp only [Bool.or_eq_true, beq_iff_eq] at h
+          rcases h with (rfl | rfl) | rfl <;> exact absurd both.2 (by decide)
+        simp [startsClause, h]
+      simp only [separateFrom, no, Bool.false_eq_true, ↓reduceIte, dropSpaceAfterOperator, skip]
+      have := ih true c q (both.1 ▸ flagged) (.inr ⟨rfl, both.2⟩)
+      simpa only [both.1] using this
+    · have same : startsClause p c = startsClause q c := by
+        rcases related with rfl | ⟨on, space⟩
+        · rfl
+        · have op : (q == '<' || q == '>' || q == '=' || q == '^') = true := flagged ▸ on
+          simp [startsClause, space, op]
+      have next := ih (c == '<' || c == '>' || c == '=' || c == '^') c c rfl (.inl rfl)
+      cases start : startsClause q c with
+      | false =>
+        simp only [dropSpaceAfterOperator, skip, Bool.false_eq_true, ↓reduceIte, separateFrom,
+          same, start, next]
+      | true =>
+        have off : flag = false := by
+          rw [flagged]
+          simp only [startsClause, Bool.and_eq_true, Bool.not_eq_true'] at start
+          exact start.2
+        have space : isSpace ' ' = true := by decide
+        have plain : (' ' == '<' || ' ' == '>' || ' ' == '=' || ' ' == '^') = false := by decide
+        simp only [dropSpaceAfterOperator, Bool.false_eq_true, ↓reduceIte, separateFrom,
+          same, start, off, Bool.false_and, plain, next]
+
+theorem split_normalize (r : Str) :
+    splitWhitespace (normalize r) = mergeTokens (splitWhitespace (separateClauses (trim r))) := by
+  rw [normalize, separateClauses, separate_drop (trim r) false ' ' ' ' (by decide) (.inl rfl),
+    split_drop]
+  rfl
+
+theorem separate_getLast (s : Str) (p : Char) : (separateFrom p s).getLast? = s.getLast? := by
+  induction s generalizing p with
+  | nil => rfl
+  | cons c cs ih =>
+    have tail : (c :: separateFrom c cs).getLast? = (c :: cs).getLast? := by
+      rw [List.getLast?_cons, List.getLast?_cons, ih]
+    unfold separateFrom
+    split
+    · rw [List.getLast?_cons_cons, tail]
+    · exact tail
+
+theorem separate_append (x y : Str) (p : Char) :
+    separateFrom p (x ++ y) = separateFrom p x ++ separateFrom (x.getLast?.getD p) y := by
+  induction x generalizing p with
+  | nil => rfl
+  | cons c cs ih =>
+    have last : (c :: cs).getLast?.getD p = cs.getLast?.getD c := by
+      rw [List.getLast?_cons, Option.getD_some]
+    rw [last]
+    simp only [List.cons_append, separateFrom, ih]
+    split <;> simp
+
+/-- A text without `<`, `>` or `^` is one clause. -/
+theorem separate_plain {s : Str} (h : ∀ c ∈ s, (c == '<' || c == '>' || c == '^') = false)
+    (p : Char) : separateFrom p s = s := by
+  induction s generalizing p with
+  | nil => rfl
+  | cons c cs ih =>
+    have no : startsClause p c = false := by simp [startsClause, h c (List.mem_cons_self ..)]
+    simp only [separateFrom, no, Bool.false_eq_true, ↓reduceIte,
+      ih (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+
 end Tokens
 
 section Clauses
@@ -365,19 +444,26 @@ theorem floor_iff (t b : Str) :
     and_assoc]
   rfl
 
+theorem tighter_iff (t b : Str) :
+    hasTighterMaximum t b = true ↔ DartTighterMaximum (splitWhitespace t) b := by
+  simp only [hasTighterMaximum, DartTighterMaximum, List.any_eq_true, List.mem_filter, bne_iff_ne,
+    ne_eq, beq_iff_eq, and_assoc]
+  rfl
+
 theorem excluded_iff (v a t : Str) :
     isExcludedPrerelease v a t = true ↔
-      IsDartPreReleaseOf v a ∧ ¬DartPreReleaseFloor (splitWhitespace t) a := by
+      IsDartPreReleaseOf v a ∧ ¬DartPreReleaseFloor (splitWhitespace t) a ∧
+        ¬DartTighterMaximum (splitWhitespace t) a := by
   have no : isPrerelease a = false ↔ (parse a).pre = none := by
     simp [isPrerelease]
   simp only [isExcludedPrerelease, IsDartPreReleaseOf, Bool.and_eq_true, Bool.not_eq_true',
-    isPrerelease_iff, sameCore_iff, no, ← floor_iff, Bool.not_eq_true, List.contains_eq_mem,
-    decide_eq_false_iff_not]
+    isPrerelease_iff, sameCore_iff, no, ← floor_iff, ← tighter_iff, Bool.not_eq_true,
+    List.contains_eq_mem, decide_eq_false_iff_not]
   constructor
-  · rintro ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
-    exact ⟨⟨h3, h1, h2, h4⟩, h5⟩
-  · rintro ⟨⟨h3, h1, h2, h4⟩, h5⟩
-    exact ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
+  · rintro ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h6⟩, h5⟩
+    exact ⟨⟨h3, h1, h2, h4⟩, h5, h6⟩
+  · rintro ⟨⟨h3, h1, h2, h4⟩, h5, h6⟩
+    exact ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h6⟩, h5⟩
 
 theorem matchSingle_iff (v t : Str) {c : Str} (shaped : Shaped c)
     (last : ∀ x, c.getLast? = some x → isSpace x = false) :
@@ -565,20 +651,22 @@ theorem drop_getLast (s : Str) (flag : Bool) {c : Char} (h : s.getLast? = some c
 
 /-- The clauses of an accepted text are shaped and end in no whitespace. -/
 theorem accepted_clauses {r : Str}
-    (ne : (splitWhitespace (trim r)).isEmpty = false)
-    (ok : comparatorTokens false (splitWhitespace (trim r)) = true) :
+    (ne : (splitWhitespace (separateClauses (trim r))).isEmpty = false)
+    (ok : comparatorTokens false (splitWhitespace (separateClauses (trim r))) = true) :
     Shaped (normalize r) ∧ (∀ x, (normalize r).getLast? = some x → isSpace x = false) ∧
       ∀ p ∈ splitWhitespace (normalize r), Shaped p := by
   have pieces : ∀ p ∈ splitWhitespace (normalize r), Shaped p := by
-    rw [normalize, split_drop]
+    rw [split_normalize]
     exact (merged_shaped _ false (fun t ht => (splitWhitespace_mem ht).1) ok).1
   have nonempty : trim r ≠ [] := by
     intro h
-    simp [h, splitWhitespace_nil] at ne
+    simp [h, separateClauses, separateFrom, splitWhitespace_nil] at ne
   obtain ⟨c, cs, hs⟩ := List.exists_cons_of_ne_nil nonempty
   have hc : isSpace c = false := trim_head (s := r) (by simp [hs])
   have start : ∃ tail, normalize r = c :: tail := by
-    simp [normalize, hs, dropSpaceAfterOperator]
+    have first : startsClause ' ' c = false := by
+      simp [startsClause, show isSpace ' ' = true by decide]
+    simp [normalize, hs, dropSpaceAfterOperator, separateClauses, separateFrom, first]
   obtain ⟨tail, ht⟩ := start
   refine ⟨?_, fun x hx => ?_, pieces⟩
   · obtain ⟨token, rest, eq, tne, solid, brk⟩ := first_token hc tail
@@ -589,11 +677,11 @@ theorem accepted_clauses {r : Str}
   · obtain ⟨y, hy⟩ : ∃ y, (trim r).getLast? = some y :=
       ⟨_, List.getLast?_eq_some_getLast nonempty⟩
     have hy' := trim_last hy
-    rw [normalize, drop_getLast _ _ hy hy'] at hx
+    rw [normalize, separateClauses, separate_getLast, drop_getLast _ _ hy hy'] at hx
     exact Option.some.inj hx ▸ hy'
 
 theorem matches_iff (v : Str) {t : Str} (shaped : Shaped t)
-    (pieces : ∀ p ∈ splitWhitespace t, Shaped p) :
+    (pieces : ∀ p ∈ splitWhitespace t, Shaped p) (single : isCaretCombined t = false) :
     matchesNormalized v t = true ↔
       ∀ clause ∈ dartClauses t, DartInClause v (dartClauses t) clause := by
   have other : (t.isEmpty || t == "any".toList || t == "*".toList) = false := by
@@ -601,7 +689,7 @@ theorem matches_iff (v : Str) {t : Str} (shaped : Shaped t)
     simp [ha, hs, show "any".toList = ['a', 'n', 'y'] from rfl,
       show "*".toList = ['*'] from rfl]
   unfold matchesNormalized dartClauses
-  simp only [other, Bool.false_eq_true, ↓reduceIte]
+  simp only [other, Bool.false_eq_true, ↓reduceIte, single, Bool.not_false, Bool.true_and]
   rw [List.all_eq_true]
   refine forall_congr' fun p => imp_congr_right fun hp => ?_
   have solid := (splitWhitespace_mem hp).2
@@ -613,13 +701,35 @@ theorem dartDenotation : Deps.Spec.dartDenotation := by
   intro r ⟨recognised, bounded⟩ v
   simp only [Dart.recognised, Bool.and_eq_true] at recognised
   obtain ⟨⟨_, placeholder⟩, text⟩ := recognised
-  refine ⟨?_, by simp [compiledMatches, compiles, satisfies, bounded, placeholder]⟩
-  simp only [satisfies, bounded, Bool.true_and]
   simp only [recognisedText, Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true,
     Bool.not_eq_true', show "any".toList = ['a', 'n', 'y'] from rfl] at text
+  obtain ⟨single, text⟩ := text
+  have resolved : hasPlaceholder r = false := by simpa using placeholder
+  refine ⟨?_, by
+    simp [compiledMatches, compiles, isUnresolved, satisfies, bounded, resolved, single]⟩
+  simp only [satisfies, bounded, Bool.true_and]
+  have whole : separateClauses (trim r) = ['a', 'n', 'y'] → trim r = ['a', 'n', 'y'] := by
+    intro h
+    have last := congrArg List.length h
+    have grows : ∀ (s : Str) (p : Char), separateFrom p s = s ∨
+        ' ' ∈ separateFrom p s := by
+      intro s
+      induction s with
+      | nil => exact fun _ => .inl rfl
+      | cons c cs ih =>
+        intro p
+        unfold separateFrom
+        split
+        · exact .inr (List.mem_cons_self ..)
+        · exact (ih c).imp (congrArg (c :: ·)) (List.mem_cons_of_mem _)
+    rcases grows (trim r) ' ' with same | space
+    · rw [← same]; exact h
+    · rw [show separateFrom ' ' (trim r) = _ from h] at space
+      exact absurd space (by decide)
   rcases text with any | ⟨ne, ok⟩
-  · have : normalize r = ['a', 'n', 'y'] := by rw [normalize, any]; rfl
-    simp only [any, true_or, iff_true, this]
+  · have trimmed := whole any
+    have : normalize r = ['a', 'n', 'y'] := by rw [normalize, trimmed]; decide
+    simp only [trimmed, true_or, iff_true, this]
     simp [matchesNormalized, show "any".toList = ['a', 'n', 'y'] from rfl]
   · have notAny : trim r ≠ ['a', 'n', 'y'] := by
       intro h
@@ -627,7 +737,28 @@ theorem dartDenotation : Deps.Spec.dartDenotation := by
       exact absurd ok (by decide)
     obtain ⟨shaped, _, pieces⟩ := accepted_clauses ne ok
     simp only [notAny, false_or]
-    exact matches_iff v shaped pieces
+    exact matches_iff v shaped pieces single
+
+theorem dartCaretCombined : Deps.Spec.dartCaretCombined := by
+  intro r v caret two
+  have combined : isCaretCombined (normalize r) = true := by
+    simp only [isCaretCombined, Bool.and_eq_true, List.contains_eq_mem, decide_eq_true_eq]
+    exact ⟨caret, two⟩
+  have other : ((normalize r).isEmpty || normalize r == "any".toList ||
+      normalize r == "*".toList) = false := by
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, ne_eq,
+      show "any".toList = ['a', 'n', 'y'] from rfl, show "*".toList = ['*'] from rfl]
+    refine ⟨⟨?_, fun h => ?_⟩, fun h => ?_⟩
+    · cases h : normalize r with
+      | nil => rw [h] at caret; simp at caret
+      | cons c cs => rfl
+    · rw [h] at caret; exact absurd caret (by decide)
+    · rw [h] at caret; exact absurd caret (by decide)
+  refine ⟨?_, ?_, ?_⟩
+  · simp [Dart.recognised, recognisedText, combined]
+  · simp only [satisfies, matchesNormalized, other, Bool.false_eq_true, ↓reduceIte, combined,
+      Bool.not_true, Bool.false_and, Bool.and_false]
+  · simp [compiledMatches, compiles, isUnresolved, combined]
 
 section Documented
 
@@ -640,8 +771,17 @@ theorem operand_facts {a : Str} (h : IsDartOperand a) :
   | nil => simp at first
   | cons d tail => exact ⟨d, tail, rfl, by simpa using first⟩
 
-theorem normalize_solid {s : Str} (h : Solid s) : normalize s = s := by
-  rw [normalize, trim_of_no_space h, drop_solid h]
+theorem operand_separate {a : Str} (all : ∀ c ∈ a, operandChar c = true) (p : Char) :
+    separateFrom p a = a := by
+  refine separate_plain (fun c hc => ?_) p
+  have h := (operandChar_plain (all c hc)).2
+  simp only [isOperatorChar, Bool.or_eq_false_iff] at h
+  obtain ⟨⟨⟨⟨⟨lt, gt⟩, _⟩, _⟩, caret⟩, _⟩ := h
+  simp [lt, gt, caret]
+
+theorem normalize_solid {s : Str} (h : Solid s) (one : separateClauses s = s) :
+    normalize s = s := by
+  rw [normalize, trim_of_no_space h, drop_solid h, one]
 
 /-- A requirement that normalizes to one clause means that clause. -/
 theorem means_normalized {v r s : Str} (same : normalize r = s) (solid : Solid s)
@@ -658,26 +798,32 @@ theorem means_normalized {v r s : Str} (same : normalize r = s) (solid : Solid s
   have tokens : splitWhitespace s = [s] := by
     have h := splitWhitespace_token (rest := []) ne solid (by simp [AtBreak])
     rwa [List.append_nil, splitWhitespace_nil] at h
+  have single : isCaretCombined s = false := by
+    simp [isCaretCombined, tokens]
   have last : ∀ x, s.getLast? = some x → isSpace x = false :=
     fun x hx => solid x (List.mem_of_getLast? hx)
   simp only [satisfies, bounded, Bool.true_and, same, matchesNormalized, other,
-    Bool.false_eq_true, ↓reduceIte, tokens, List.all_cons, List.all_nil, Bool.and_true,
-    matchSingle_iff v s shaped last, h]
+    Bool.false_eq_true, ↓reduceIte, single, Bool.not_false, tokens, List.all_cons, List.all_nil,
+    Bool.and_true, matchSingle_iff v s shaped last, h]
 
 /-- A one-clause requirement means its clause. -/
-theorem means_clause {v r : Str} (solid : Solid r) (shaped : Shaped r) {meaning : Prop}
-    (h : DartInClause v [r] r ↔ meaning) : DartMeans v r meaning :=
-  means_normalized (normalize_solid solid) solid shaped h
+theorem means_clause {v r : Str} (solid : Solid r) (one : separateClauses r = r)
+    (shaped : Shaped r) {meaning : Prop} (h : DartInClause v [r] r ↔ meaning) :
+    DartMeans v r meaning :=
+  means_normalized (normalize_solid solid one) solid shaped h
 
 theorem solid_cons {c : Char} {s : Str} (hc : isSpace c = false) (h : Solid s) :
     Solid (c :: s) := fun x hx =>
   (List.mem_cons.mp hx).elim (fun e => e ▸ hc) (h x)
 
-theorem range_means {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) :
-    DartMeans v (['>', '='] ++ a ++ [' ', '<'] ++ b)
-      (compareVersions v a ≠ .lt ∧ compareVersions v b = .lt ∧
-        ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b)) := by
-  intro ⟨_, bounded⟩
+/-- `>=a <b`, spaced or not, normalizes to the spaced text, which means the range. -/
+theorem range_normalized {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) :
+    normalize (['>', '='] ++ a ++ [' ', '<'] ++ b) =
+        (['>', '='] ++ a) ++ ' ' :: '<' :: b ∧
+      normalize (['>', '='] ++ a ++ ['<'] ++ b) = (['>', '='] ++ a) ++ ' ' :: '<' :: b ∧
+      (matchesNormalized v ((['>', '='] ++ a) ++ ' ' :: '<' :: b) = true ↔
+        compareVersions v a ≠ .lt ∧ compareVersions v b = .lt ∧
+          ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b)) := by
   obtain ⟨da, sa, ca⟩ := operand_facts ha
   obtain ⟨db, sb, cb⟩ := operand_facts hb
   have nea : a ≠ [] := by obtain ⟨d, t, rfl, _⟩ := da; simp
@@ -685,32 +831,48 @@ theorem range_means {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) 
   have lower : Solid (['>', '='] ++ a) := solid_cons (by decide) (solid_cons (by decide) sa)
   have upper : Solid ('<' :: b) := solid_cons (by decide) sb
   have lowerEnd : endsOperator (['>', '='] ++ a) = false := endsOperator_operand nea ca _
-  have text : ['>', '='] ++ a ++ [' ', '<'] ++ b = (['>', '='] ++ a) ++ ' ' :: '<' :: b := by
-    simp
   have lowerLast : ∀ x, (['>', '='] ++ a).getLast? = some x → isSpace x = false :=
     fun x hx => lower x (List.mem_of_getLast? hx)
   have upperLast : ∀ x, ('<' :: b).getLast? = some x → isSpace x = false :=
     fun x hx => upper x (List.mem_of_getLast? hx)
-  have whole : trim ((['>', '='] ++ a) ++ ' ' :: '<' :: b) =
-      (['>', '='] ++ a) ++ ' ' :: '<' :: b := by
+  have space : isSpace ' ' = true := by decide
+  have bEnd : ∀ (x : Char) (pre : Str), (pre ++ '<' :: b).getLast? = some x → isSpace x = false := by
+    intro x pre hx
+    refine upperLast x ?_
+    rw [List.getLast?_append] at hx
+    simpa [List.getLast?_cons] using hx
+  have trimmed : ∀ mid : Str,
+      trim ((['>', '='] ++ a) ++ (mid ++ '<' :: b)) = (['>', '='] ++ a) ++ (mid ++ '<' :: b) := by
+    intro mid
     refine trim_eq_self (fun x hx => ?_) (fun x hx => ?_)
     · simp only [List.cons_append, List.head?_cons, Option.some.injEq] at hx
       subst hx
       decide
-    · refine upperLast x ?_
-      rw [List.getLast?_append, List.getLast?_cons_cons] at hx
-      simpa [List.getLast?_cons] using hx
-  have same : normalize ((['>', '='] ++ a) ++ ' ' :: '<' :: b) =
-      (['>', '='] ++ a) ++ ' ' :: '<' :: b := by
-    rw [normalize, whole, drop_token (by simp) lower, lowerEnd]
-    have space : isSpace ' ' = true := by decide
-    have keep : dropSpaceAfterOperator false (' ' :: '<' :: b) =
-        ' ' :: dropSpaceAfterOperator false ('<' :: b) := by
-      simp [dropSpaceAfterOperator]
-    rw [keep, drop_solid upper]
+    · rw [← List.append_assoc] at hx
+      exact bEnd x _ hx
+  have head : separateFrom ' ' (['>', '='] ++ a) = ['>', '='] ++ a := by
+    have first : startsClause ' ' '>' = false := by decide
+    have second : startsClause '>' '=' = false := by decide
+    simp only [List.cons_append, List.nil_append, separateFrom, first, second, Bool.false_eq_true,
+      ↓reduceIte, operand_separate ca]
+  have tail : separateFrom ' ' ('<' :: b) = '<' :: b := by
+    have first : startsClause ' ' '<' = false := by decide
+    simp only [separateFrom, first, Bool.false_eq_true, ↓reduceIte, operand_separate cb]
+  have keep : dropSpaceAfterOperator false ('<' :: b) = '<' :: b := drop_solid upper false
+  obtain ⟨last, hlast⟩ : ∃ y, (['>', '='] ++ a).getLast? = some y :=
+    ⟨_, List.getLast?_eq_some_getLast (by simp)⟩
+  have lastPlain : isSpace last = false ∧
+      (last == '<' || last == '>' || last == '=' || last == '^') = false := by
+    refine ⟨lowerLast _ hlast, ?_⟩
+    have m : last ∈ a := by
+      rw [List.getLast?_append, List.getLast?_eq_some_getLast nea] at hlast
+      exact Option.some.inj hlast ▸ List.getLast_mem nea
+    have h := (operandChar_plain (ca _ m)).2
+    simp only [isOperatorChar, Bool.or_eq_false_iff] at h
+    obtain ⟨⟨⟨⟨⟨lt, gt⟩, eq⟩, _⟩, caret⟩, _⟩ := h
+    simp [lt, gt, eq, caret]
   have tokens : splitWhitespace ((['>', '='] ++ a) ++ ' ' :: '<' :: b) =
       [['>', '='] ++ a, '<' :: b] := by
-    have space : isSpace ' ' = true := by decide
     rw [splitWhitespace_token (by simp) lower (by simp [AtBreak, space]),
       splitWhitespace_space space]
     have h := splitWhitespace_token (token := '<' :: b) (rest := []) (by simp) upper
@@ -721,33 +883,82 @@ theorem range_means {v a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b) 
       (((['>', '='] ++ a) ++ ' ' :: '<' :: b) == "any".toList) = false ∧
       (((['>', '='] ++ a) ++ ' ' :: '<' :: b) == "*".toList) = false := by
     simp [show "any".toList = ['a', 'n', 'y'] from rfl, show "*".toList = ['*'] from rfl]
+  have single : isCaretCombined ((['>', '='] ++ a) ++ ' ' :: '<' :: b) = false := by
+    have none : '^' ∉ (['>', '='] ++ a) ++ ' ' :: '<' :: b := by
+      intro m
+      have plain : ∀ s : Str, (∀ c ∈ s, operandChar c = true) → '^' ∉ s :=
+        fun s all m => absurd (all _ m) (by decide)
+      simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at m
+      rcases m with ((h | h) | h) | h | h | h
+      · exact absurd h (by decide)
+      · exact absurd h (by decide)
+      · exact plain a ca h
+      · exact absurd h (by decide)
+      · exact absurd h (by decide)
+      · exact plain b cb h
+    simp only [isCaretCombined, List.contains_eq_mem, none, decide_false, Bool.false_and]
   have first : Shaped (['>', '='] ++ a) := da
   have second : Shaped ('<' :: b) := (shaped_compare db).1
   have floor : DartPreReleaseFloor [['>', '='] ++ a, '<' :: b] b ↔ DartPreReleaseAt a b := by
     obtain ⟨d, t, rfl, hd⟩ := da
     have h1 : d ≠ '>' := digit_ne hd (by decide)
     have h2 : d ≠ '=' := digit_ne hd (by decide)
-    have h3 : d ≠ '^' := digit_ne hd (by decide)
-    simp [DartPreReleaseFloor, h1, h2, h3]
+    simp [DartPreReleaseFloor, h1, h2]
+  have tight : ¬DartTighterMaximum [['>', '='] ++ a, '<' :: b] b := by
+    obtain ⟨d, t, rfl, hd⟩ := db
+    have h1 : d ≠ '<' := digit_ne hd (by decide)
+    have h2 : d ≠ '=' := digit_ne hd (by decide)
+    simp [DartTighterMaximum, h1, h2, total_dart.refl]
   have below : DartInClause v [['>', '='] ++ a, '<' :: b] ('<' :: b) ↔
       compareVersions v b = .lt ∧ ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b) := by
     rw [← floor]
     obtain ⟨d, t, rfl, hd⟩ := db
     have : d ≠ '=' := digit_ne hd (by decide)
-    simp [DartInClause, this]
+    simp only [List.cons_append, List.nil_append] at tight ⊢
+    have loose := iff_false_intro tight
+    simp [DartInClause, this, loose]
   have lowerIn : DartInClause v [['>', '='] ++ a, '<' :: b] (['>', '='] ++ a) ↔
       compareVersions v a ≠ .lt := by
     simp [DartInClause]
-  rw [text]
-  simp only [satisfies, ← text, bounded, Bool.true_and]
-  rw [text, same]
-  simp only [matchesNormalized, other.1, other.2.1, other.2.2, Bool.or_self, Bool.false_eq_true,
-    ↓reduceIte, tokens, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true,
-    matchSingle_iff v _ first lowerLast, matchSingle_iff v _ second upperLast, below, lowerIn]
+  refine ⟨?_, ?_, ?_⟩
+  · have text : ['>', '='] ++ a ++ [' ', '<'] ++ b =
+        (['>', '='] ++ a) ++ ([' '] ++ '<' :: b) := by simp
+    have between : dropSpaceAfterOperator false (' ' :: '<' :: b) = ' ' :: '<' :: b := by
+      have step : dropSpaceAfterOperator false (' ' :: '<' :: b) =
+          ' ' :: dropSpaceAfterOperator false ('<' :: b) := by
+        simp [dropSpaceAfterOperator]
+      rw [step, keep]
+    have gap : separateFrom last (' ' :: '<' :: b) = ' ' :: '<' :: b := by
+      have one : startsClause last ' ' = false := by simp [startsClause]
+      have two : startsClause ' ' '<' = false := by decide
+      simp only [separateFrom, one, two, Bool.false_eq_true, ↓reduceIte, operand_separate cb]
+    rw [normalize, text, trimmed, drop_token (by simp) lower, lowerEnd,
+      show [' '] ++ '<' :: b = ' ' :: '<' :: b from rfl, between, separateClauses,
+      separate_append, head, hlast, Option.getD_some, gap]
+  · have text : ['>', '='] ++ a ++ ['<'] ++ b = (['>', '='] ++ a) ++ ([] ++ '<' :: b) := by simp
+    have gap : separateFrom last ('<' :: b) = ' ' :: '<' :: b := by
+      have one : startsClause last '<' = true := by
+        simp only [startsClause, lastPlain.1, lastPlain.2, Bool.not_false, Bool.and_true]
+        decide
+      simp only [separateFrom, one, ↓reduceIte, operand_separate cb]
+    rw [normalize, text, trimmed, drop_token (by simp) lower, lowerEnd, List.nil_append, keep,
+      separateClauses, separate_append, head, hlast, Option.getD_some, gap]
+  · simp only [matchesNormalized, other.1, other.2.1, other.2.2, Bool.or_self, Bool.false_eq_true,
+      ↓reduceIte, single, Bool.not_false, Bool.true_and, tokens, List.all_cons, List.all_nil,
+      Bool.and_true, Bool.and_eq_true, matchSingle_iff v _ first lowerLast,
+      matchSingle_iff v _ second upperLast, below, lowerIn]
+
+theorem range_means {v r a b : Str} (ha : IsDartOperand a) (hb : IsDartOperand b)
+    (same : normalize r = (['>', '='] ++ a) ++ ' ' :: '<' :: b) :
+    DartMeans v r (compareVersions v a ≠ .lt ∧ compareVersions v b = .lt ∧
+      ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b)) := by
+  intro ⟨_, bounded⟩
+  simp only [satisfies, bounded, Bool.true_and, same]
+  exact (range_normalized ha hb).2.2
 
 theorem documentedComparators : dartDocumentedComparators := by
   intro v a b ha hb
-  obtain ⟨da, sa, _⟩ := operand_facts ha
+  obtain ⟨da, sa, ca⟩ := operand_facts ha
   have h1 : isSpace '>' = false := by decide
   have h2 : isSpace '<' = false := by decide
   have h3 : isSpace '=' = false := by decide
@@ -757,21 +968,38 @@ theorem documentedComparators : dartDocumentedComparators := by
   have notGreater : d ≠ '>' := digit_ne hd (by decide)
   have notLess : d ≠ '<' := digit_ne hd (by decide)
   have digits : StartsDigit a := ⟨d, tail, eq, hd⟩
+  have g : startsClause ' ' '>' = false := by decide
+  have l : startsClause ' ' '<' = false := by decide
+  have ge : startsClause '>' '=' = false := by decide
+  have le : startsClause '<' '=' = false := by decide
+  have plain := operand_separate ca
   have less : DartMeans v (['<'] ++ a) (compareVersions v a = .lt ∧ ¬IsDartPreReleaseOf v a) := by
-    refine means_clause (solid_cons h2 sa) (shaped_compare digits).1 ?_
+    refine means_clause (solid_cons h2 sa) (by simp [separateClauses, separateFrom, l, plain])
+      (shaped_compare digits).1 ?_
     have floor : ¬DartPreReleaseFloor ['<' :: a] a := by simp [DartPreReleaseFloor]
-    rw [eq] at floor ⊢
-    simp [DartInClause, notEq, floor]
-  refine ⟨means_clause sa (shaped_of_digit digits)
+    have tight : ¬DartTighterMaximum ['<' :: a] a := by
+      have self : compareVersions a a = .eq := total_dart.refl a
+      have bare : a.dropWhile (fun c => c == '<' || c == '=') = a := by
+        rw [eq]
+        exact List.dropWhile_cons_of_neg (by simp [notLess, notEq])
+      simp [DartTighterMaximum, bare, self]
+    rw [eq] at floor tight ⊢
+    simp [DartInClause, notEq, floor, tight]
+  have spaced := range_normalized (v := v) ha hb
+  refine ⟨means_clause sa (plain _) (shaped_of_digit digits)
       (by simp [eq, DartInClause, notCaret, notGreater, notLess]),
-    means_clause (solid_cons h1 sa) (shaped_compare digits).2.1 (by simp [eq, DartInClause, notEq]),
-    means_clause (solid_cons h1 (solid_cons h3 sa)) digits (by simp [DartInClause]),
-    means_clause (solid_cons h2 (solid_cons h3 sa)) digits (by simp [DartInClause]),
-    ?_, less, range_means ha hb⟩
+    means_clause (solid_cons h1 sa) (by simp [separateClauses, separateFrom, g, plain])
+      (shaped_compare digits).2.1 (by simp [eq, DartInClause, notEq]),
+    means_clause (solid_cons h1 (solid_cons h3 sa))
+      (by simp [separateClauses, separateFrom, g, ge, plain]) digits (by simp [DartInClause]),
+    means_clause (solid_cons h2 (solid_cons h3 sa))
+      (by simp [separateClauses, separateFrom, l, le, plain]) digits (by simp [DartInClause]),
+    ?_, less, range_means ha hb spaced.1, range_means ha hb spaced.2.1⟩
   · intro ⟨_, bounded⟩
     have : satisfies v ['a', 'n', 'y'] = true := by
       simp only [satisfies, bounded, Bool.true_and]
-      rfl
+      have same : normalize ['a', 'n', 'y'] = ['a', 'n', 'y'] := by decide
+      simp [same, matchesNormalized, show "any".toList = ['a', 'n', 'y'] from rfl]
     simp [this]
 
 theorem numeric_solid {s : Str} (h : isNumeric s = true) :
@@ -816,7 +1044,8 @@ theorem documentedCaret : dartDocumentedCaret := by
     obtain ⟨d, tail, eq⟩ := List.exists_cons_of_ne_nil ne
     exact ⟨d, tail ++ '.' :: b ++ '.' :: c, by simp [floor, eq], digits d (by simp [eq])⟩
   have solid : Solid ('^' :: floor) := solid_cons (by decide) solidFloor
-  have spaced : normalize ('^' :: ' ' :: floor) = '^' :: floor := by
+  have spaced : separateClauses ('^' :: floor) = '^' :: floor ∧
+      normalize ('^' :: ' ' :: floor) = '^' :: floor := by
     have ne : floor ≠ [] := by obtain ⟨d, t, e, _⟩ := digits; simp [e]
     have whole : trim ('^' :: ' ' :: floor) = '^' :: ' ' :: floor := by
       refine trim_eq_self (fun z hz => ?_) (fun z hz => ?_)
@@ -833,7 +1062,26 @@ theorem documentedCaret : dartDocumentedCaret := by
     have keep : dropSpaceAfterOperator false ('^' :: ' ' :: floor) =
         '^' :: dropSpaceAfterOperator true (' ' :: floor) := by
       simp [dropSpaceAfterOperator]
-    rw [normalize, whole, keep, drop, drop_solid solidFloor]
+    have first : startsClause ' ' '^' = false := by decide
+    have rest : separateFrom '^' floor = floor := by
+      refine separate_plain (fun z hz => ?_) _
+      simp only [floor, List.mem_append, List.mem_cons] at hz
+      have digit : ∀ s : Str, isNumeric s = true → z ∈ s →
+          (z == '<' || z == '>' || z == '^') = false := fun s hs m => by
+        have d := (numeric_mem hs).2 z m
+        simp [digit_ne d (show ('<' : Char).isDigit = false by decide),
+          digit_ne d (show ('>' : Char).isDigit = false by decide),
+          digit_ne d (show ('^' : Char).isDigit = false by decide)]
+      rcases hz with (h | h | h) | h | h
+      · exact digit a ha h
+      · subst h; decide
+      · exact digit b hb h
+      · subst h; decide
+      · exact digit c hc h
+    have one : separateClauses ('^' :: floor) = '^' :: floor := by
+      simp only [separateClauses, separateFrom, first, Bool.false_eq_true, ↓reduceIte, rest]
+    refine ⟨one, ?_⟩
+    rw [normalize, whole, keep, drop, drop_solid solidFloor, one]
   obtain ⟨tail, hv⟩ := caretParts_two (rest := rest) hx hy sx sy
   obtain ⟨tail', hf⟩ := caretParts_two (rest := c) ha hb sa sb
   intro meaning
@@ -841,7 +1089,7 @@ theorem documentedCaret : dartDocumentedCaret := by
     change _ ∧ DartSameSeries (caretParts v) (caretParts floor) ↔ _
     rw [show caretParts v = _ from hv, show caretParts floor = _ from hf]
     simp [meaning, DartSameSeries]
-  exact ⟨means_clause solid digits clause, means_normalized spaced solid digits clause⟩
+  exact ⟨means_clause solid spaced.1 digits clause, means_normalized spaced.2 solid digits clause⟩
 
 end Documented
 

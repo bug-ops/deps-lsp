@@ -21,6 +21,19 @@ def pep440Public (v : Version) : Version :=
 def Pep440SameRelease (a b : Version) : Prop :=
   cmpRelease a.release b.release = .eq
 
+/-- `x` is a pre-release of `bound`, which is final: of its release when `bound` has no post
+segment, and of that post-release when it has one. -/
+def Pep440PreReleaseOf (bound x : Version) : Prop :=
+  x.epoch = bound.epoch ∧ Pep440SameRelease bound x ∧
+    ((bound.post = none ∧ anyPrerelease x = true) ∨
+      (bound.post ≠ none ∧ x.post = bound.post ∧ x.pre = none ∧ x.dev ≠ none))
+
+/-- `x` is a post-release of `bound`, which is not itself a post-release or development
+release. -/
+def Pep440PostReleaseOf (bound x : Version) : Prop :=
+  x.post ≠ none ∧ x.epoch = bound.epoch ∧ Pep440SameRelease bound x ∧ x.pre = bound.pre ∧
+    bound.post = none ∧ bound.dev = none
+
 /-- VORD-011: the order of parsed PEP 440 versions is a total preorder. -/
 def pep440TotalPreorder : Prop :=
   IsTotalPreorder cmpVersion
@@ -84,7 +97,8 @@ def Pep440InSeries (series release : List Nat) : Prop :=
   Pep440Agree series (release ++ List.replicate series.length 0)
 
 /-- The set one specifier denotes: as `pep440_rs` reads it, except that `==V.*` and `!=V.*` pad a
-shorter candidate with zeros. -/
+shorter candidate with zeros, and `<V` and `>V` compare the public candidate and leave out only
+the pre-releases and post-releases of `V` itself. -/
 def Pep440InSpecifier (x : Version) (spec : Specifier) : Prop :=
   let bound := spec.version
   let candidate := if bound.localLabel = [] then pep440Public x else x
@@ -100,10 +114,13 @@ def Pep440InSpecifier (x : Version) (spec : Specifier) : Prop :=
   | .greaterThanEqual => order ≠ .lt
   | .lessThanEqual => order ≠ .gt
   | .greaterThan =>
-    order = .gt ∧ (bound.epoch < x.epoch ∨
-      ¬(Pep440SameRelease bound x ∧
-        ((bound.post = none ∧ x.post ≠ none) ∨ candidate.localLabel ≠ [])))
-  | .lessThan => order = .lt ∧ ¬(Pep440SameRelease bound x ∧ anyPrerelease x = true)
+    cmpVersion (pep440Public x) bound = .gt ∧
+      ¬(x.post ≠ none ∧
+        cmpVersion { pep440Public x with post := none, dev := none } bound = .eq)
+  | .lessThan =>
+    cmpVersion (pep440Public x) bound = .lt ∧
+      (anyPrerelease bound = false →
+        cmpVersion (pep440Public x) { bound with dev := some 0 } = .lt)
 
 /-- A union of specifier sets: every specifier of one branch holds. -/
 def Pep440InRequirement (x : Version) (requirement : Requirement) : Prop :=
@@ -160,33 +177,25 @@ def Pep440Within (v requirement : Str) (x : Version) (lower upper : List Nat) : 
     (cmpVersion (pep440Public x) (releaseOnly 0 lower) ≠ .lt ∧ Pep440Below x upper)
 
 /-- VORD-011, the operators of PEP 440 and a bare Poetry version. Stated on the text, without the
-model's requirement parser. The premises leave out where `pep440_rs` differs from the text of the
-specification: `<V` for a pre-release of the same
-release numbers when `V` is a pre-release or of a higher epoch; `>V` for a post-release of the
-same release when `V` is a pre-release without a post segment. Pre-releases are not excluded
+model's requirement parser. The one premise leaves out, for a `>V` whose development number is
+`2^64 - 1` (which `pep440_rs` orders as no development release), the post-releases of its
+release. Pre-releases are not excluded
 implicitly. -/
 def pep440DocumentedOperators : Prop :=
   ∀ (v a b : Str) (x va vb : Version), parseVersion v = some x → Pep440Operand a va →
       Pep440Operand b vb →
     let order := cmpVersion (pep440Public x)
     let below (bound : Version) : Prop :=
-      order bound = .lt ∧
-        (anyPrerelease bound = false →
-          ¬(anyPrerelease x = true ∧ Pep440SameRelease bound x ∧ x.epoch = bound.epoch))
-    let belowCovered (bound : Version) : Prop :=
-      ¬(anyPrerelease x = true ∧ Pep440SameRelease bound x ∧
-        (anyPrerelease bound = true ∨ x.epoch < bound.epoch))
+      order bound = .lt ∧ (anyPrerelease bound = false → ¬Pep440PreReleaseOf bound x)
     Pep440Means v a (order va = .eq) ∧
     Pep440Means v (['=', '='] ++ a) (order va = .eq) ∧
     Pep440Means v (['!', '='] ++ a) (order va ≠ .eq) ∧
     Pep440Means v (['>', '='] ++ a) (order va ≠ .lt) ∧
     Pep440Means v (['<', '='] ++ a) (order va ≠ .gt) ∧
-    (belowCovered va → Pep440Means v ('<' :: a) (below va)) ∧
-    (¬(anyPrerelease va = true ∧ va.post = none ∧ x.post ≠ none ∧ Pep440SameRelease va x ∧
+    Pep440Means v ('<' :: a) (below va) ∧
+    (¬(va.dev = some 18446744073709551615 ∧ x.post ≠ none ∧ Pep440SameRelease va x ∧
           x.epoch = va.epoch) →
-      Pep440Means v ('>' :: a)
-        (order va = .gt ∧
-          ¬(va.post = none ∧ x.post ≠ none ∧ Pep440SameRelease va x ∧ x.epoch = va.epoch))) ∧
+      Pep440Means v ('>' :: a) (order va = .gt ∧ ¬Pep440PostReleaseOf va x)) ∧
     Pep440Means v (['~', '='] ++ a)
       (order va ≠ .lt ∧ x.epoch = va.epoch ∧
         (x.release ++ List.replicate va.release.length 0).take (va.release.length - 1) =
@@ -196,8 +205,7 @@ def pep440DocumentedOperators : Prop :=
         va.release <+: x.release ++ List.replicate va.release.length 0
       Pep440Means v (['=', '='] ++ a ++ ['.', '*']) prefixed ∧
       Pep440Means v (['!', '='] ++ a ++ ['.', '*']) (¬prefixed)) ∧
-    (belowCovered vb →
-      Pep440Means v (['>', '='] ++ a ++ [',', ' ', '<'] ++ b) (order va ≠ .lt ∧ below vb)) ∧
+    Pep440Means v (['>', '='] ++ a ++ [',', ' ', '<'] ++ b) (order va ≠ .lt ∧ below vb) ∧
     Pep440Means v (['=', '='] ++ a ++ [' ', '|', '|', ' ', '=', '='] ++ b)
       (order va = .eq ∨ order vb = .eq)
 

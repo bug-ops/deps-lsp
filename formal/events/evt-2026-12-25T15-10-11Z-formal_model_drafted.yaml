@@ -1,0 +1,11 @@
+event: formal_model_drafted
+id: evt-2026-12-25T15-10-11Z-formal_model_drafted
+created: "2026-12-25T15:10:11Z"
+package: Deps
+commit: ab6b1888802384519315240b31b2e21bc4254497
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-006, VORD-007, VORD-008, VORD-009, VORD-010, VORD-011]
+model_files: "Deps/Model/Composer.lean,Deps/Model/Dart.lean,Deps/Model/Go.lean,Deps/Model/Heuristic.lean,Deps/Model/Pep440.lean"
+oracle_ops: [compare, try_compare, requirement, explicitly_excluded, latest_satisfying]
+statements_sha256: "14a6a0ef297f4cd2c5ceb9ad5a2553a760bc589c5aadd9c9988c2e41bfaae804"

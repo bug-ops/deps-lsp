@@ -130,27 +130,73 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 
 /// Checks if a version satisfies a Dart version constraint.
 ///
-/// Supports: ^, >=, >, <=, <, exact, any, and whitespace-separated AND constraints.
+/// Supports: ^, >=, >, <=, <, exact, any, and AND constraints, with or without whitespace between
+/// the clauses.
 ///
-/// As in pub, `<V` with a stable `V` excludes the pre-releases of `V` unless the lower bound is
-/// itself a pre-release of `V`.
+/// As in pub, `^` is only accepted as the whole constraint: combined with any other clause it
+/// admits no version. `<V` with a stable `V` excludes the pre-releases of `V` unless `V` is
+/// undercut by a tighter maximum or the lower bound is itself a pre-release of `V`.
+///
+/// # Examples
+///
+/// ```
+/// use deps_dart::version::version_matches_constraint;
+///
+/// assert!(!version_matches_constraint("2.0.0", ">=1.0.0<2.0.0"));
+/// assert!(!version_matches_constraint("1.5.0", "^1.0.0 <2.0.0"));
+/// ```
 pub fn version_matches_constraint(version: &str, constraint: &str) -> bool {
     version_matches_normalized_constraint(version, &normalize_constraint(constraint))
 }
 
-/// Trims `constraint` and joins every operator, `^` included, to its operand, so that splitting
-/// on whitespace yields whole clauses.
+/// Puts a space before every operator written against the preceding clause, as in
+/// `>=1.0.0<2.0.0`, which pub_semver reads as two clauses.
+pub(crate) fn separate_clauses(constraint: &str) -> Cow<'_, str> {
+    let starts_joined_clause = |previous: char, next: char| {
+        matches!(next, '<' | '>' | '^') && !previous.is_whitespace() && !"<>=^".contains(previous)
+    };
+    if !constraint
+        .chars()
+        .zip(constraint.chars().skip(1))
+        .any(|(previous, next)| starts_joined_clause(previous, next))
+    {
+        return Cow::Borrowed(constraint);
+    }
+    let mut separated = String::with_capacity(constraint.len() + 1);
+    let mut previous = None;
+    for next in constraint.chars() {
+        if previous.is_some_and(|previous| starts_joined_clause(previous, next)) {
+            separated.push(' ');
+        }
+        separated.push(next);
+        previous = Some(next);
+    }
+    Cow::Owned(separated)
+}
+
+/// Trims `constraint`, joins every operator, `^` included, to its operand, and separates adjacent
+/// clauses, so that splitting on whitespace yields whole clauses.
 pub(crate) fn normalize_constraint(constraint: &str) -> Cow<'_, str> {
     let spaced = normalize_operator_spacing(constraint.trim());
     let is_spaced_caret = spaced
         .split('^')
         .skip(1)
         .any(|operand| operand.starts_with(char::is_whitespace));
-    if !is_spaced_caret {
-        return spaced;
+    let joined = if is_spaced_caret {
+        let parts: Vec<&str> = spaced.split('^').map(str::trim_start).collect();
+        Cow::Owned(parts.join("^"))
+    } else {
+        spaced
+    };
+    match separate_clauses(&joined) {
+        Cow::Borrowed(_) => joined,
+        Cow::Owned(separated) => Cow::Owned(separated),
     }
-    let joined: Vec<&str> = spaced.split('^').map(str::trim_start).collect();
-    Cow::Owned(joined.join("^"))
+}
+
+/// Whether a normalized constraint mixes `^` with another clause, which pub_semver rejects.
+pub(crate) fn is_caret_combined(constraint: &str) -> bool {
+    constraint.contains('^') && constraint.split_whitespace().nth(1).is_some()
 }
 
 /// Same as [`version_matches_constraint`], but takes a constraint that has already been
@@ -162,8 +208,11 @@ pub(crate) fn version_matches_normalized_constraint(version: &str, constraint: &
         return true;
     }
 
-    // Whitespace-separated clauses are AND logic (pub_semver intersects each comparator,
-    // including a leading caret comparator combined with further clauses).
+    if is_caret_combined(constraint) {
+        return false;
+    }
+
+    // Whitespace-separated clauses are AND logic: pub_semver intersects each comparator.
     constraint
         .split_whitespace()
         .all(|clause| match_single_constraint(version, clause, constraint))
@@ -174,17 +223,28 @@ fn has_prerelease_floor_of(constraint: &str, maximum: &str) -> bool {
     constraint
         .split_whitespace()
         .filter(|clause| !clause.starts_with('<'))
-        .map(|clause| clause.trim_start_matches(['>', '=', '^']))
+        .map(|clause| clause.trim_start_matches(['>', '=']))
         .any(|floor| is_prerelease(floor) && same_core(floor, maximum))
 }
 
+/// Whether some clause of `constraint` puts the upper bound below `maximum`.
+fn has_tighter_maximum(constraint: &str, maximum: &str) -> bool {
+    constraint
+        .split_whitespace()
+        .filter(|clause| !clause.starts_with('>'))
+        .map(|clause| clause.trim_start_matches(['<', '=']))
+        .any(|ceiling| compare_versions(ceiling, maximum) == Ordering::Less)
+}
+
 /// Whether the exclusive bound `<maximum` of `constraint` excludes `version` as a pre-release of
-/// it: pub_semver reads a stable maximum without build metadata as its first pre-release.
+/// it: pub_semver reads a stable maximum without build metadata as its first pre-release, but only
+/// for the maximum that survives the intersection of all clauses.
 fn is_excluded_prerelease(version: &str, maximum: &str, constraint: &str) -> bool {
     !is_prerelease(maximum)
         && !maximum.contains('+')
         && is_prerelease(version)
         && same_core(version, maximum)
+        && !has_tighter_maximum(constraint, maximum)
         && !has_prerelease_floor_of(constraint, maximum)
 }
 
@@ -429,14 +489,68 @@ mod tests {
         assert!(!version_matches_constraint("2.0.0", ">= 1.15.0 < 2.0.0"));
     }
 
+    /// #2718: pub_semver accepts `^` only as the whole constraint.
     #[test]
-    fn test_caret_combined_with_spaced_upper_bound() {
-        // pub_semver intersects space-separated comparators, so a caret comparator can be
-        // combined with a further clause instead of split into garbage input.
-        assert!(version_matches_constraint("1.5.0", "^1.0.0 < 2.0.0"));
-        assert!(version_matches_constraint("1.99.0", "^1.0.0 < 2.0.0"));
-        assert!(!version_matches_constraint("2.0.0", "^1.0.0 < 2.0.0"));
-        assert!(!version_matches_constraint("0.9.0", "^1.0.0 < 2.0.0"));
+    fn test_caret_combined_with_other_clauses_admits_nothing() {
+        for constraint in [
+            "^1.0.0 <2.0.0",
+            "^1.0.0 < 2.0.0",
+            "^ 1.0.0 <2.0.0",
+            "^1.0.0<2.0.0",
+            ">=1.0.0 ^1.0.0",
+            "1.5.0 ^1.0.0",
+            "^1.0.0 ^1.0.0",
+        ] {
+            assert!(
+                !version_matches_constraint("1.5.0", constraint),
+                "{constraint}"
+            );
+        }
+    }
+
+    /// #2717: pub_semver does not require whitespace between clauses.
+    #[test]
+    fn test_clauses_without_whitespace() {
+        for (version, constraint, expected) in [
+            ("1.5.0", ">=1.0.0<2.0.0", true),
+            ("2.0.0", ">=1.0.0<2.0.0", false),
+            ("0.9.0", ">=1.0.0<2.0.0", false),
+            ("2.0.0", ">= 1.0.0<= 2.0.0", true),
+            ("2.0.1", ">=1.0.0<=2.0.0", false),
+            ("1.0.0", "<2.0.0>1.0.0", false),
+            ("1.5.0", "<2.0.0>1.0.0", true),
+            ("1.0.0", "1.0.0<2.0.0", true),
+            ("1.5.0", "1.0.0<2.0.0", false),
+            ("2.0.0-alpha", ">=1.0.0-dev<2.0.0", false),
+            ("2.0.0-alpha", ">=2.0.0-alpha<2.0.0", true),
+        ] {
+            assert_eq!(
+                version_matches_constraint(version, constraint),
+                expected,
+                "{version} vs {constraint}"
+            );
+        }
+    }
+
+    /// #2720: the pre-release exclusion belongs to the tightest maximum only.
+    #[test]
+    fn test_prerelease_exclusion_follows_the_surviving_maximum() {
+        for (version, constraint, expected) in [
+            ("2.0.0-a", "<=2.0.0-b <2.0.0", true),
+            ("2.0.0-a", "<2.0.0 <=2.0.0-b", true),
+            ("2.0.0-a", "<2.0.0-b <2.0.0", true),
+            ("2.0.0-c", "<=2.0.0-b <2.0.0", false),
+            ("2.0.0-a", ">=1.0.0 <2.0.0 <=2.0.0-b", true),
+            ("2.0.0-a", "<=2.0.0 <2.0.0", false),
+            ("2.0.0-a", "<=2.0.0+1 <2.0.0", false),
+            ("2.0.0-a", "<3.0.0 <2.0.0", false),
+        ] {
+            assert_eq!(
+                version_matches_constraint(version, constraint),
+                expected,
+                "{version} vs {constraint}"
+            );
+        }
     }
 
     #[test]

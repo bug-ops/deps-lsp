@@ -139,11 +139,18 @@ def cmpBuildSegment (a b : Str) : Ordering :=
 def cmpBuild (a b : Str) : Ordering :=
   lexCmp cmpBuildSegment (splitOnP (· == '.') a) (splitOnP (· == '.') b)
 
-/-- `compare_versions`: the byte order of the raw texts when a side does not parse. -/
+/-- `comparison_key`: the version one side of `compare_versions` parses. -/
+def comparisonKey (version : Str) : Option Semver.Version :=
+  parseCore (comparisonText version)
+
+/-- `compare_versions`: a text that does not parse sorts below every one that does, and two such
+texts by their bytes. -/
 def compareVersions (a b : Str) : Ordering :=
-  match parseCore (comparisonText a), parseCore (comparisonText b) with
+  match comparisonKey a, comparisonKey b with
   | some x, some y => (Semver.cmpVersion x y).then (cmpBuild x.build y.build)
-  | _, _ => cmpStr a b
+  | none, none => cmpStr a b
+  | none, some _ => .lt
+  | some _, none => .gt
 
 /-- `strict_semver`. -/
 def strictSemver (version : Str) : Option Semver.Version :=

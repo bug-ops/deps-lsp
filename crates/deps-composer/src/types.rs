@@ -608,7 +608,7 @@ mod tests {
     /// #424 critique N3: a dot/underscore-separated qualifier (`2.6.3.alpha`, a live
     /// `api-platform/core` tag; `version_normalized: "2.6.3.0-alpha"`) must also be recognized
     /// — the separator before the keyword need not be a bare digit, since
-    /// `split_composer_core_and_suffix` (the rank function's own parser) already strips a
+    /// `split_core_and_suffix` (the rank function's own parser) already strips a
     /// leading `.`/`_`/`-` before reading the qualifier word.
     #[test]
     fn test_is_prerelease_marker_dot_underscore_separated_suffix() {

@@ -442,6 +442,8 @@ pub struct VersionData<'a> {
     /// from [`Self::latest_status`] and keyed like it. Read with [`latest_verdict`]: `None`
     /// means checking is off, a missing entry means unverified.
     pub fallback_status: Option<&'a LatestStatusMap>,
+    /// The per-build entries of the [`FallbackView`](super::FallbackView) being read.
+    pub(crate) build_substitutes: Option<&'a super::BuildSubstitutes>,
     /// Failure memo and concurrency cap for hover's and code actions' interactive registry
     /// await (#1830). `None` by default — and for every surface but `handlers/hover.rs` and
     /// `handlers/code_actions.rs` (deps-lsp) — which keeps the plain
@@ -496,6 +498,7 @@ impl<'a> VersionData<'a> {
             latest_status: None,
             candidate_status: None,
             fallback_status: None,
+            build_substitutes: None,
             interactive_fetch: None,
             suppression: None,
             advisory_exemptions: None,
@@ -538,8 +541,17 @@ impl<'a> VersionData<'a> {
         VersionData {
             cached,
             latest_status,
+            build_substitutes: None,
             ..self
         }
+    }
+
+    /// This data reading `cached`, a per-declaration view of the same registry map.
+    pub(crate) fn with_cached<'b>(self, cached: &'b CachedVersionsMap) -> VersionData<'b>
+    where
+        'a: 'b,
+    {
+        VersionData { cached, ..self }
     }
 
     /// The registry entry for `key`.

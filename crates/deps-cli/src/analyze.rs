@@ -12,14 +12,14 @@ use deps_core::lsp_helpers::{
     CachedVersionsMap, DependencyOutcomes, FormattedDependency, LatestVerdict,
     ResolvedCandidatesMap, ResolvedVersionsMap, resolve_scan_outcome,
 };
-use deps_core::native_cooldown::native_cooldowns_by_name;
 use deps_core::osv::{
     LatestStatusMap, LockPresence, ScanOutcome, SkipReason, UnscannedClass, VulnKey, VulnKeys,
     VulnerabilityMap,
 };
 use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::{
-    Ecosystem, EcosystemId, GossipFindings, LicenseSource, NormalizedName, PublishTime, VersionData,
+    Ecosystem, EcosystemId, FallbackView, GossipFindings, LicenseSource, NormalizedName,
+    PublishTime, VersionData,
 };
 use deps_engine::classify::diff::{
     merge_deprecations_after_fetch, merge_lookup_misses_after_fetch, merge_quarantines_after_fetch,
@@ -28,7 +28,9 @@ use deps_engine::classify::fetch::{
     apply_fetch_outcomes, fetch_latest_versions_parallel, prepare_fetch,
 };
 use deps_engine::classify::license::prefetch_tier3_licenses;
-use deps_engine::classify::osv::{build_latest_check_targets, build_scan_targets};
+use deps_engine::classify::osv::{
+    build_fallback_check_targets, build_latest_check_targets, build_scan_targets,
+};
 use deps_engine::classify::resolved::{
     LockfileLoad, forget_local_locked_misses, load_resolved_versions_with_gaps,
 };
@@ -201,7 +203,7 @@ pub struct ManifestAnalysis {
     /// #1551 finding 3). Same gate as [`Self::fallback_status`]: `None` when
     /// [`AnalysisScope::cooldown_fallback`] is `false`, or no dependency's `cooldown_disposition`
     /// actually differs from [`Self::cached_versions`] (NFR-004: nothing to substitute).
-    pub cooldown_fallback_view: Option<CachedVersionsMap>,
+    pub cooldown_fallback_view: Option<FallbackView>,
     /// Already-computed GOSSIP findings (spec 074/075 FR-006), retained here instead of being
     /// discarded after the registry fetch — fixes `check`'s dead `with_gossip_prefetch` branch
     /// (`ManifestAnalysis::version_data` never called it before this field existed), so `check`
@@ -460,6 +462,8 @@ impl ManifestAnalysis {
         let Some(cached) = self.cached_versions.get(key.normalized()) else {
             return false;
         };
+        let cached = cached.for_declaration(dep.version_requirement(), formatter);
+        let cached = cached.as_ref();
         let latest = &cached.latest;
         let Some(version_req) = dep.version_requirement() else {
             return false;
@@ -813,7 +817,7 @@ pub async fn analyze_manifest_at(
     // Spec 075 FR-010: the fallback-candidate OSV round only fires when
     // `scope.cooldown_fallback` is set AND at least one dependency's `cooldown_disposition`
     // found an eligible version — NFR-004: zero extra network calls
-    // otherwise (a view identical to `cached_versions` has nothing new to verify).
+    // otherwise (a view with no substitute has nothing new to verify).
     let cooldown_fallback_view_map = scope
         .cooldown_fallback
         .then(|| {
@@ -821,19 +825,13 @@ pub async fn analyze_manifest_at(
                 &cached_versions,
                 &resolved_versions,
                 &resolved_version_candidates,
-                &native_cooldowns_by_name(parse_result.as_ref()),
+                parse_result.as_ref(),
                 Some(&gossip_findings),
                 ctx.policy.freshness.to_freshness(),
                 now,
             )
         })
-        .filter(|view| {
-            view.iter().any(|(name, v)| {
-                cached_versions
-                    .get(name)
-                    .is_none_or(|c| c.latest != v.latest)
-            })
-        });
+        .filter(deps_core::FallbackView::is_substituted);
     let run_fallback_check = run_latest_check && cooldown_fallback_view_map.is_some();
 
     // FR-010: computed once and shared between the latest-status and fallback-status futures
@@ -876,8 +874,8 @@ pub async fn analyze_manifest_at(
         Some(latest_status)
     };
 
-    // Spec 075 FR-010: reuses `build_latest_check_targets` (never a new OSV-request builder)
-    // over the fallback-substituted view, so the fallback candidate is verified exactly the
+    // Spec 075 FR-010: shares `build_latest_check_targets`'s classification (never a new
+    // OSV-request builder) over the fallback-substituted view, so the fallback candidate is verified exactly the
     // way `latest` itself is. Result is a wholly separate map — never merged into
     // `latest_status` (see `ManifestAnalysis::fallback_status`'s doc for why).
     let fallback_check = async {
@@ -890,7 +888,7 @@ pub async fn analyze_manifest_at(
             return None;
         };
         let (targets, mut fallback_status) =
-            build_latest_check_targets(parse_result.as_ref(), view, vuln_keys, candidate_tags);
+            build_fallback_check_targets(parse_result.as_ref(), view, vuln_keys, candidate_tags);
         if !targets.is_empty() {
             let timeout = ctx
                 .policy

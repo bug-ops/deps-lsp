@@ -94,10 +94,25 @@ def dropSpaceAfterOperator (afterOperator : Bool) : Str → Str
     if afterOperator && isSpace c then dropSpaceAfterOperator true cs
     else c :: dropSpaceAfterOperator (c == '<' || c == '>' || c == '=' || c == '^') cs
 
+/-- Whether `next`, written against `previous`, starts a clause of its own. -/
+def startsClause (previous next : Char) : Bool :=
+  (next == '<' || next == '>' || next == '^') && !isSpace previous &&
+    !(previous == '<' || previous == '>' || previous == '=' || previous == '^')
+
+/-- The loop of `separate_clauses`; `previous` is the character before, a space at the start. -/
+def separateFrom (previous : Char) : Str → Str
+  | [] => []
+  | c :: cs =>
+    if startsClause previous c then ' ' :: c :: separateFrom c cs else c :: separateFrom c cs
+
+/-- `separate_clauses`: a space before every operator written against the clause before it. -/
+def separateClauses (text : Str) : Str :=
+  separateFrom ' ' text
+
 /-- The text the comparators are read from: `normalize_constraint` of the trimmed
 requirement. -/
 def normalize (requirement : Str) : Str :=
-  dropSpaceAfterOperator false (trim requirement)
+  separateClauses (dropSpaceAfterOperator false (trim requirement))
 
 /-- `str::split_whitespace`. -/
 def splitWhitespace (s : Str) : List Str :=
@@ -133,7 +148,7 @@ def sameCore (a b : Str) : Bool :=
 
 /-- A character `has_prerelease_floor_of` strips from a floor clause. -/
 def isFloorOperatorChar (c : Char) : Bool :=
-  c == '>' || c == '=' || c == '^'
+  c == '>' || c == '='
 
 /-- `has_prerelease_floor_of`. -/
 def hasPrereleaseFloorOf (constraint maximum : Str) : Bool :=
@@ -141,10 +156,20 @@ def hasPrereleaseFloorOf (constraint maximum : Str) : Bool :=
     let floor := clause.dropWhile isFloorOperatorChar
     isPrerelease floor && sameCore floor maximum
 
+/-- A character `has_tighter_maximum` strips from a ceiling clause. -/
+def isCeilingOperatorChar (c : Char) : Bool :=
+  c == '<' || c == '='
+
+/-- `has_tighter_maximum`. -/
+def hasTighterMaximum (constraint maximum : Str) : Bool :=
+  ((splitWhitespace constraint).filter fun clause => clause.head? != some '>').any fun clause =>
+    compareVersions (clause.dropWhile isCeilingOperatorChar) maximum == .lt
+
 /-- `is_excluded_prerelease`. -/
 def isExcludedPrerelease (version maximum constraint : Str) : Bool :=
   !isPrerelease maximum && !maximum.contains '+' && isPrerelease version &&
-    sameCore version maximum && !hasPrereleaseFloorOf constraint maximum
+    sameCore version maximum && !hasTighterMaximum constraint maximum &&
+    !hasPrereleaseFloorOf constraint maximum
 
 /-- `match_single_constraint`; `constraint` is the whole conjunction. -/
 def matchSingle (version constraint clause : Str) : Bool :=
@@ -158,10 +183,15 @@ def matchSingle (version constraint clause : Str) : Bool :=
     compareVersions version maximum == .lt && !isExcludedPrerelease version maximum constraint
   | exact => compareVersions version exact == .eq
 
+/-- `is_caret_combined`: `^` next to another clause, which pub_semver rejects. -/
+def isCaretCombined (constraint : Str) : Bool :=
+  constraint.contains '^' && decide (2 ≤ (splitWhitespace constraint).length)
+
 /-- `version_matches_normalized_constraint`: clauses are split on any whitespace. -/
 def matchesNormalized (version constraint : Str) : Bool :=
   if constraint.isEmpty || constraint == "any".toList || constraint == "*".toList then true
-  else (splitWhitespace constraint).all (matchSingle version constraint)
+  else !isCaretCombined constraint &&
+    (splitWhitespace constraint).all (matchSingle version constraint)
 
 /-- A character `ComparatorOperator::split` takes as part of the operator. -/
 def isOperatorChar (c : Char) : Bool :=
@@ -190,9 +220,10 @@ def comparatorTokens (detached : Bool) : List Str → Bool
 
 /-- `recognises_bounded_requirement`. -/
 def recognisedText (requirement : Str) : Bool :=
-  let text := trim requirement
-  text == "any".toList ||
-    (!(splitWhitespace text).isEmpty && comparatorTokens false (splitWhitespace text))
+  let text := separateClauses (trim requirement)
+  !isCaretCombined (normalize requirement) &&
+    (text == "any".toList ||
+      (!(splitWhitespace text).isEmpty && comparatorTokens false (splitWhitespace text)))
 
 /-- `recognise_requirement`. -/
 def recognised (requirement : Str) : Bool :=
@@ -202,9 +233,13 @@ def recognised (requirement : Str) : Bool :=
 def satisfies (version requirement : Str) : Bool :=
   isBounded requirement && matchesNormalized version (normalize requirement)
 
+/-- `bounded_requirement_is_unresolved`. -/
+def isUnresolved (requirement : Str) : Bool :=
+  hasPlaceholder requirement || isCaretCombined (normalize requirement)
+
 /-- Whether `compile_requirement` returns a matcher. -/
 def compiles (requirement : Str) : Bool :=
-  isBounded requirement && !hasPlaceholder requirement
+  isBounded requirement && !isUnresolved requirement
 
 /-- The matcher's answer; `none` when there is no matcher or it cannot judge the version. -/
 def compiledMatches (version requirement : Str) : Option Bool :=

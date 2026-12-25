@@ -28,7 +28,6 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -57,25 +56,36 @@ jobs:
         # more retries would only amplify live-API load without improving flake protection.
         # The `*_compile_fail` tests are `#[ignore]`d for local speed, not for network access:
         # they are `trybuild` tests with no registry calls, and a `.stderr` toolchain-drift
-        # failure here would be misdiagnosed by the "File or update tracking issue on failure"
-        # step below as a live registry API drift. ci.yml's `test` job runs each of them
-        # explicitly.
+        # failure here would be misdiagnosed by the `report-failure` job below as a live registry
+        # API drift. ci.yml's `test` job runs each of them explicitly.
         # `deps-formal-tests` needs the Lean oracle, not the network; `formal.yml` runs it.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cargo nextest run --workspace --all-features --run-ignored ignored-only --no-fail-fast --retries 1 -E 'not test(/_compile_fail$/) and not package(deps-formal-tests)'
 
+  # No checkout here: this is the only job with `issues: write`.
+  report-failure:
+    name: report-failure
+    needs: [live-registry-tests]
+    # A job that exceeds `timeout-minutes` ends as `cancelled`, not `failure`.
+    if: >-
+      !cancelled() &&
+      (needs.live-registry-tests.result == 'failure' || needs.live-registry-tests.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
       - name: File or update tracking issue on failure
-        # Mirrors ci.yml's `semver` job's identically named step: a scheduled failure here
+        # Mirrors the identically named step of ci.yml's `semver-report-failure` job: a failure here
         # means a live registry API genuinely drifted (the same class of bug #1283's npm
         # search-assertion fix addressed), so it's worth a persistent, deduplicated issue
         # rather than only a red workflow run nobody watches.
-        if: failure()
         run: |
           # Exported: `gh --jq` takes no `--arg`, so the filter reads it through `env`.
           export title="live-registry-tests: scheduled ignored-test run failed"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          body="Scheduled live-registry-tests run ${run_url} failed.
+          body="Scheduled live-registry-tests run ${run_url} failed or timed out.
 
           This workflow (\`.github/workflows/live-registry-tests.yml\`) runs the workspace's \`#[ignore]\`d, network-gated tests weekly with a real \`GITHUB_TOKEN\` available, to catch live-registry API drift that mocked unit tests can't (per \`.claude/rules/continuous-improvement.md\`'s Registry Integration Gate). It does not block PRs or merges. See the run log for which test(s) failed and whether the failure reflects a genuine upstream API change rather than an environment issue."
           # `gh issue list --search "in:title ..."` is a fuzzy/tokenized match, so its

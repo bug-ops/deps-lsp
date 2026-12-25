@@ -19,6 +19,7 @@ use crate::{
     PackageKey, PublishTime, RemovalStatus, VersionReq,
 };
 
+mod build_variant;
 mod candidate_tags;
 #[cfg(feature = "lsp-responses")]
 mod code_actions;
@@ -74,6 +75,8 @@ mod version_grammar;
 /// type.
 #[cfg(feature = "lsp-responses")]
 pub use crate::edit::dedup_overlapping_edits;
+pub(crate) use build_variant::{BuildSubstitutes, DeclarationView};
+pub use build_variant::{BuildVariant, FallbackView};
 pub use candidate_tags::{
     CandidateSiblings, CandidateSiblingsUnknown, CandidateTagSource, TaggedVersions,
 };
@@ -766,13 +769,14 @@ pub fn cooldown_disposition<'a>(
 /// has that version as `latest` (with its publish time); other entries are unchanged.
 ///
 /// Feeds the OSV round and the update planner the exact version that would be named or written,
-/// so it is verified and planned like any `latest`. `native_cooldowns` is
-/// [`crate::native_cooldown::native_cooldowns_by_name`] of the document.
+/// so it is verified and planned like any `latest`. Each build that a declaration of `document`
+/// names gets its own substitute, taken from the releases of that build (#2721).
 ///
 /// # Examples
 ///
 /// ```
 /// use deps_core::lsp_helpers::{CooldownFallback, PackageVersions, cooldown_fallback_view};
+/// use deps_core::test_util::{StubFormatter, stub_document, stub_parse_result};
 /// use deps_core::{
 ///     CooldownWindow, FreshnessSettings, NormalizedName, PublishTime, ResolvedCandidatesMap,
 /// };
@@ -791,7 +795,7 @@ pub fn cooldown_disposition<'a>(
 ///     &HashMap::from([(name.clone(), versions)]),
 ///     &HashMap::new(),
 ///     &ResolvedCandidatesMap::new(),
-///     &HashMap::<NormalizedName, deps_core::native_cooldown::NativeCooldown>::new(),
+///     stub_document(stub_parse_result(0)).as_ref(),
 ///     None,
 ///     FreshnessSettings::Enabled {
 ///         cooldown: CooldownWindow::from_secs(500),
@@ -799,46 +803,73 @@ pub fn cooldown_disposition<'a>(
 ///     PublishTime::from_unix_secs(10_000),
 /// );
 ///
-/// assert_eq!(view[&name].latest, "1.9.0");
+/// let substitute = view.declared_entry(&name, None, &StubFormatter::DEFAULT);
+/// assert!(substitute.is_some_and(|entry| entry.latest == "1.9.0"));
 /// ```
 #[must_use]
-pub fn cooldown_fallback_view<S: std::hash::BuildHasher>(
+pub fn cooldown_fallback_view(
     cached_versions: &CachedVersionsMap,
     resolved_versions: &ResolvedVersionsMap,
     resolved_version_candidates: &ResolvedCandidatesMap,
-    native_cooldowns: &HashMap<NormalizedName, NativeCooldown, S>,
+    document: &dyn crate::ParsedManifest,
     gossip_prefetch: Option<&HashMap<NormalizedName, GossipFindings>>,
     freshness: crate::freshness::FreshnessSettings,
     now: PublishTime,
-) -> CachedVersionsMap {
+) -> FallbackView {
     let version_data = VersionData::new(cached_versions, resolved_versions)
         .with_resolved_version_candidates(resolved_version_candidates)
         .with_now(now);
-    cached_versions
+    let native_cooldowns = crate::native_cooldown::native_cooldowns_by_name(document);
+    let mut substituted = false;
+    let mut substitute = |name: &NormalizedName, versions: &PackageVersions| {
+        let gate = native_cooldowns
+            .get(name)
+            .map(|cooldown| NativeGate::for_name(cooldown, name, &version_data));
+        match cooldown_disposition(
+            versions,
+            name,
+            freshness,
+            gossip_prefetch,
+            gate.as_ref(),
+            now,
+        ) {
+            CooldownDisposition::Blocked { newest, .. }
+            | CooldownDisposition::NativeHeld { newest, .. } => newest.candidate(),
+            CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => None,
+        }
+        .map_or_else(
+            || versions.clone(),
+            |candidate| {
+                substituted = true;
+                versions.to_fallback(candidate)
+            },
+        )
+    };
+    let packages = cached_versions
         .iter()
-        .map(|(name, versions)| {
-            let gate = native_cooldowns
-                .get(name)
-                .map(|cooldown| NativeGate::for_name(cooldown, name, &version_data));
-            let substituted = match cooldown_disposition(
-                versions,
-                name,
-                freshness,
-                gossip_prefetch,
-                gate.as_ref(),
-                now,
-            ) {
-                CooldownDisposition::Blocked { newest, .. }
-                | CooldownDisposition::NativeHeld { newest, .. } => newest.candidate(),
-                CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => None,
-            }
-            .map_or_else(
-                || versions.clone(),
-                |candidate| versions.to_fallback(candidate),
-            );
-            (name.clone(), substituted)
-        })
-        .collect()
+        .map(|(name, versions)| (name.clone(), substitute(name, versions)))
+        .collect();
+    let mut builds = BuildSubstitutes::new();
+    document.for_each_formatted_dependency(&mut |bound| {
+        let (dep, formatter) = (bound.dependency(), bound.formatter());
+        let Some(declared) = dep.version_requirement() else {
+            return;
+        };
+        let Some(build) = formatter.build_variant(declared.as_str()) else {
+            return;
+        };
+        let key = PackageKey::new(dep.name(), formatter);
+        let Some(versions) = cached_versions.get(key.normalized()) else {
+            return;
+        };
+        builds
+            .entry((key.normalized().clone(), build))
+            .or_insert_with(|| {
+                let read = versions.for_declaration(Some(declared), formatter);
+                substitute(key.normalized(), &read)
+            });
+    });
+    FallbackView::new(packages, builds, substituted)
 }
 
 /// What a surface that reports an outdated `latest` says when a release-age window holds it.

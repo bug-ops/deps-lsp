@@ -2424,6 +2424,277 @@ mod tests {
             assert_eq!(preselected, ["33.8.0-android (latest)"]);
         }
 
+        /// The package-wide entry of Guava at its first `latest`, each release `held` names
+        /// being inside the release cooldown.
+        fn guava_entry(available: &[&str], held: &str) -> deps_core::PackageVersions {
+            let old = deps_core::PublishTime::from_unix_secs(1);
+            let ages: Vec<_> = available
+                .iter()
+                .map(|version| {
+                    Some(if *version == held {
+                        deps_core::PublishTime::now()
+                    } else {
+                        old
+                    })
+                })
+                .collect();
+            let available: Vec<_> = available
+                .iter()
+                .map(|version| deps_core::ConcreteVersion::new(*version))
+                .collect();
+            let published_at = if held == available[0].as_str() {
+                deps_core::PublishTime::now()
+            } else {
+                old
+            };
+            deps_core::PackageVersions::new(available[0].clone(), Arc::from(available))
+                .with_published_at(published_at)
+                .with_publish_times(Arc::from(ages))
+        }
+
+        /// #2721: the bulk update substitutes an older release of the declaration's own build
+        /// for the held newest one, although the package-wide "latest" is not held.
+        #[tokio::test]
+        async fn test_bulk_update_substitutes_a_held_release_of_the_declared_build() {
+            let xml = r"<project>
+  <dependencies>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>31.1-android</version>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>31.1-jre</version>
+    </dependency>
+  </dependencies>
+</project>";
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let parse_result = crate::parser::parse_pom_xml(xml, &uri).unwrap();
+            let candidate = |version: &str| {
+                deps_core::lsp_helpers::CooldownFallback::new(
+                    version.into(),
+                    deps_core::PublishTime::from_unix_secs(1),
+                )
+            };
+            let entry = guava_entry(
+                &[
+                    "33.8.0-jre",
+                    "33.8.0-android",
+                    "33.7.0-android",
+                    "31.1-jre",
+                    "31.1-android",
+                ],
+                "33.8.0-android",
+            )
+            .with_cooldown_candidates(deps_core::lsp_helpers::CooldownCandidates::new(
+                vec![candidate("33.7.0-android")],
+                deps_core::lsp_helpers::CandidatesEnd::Exhausted,
+            ));
+            let cached = std::collections::HashMap::from([(
+                deps_core::NormalizedName::for_test("com.google.guava:guava"),
+                entry,
+            )]);
+            let resolved = std::collections::HashMap::new();
+            let reparse = |content: &str| {
+                crate::parser::parse_pom_xml(content, &uri)
+                    .ok()
+                    .map(|parsed| Box::new(parsed) as Box<dyn ParseResultTrait>)
+            };
+
+            let edits = deps_core::collect_update_all_edits(
+                &parse_result,
+                xml,
+                deps_core::VersionData::new(&cached, &resolved),
+                deps_core::FreshnessSettings::default(),
+                &crate::MavenFormatter,
+                &reparse,
+                deps_core::edit::UpdateScope::All,
+            );
+
+            let written: Vec<_> = edits.iter().map(|edit| edit.new_text.as_str()).collect();
+            assert_eq!(written, ["33.7.0-android", "33.8.0-jre"]);
+        }
+
+        /// #2721: the hover footer judges the unsatisfiable-requirement fix by the
+        /// declaration's own build, as the code action does.
+        #[tokio::test]
+        async fn test_hover_footer_offers_the_fix_of_the_declared_build() {
+            let xml = r"<project>
+  <dependencies>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>[32.0-android]</version>
+    </dependency>
+  </dependencies>
+</project>";
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let parse_result = crate::parser::parse_pom_xml(xml, &uri).unwrap();
+            let cached = std::collections::HashMap::from([(
+                deps_core::NormalizedName::for_test("com.google.guava:guava"),
+                guava_entry(&["33.8.0-jre", "33.8.0-android"], "33.8.0-jre"),
+            )]);
+            let resolved = std::collections::HashMap::new();
+            let versions = deps_core::VersionData::new(&cached, &resolved);
+            // No live version list, so only the fix itself can justify the footer.
+            let server = mockito::Server::new_async().await;
+            let registry = crate::MavenCentralRegistry::new(Arc::new(deps_core::HttpCache::new()))
+                .with_central_base_for_test(server.url());
+            let position: Position = parse_result.dependencies()[0]
+                .version_range()
+                .unwrap()
+                .start
+                .into();
+
+            let actions = deps_core::lsp_generate_code_actions(
+                &parse_result,
+                position,
+                &uri,
+                versions,
+                deps_core::FreshnessSettings::default(),
+                xml,
+                &registry,
+                &crate::MavenFormatter,
+            )
+            .await;
+            let titles: Vec<_> = actions.iter().map(|action| &action.title).collect();
+            assert_eq!(
+                titles,
+                ["Fix unsatisfiable requirement: update to 33.8.0-android"]
+            );
+
+            let hover = deps_core::lsp_generate_hover(
+                &parse_result,
+                position,
+                versions,
+                &registry,
+                &crate::MavenFormatter,
+                deps_core::FreshnessSettings::default(),
+                deps_core::PublishTime::now(),
+            )
+            .await
+            .unwrap();
+            let shown = format!("{hover:?}");
+            assert!(shown.contains("Press `Cmd+.`"), "{shown}");
+        }
+
+        /// #2721: under one package-wide "latest", diagnostics, inlay hints and hover each
+        /// report the build of the declaration at hand.
+        #[tokio::test]
+        async fn test_each_declaration_is_judged_against_its_own_build() {
+            let xml = r"<project>
+  <dependencies>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>31.1-android</version>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>33.8.0-jre</version>
+    </dependency>
+  </dependencies>
+</project>";
+            let cache = Arc::new(deps_core::HttpCache::new());
+            let eco = MavenEcosystem::new(cache);
+            let uri = deps_core::test_util::test_uri("/test/pom.xml");
+            let parse_result = eco.parse(xml, &uri).await.unwrap();
+            let available = ["33.8.0-jre", "33.8.0-android", "31.1-jre", "31.1-android"]
+                .map(deps_core::ConcreteVersion::new);
+            let key = deps_core::PackageKey::new(
+                parse_result.dependencies()[0].name(),
+                &crate::MavenFormatter,
+            );
+            let cached = std::collections::HashMap::from([(
+                key.normalized().clone(),
+                deps_core::PackageVersions::new(
+                    available[0].clone(),
+                    Arc::from(available.to_vec()),
+                ),
+            )]);
+            let resolved = std::collections::HashMap::new();
+            let versions = deps_core::VersionData::new(&cached, &resolved);
+
+            let diagnostics = deps_core::lsp_helpers::generate_diagnostics_from_cache(
+                &parse_result,
+                versions,
+                &crate::MavenFormatter,
+                &uri,
+                deps_core::FreshnessSettings::default(),
+                deps_core::lsp_helpers::DiagnosticSeverities::default(),
+                deps_core::PublishTime::now(),
+            );
+            let outdated: Vec<_> = diagnostics.iter().map(|d| d.message().to_owned()).collect();
+            assert_eq!(outdated.len(), 1, "{outdated:?}");
+            assert!(outdated[0].contains("33.8.0-android"), "{outdated:?}");
+
+            let hints = deps_core::lsp_generate_inlay_hints(
+                &parse_result,
+                versions,
+                deps_core::FreshnessSettings::default(),
+                deps_core::LoadingState::Loaded,
+                &deps_core::EcosystemConfig::default(),
+                &crate::MavenFormatter,
+            );
+            let labels: Vec<_> = hints.iter().map(|h| format!("{:?}", h.label)).collect();
+            assert_eq!(labels.len(), 2, "{labels:?}");
+            assert!(labels[0].contains("33.8.0-android"), "{labels:?}");
+            assert!(!labels[1].contains("android"), "{labels:?}");
+
+            // The live list is release-first, so only the narrowed entry steers its pick.
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", "/com/google/guava/guava/maven-metadata.xml")
+                .with_body(
+                    "<metadata><versioning><release>33.8.0-jre</release><versions>\
+                     <version>31.1-android</version><version>33.8.0-android</version>\
+                     <version>33.8.0-jre</version></versions></versioning></metadata>",
+                )
+                .create_async()
+                .await;
+            let registry = crate::MavenCentralRegistry::new(Arc::new(deps_core::HttpCache::new()))
+                .with_central_base_for_test(server.url());
+            let position: Position = parse_result.dependencies()[0]
+                .version_range()
+                .unwrap()
+                .start
+                .into();
+
+            let actions = deps_core::lsp_generate_code_actions(
+                &parse_result,
+                position,
+                &uri,
+                versions,
+                deps_core::FreshnessSettings::default(),
+                xml,
+                &registry,
+                &crate::MavenFormatter,
+            )
+            .await;
+            assert!(
+                actions[0].title.contains("33.8.0-android"),
+                "{:?}",
+                actions[0].title
+            );
+
+            let hover = deps_core::lsp_generate_hover(
+                &parse_result,
+                position,
+                versions,
+                &registry,
+                &crate::MavenFormatter,
+                deps_core::FreshnessSettings::default(),
+                deps_core::PublishTime::now(),
+            )
+            .await
+            .unwrap();
+            let shown = format!("{hover:?}");
+            assert!(shown.contains("**Latest**: `33.8.0-android`"), "{shown}");
+        }
+
         // #1161: an empty `<version></version>` tag on its own line (a different line from
         // `<artifactId>`) must still resolve completion end-to-end through the real parser +
         // dispatch. Before the parser fix, this shape was unresolvable by either of

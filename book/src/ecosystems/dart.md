@@ -21,10 +21,14 @@ Version ranges follow pub_semver:
 
 - A caret allows changes up to the next breaking version: `^1.2.0` is `<2.0.0`, `^0.3.2` is
   `<0.4.0`, and `^0.0.3` is `<0.1.0`.
+- A caret stands alone. pub rejects it next to another clause (`^1.0.0 <2.0.0`), so such a
+  constraint is not judged: it is not reported as outdated, and no update rewrites it.
 - An exclusive upper bound rejects the pre-releases of that version: `<2.0.0` does not admit
   `2.0.0-alpha`. The exception is a lower bound that is itself a pre-release of it, as in
-  `>=2.0.0-alpha <2.0.0`.
-- Clauses can be separated by spaces, tabs or newlines, and `^ 1.2.0` means `^1.2.0`.
+  `>=2.0.0-alpha <2.0.0`. It also applies only to the tightest upper bound: `<=2.0.0-beta <2.0.0`
+  admits `2.0.0-alpha`.
+- Clauses can be separated by spaces, tabs or newlines, or written together
+  (`>=1.0.0<2.0.0`), and `^ 1.2.0` means `^1.2.0`.
 
 pub_semver requires all three version components, so `^0` and `^0.0` are not valid pub
 constraints; an update writes the full version (`^0.3.2`).

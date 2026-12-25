@@ -72,6 +72,33 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "dart", "requirement": "^ 0.5.0", "version": "1.0.0"}"#,
     ),
+    // #2717: joined clauses
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": ">=1.0.0<2.0.0", "version": "3.0.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": ">=1.0.0<2.0.0", "version": "1.5.0"}"#,
+    ),
+    // #2718: a caret combined with another clause admits nothing
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "^1.0.0 <2.0.0", "version": "1.5.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "<2.0.0^1.0.0", "version": "1.5.0"}"#,
+    ),
+    // #2720: a tighter maximum lifts the pre-release exclusion
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "<=2.0.0-b <2.0.0", "version": "2.0.0-a"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "dart", "requirement": "<2.0.0 <=1.5.0", "version": "2.0.0-a"}"#,
+    ),
 ];
 
 const SUFFIXES: &[&str] = &[

@@ -26,11 +26,11 @@ use crate::{
 };
 
 use super::{
-    CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, DiagnosticMessages,
-    EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding,
-    NewestEligible, PackageVersions, RecognisedRequirement, RequirementMatcher, RequirementStatus,
-    SuppressedKinds, VersionData, cooldown_disposition, judge_held_latest, resolve_scan_outcome,
-    version_range_is_synthetic_empty,
+    CooldownBlocker, CooldownDisposition, DeclarationView, DependencyFormatter, DependencyGate,
+    DiagnosticMessages, EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss,
+    NewerVersionFinding, NewestEligible, PackageVersions, RecognisedRequirement,
+    RequirementMatcher, RequirementStatus, SuppressedKinds, VersionData, cooldown_disposition,
+    judge_held_latest, resolve_scan_outcome, version_range_is_synthetic_empty,
 };
 
 /// Stable [`Diagnostic::code`] set on the unsatisfiable-requirement diagnostic.
@@ -1150,10 +1150,11 @@ where
 
     for (dep, key) in &keyed_deps {
         let suppressed = suppression.for_package(key.normalized()).kinds();
+        let declared = DeclarationView::of(&versions, key, dep.version_requirement(), formatter);
         let ctx = RuleContext {
             dep: *dep,
             key,
-            versions,
+            versions: declared.apply(versions),
             formatter,
             severities,
             freshness,

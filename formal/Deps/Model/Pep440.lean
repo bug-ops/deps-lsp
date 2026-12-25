@@ -371,27 +371,23 @@ def releasesAgree (a b : List Nat) : Bool :=
 def releaseInSeries (prefix_ release : List Nat) : Bool :=
   releasesAgree prefix_ (release ++ List.replicate prefix_.length 0)
 
-/-- `VersionSpecifier::greater_than`. -/
-def greaterThan (bound other : Version) : Bool :=
-  decide (bound.epoch < other.epoch) ||
-    (!(cmpRelease bound.release other.release == .eq &&
-        ((bound.post.isNone && other.post.isSome) || !other.localLabel.isEmpty)) &&
-      cmpVersion other bound == .gt)
-
 /-- Whether a version is a pre-release or a development release. -/
 def anyPrerelease (v : Version) : Bool :=
   v.pre.isSome || v.dev.isSome
 
-/-- `VersionSpecifier::less_than`. -/
+/-- `specifier_contains` of `<V`: below `V`, or below `V.dev0` when `V` is final, so that only
+the pre-releases of `V` itself are left out. -/
 def lessThan (bound other : Version) : Bool :=
-  decide (other.epoch < bound.epoch) ||
-    (!(!anyPrerelease bound && other.pre.isSome &&
-        cmpRelease bound.release other.release == .eq) &&
-      cmpVersion other bound == .lt)
+  cmpVersion other (if anyPrerelease bound then bound else { bound with dev := some 0 }) == .lt
+
+/-- `specifier_contains` of `>V`: above `V` and not a post-release of `V`. -/
+def greaterThan (bound other : Version) : Bool :=
+  cmpVersion other bound == .gt &&
+    !(other.post.isSome && cmpVersion { other with post := none, dev := none } bound == .eq)
 
 /-- `specifier_contains`: `VersionSpecifier::contains` of `pep440_rs`, with `==V.*` and `!=V.*`
-zero-padding a shorter candidate. The local label of the candidate is dropped unless the
-specifier has one. -/
+zero-padding a shorter candidate, and `<V` and `>V` as PEP 440 reads them. The local label of the
+candidate is dropped for `<V` and `>V`, and otherwise unless the specifier has one. -/
 def Specifier.contains (spec : Specifier) (version : Version) : Bool :=
   let bound := spec.version
   let other := if bound.localLabel.isEmpty then { version with localLabel := [] } else version
@@ -404,12 +400,10 @@ def Specifier.contains (spec : Specifier) (version : Version) : Bool :=
   | .tildeEqual =>
     bound.epoch == other.epoch && releasesAgree bound.release.dropLast other.release &&
       cmpVersion other bound != .lt
-  | .greaterThan => greaterThan bound other
-  | .greaterThanEqual => greaterThan bound other || cmpVersion other bound != .lt
-  | .lessThan =>
-    lessThan bound other &&
-      !(cmpRelease bound.release other.release == .eq && anyPrerelease other)
-  | .lessThanEqual => lessThan bound other || cmpVersion other bound != .gt
+  | .greaterThan => greaterThan bound { version with localLabel := [] }
+  | .greaterThanEqual => cmpVersion other bound != .lt
+  | .lessThan => lessThan bound { version with localLabel := [] }
+  | .lessThanEqual => cmpVersion other bound != .gt
 
 /-! ## Requirements, with Poetry's shapes -/
 

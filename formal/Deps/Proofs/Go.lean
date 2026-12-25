@@ -30,9 +30,44 @@ theorem goTotalPreorder : Deps.Spec.goTotalPreorder := by
   obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp (parses b)
   simp [Go.tryCompare, hx, hy]
 
-theorem goCompareNotTransitive : Deps.Spec.goCompareNotTransitive := by
-  unfold Deps.Spec.goCompareNotTransitive
-  decide
+theorem go_total_buildSegment : IsTotalPreorder Go.cmpBuildSegment := by
+  let zeroes : Str → Str := List.dropWhile (· == '0')
+  have N : IsTotalPreorder fun a b : Str =>
+      (compare (zeroes a).length (zeroes b).length).then <|
+        (cmpStr (zeroes a) (zeroes b)).then (compare a.length b.length) :=
+    total_then (total_comap total_nat fun s : Str => (zeroes s).length) <|
+      total_then (total_comap total_str zeroes) (total_comap total_nat List.length)
+  have S := total_sum N total_str
+  let f : Str → Str ⊕ Str := fun s => if s.all Char.isDigit then .inl s else .inr s
+  have h : Go.cmpBuildSegment = fun a b =>
+      sumCmp (fun x y => (compare (zeroes x).length (zeroes y).length).then <|
+        (cmpStr (zeroes x) (zeroes y)).then (compare x.length y.length)) cmpStr (f a) (f b) := by
+    funext a b
+    simp only [Go.cmpBuildSegment, f, zeroes]
+    cases a.all Char.isDigit <;> cases b.all Char.isDigit <;> rfl
+  rw [h]
+  exact total_comap S f
+
+theorem go_total_build : IsTotalPreorder Go.cmpBuild :=
+  total_comap (total_lex go_total_buildSegment) (splitOnP (· == '.'))
+
+theorem goCompareTotalPreorder : Deps.Spec.goCompareTotalPreorder := by
+  have parsed : IsTotalPreorder fun x y : Semver.Version =>
+      (Semver.cmpVersion x y).then (Go.cmpBuild x.build y.build) :=
+    total_then total_semver (total_comap go_total_build Semver.Version.build)
+  let f : Str → Str ⊕ Semver.Version := fun s =>
+    match Go.comparisonKey s with
+    | some x => .inr x
+    | none => .inl s
+  have h : Go.compareVersions = fun a b =>
+      sumCmp cmpStr (fun x y => (Semver.cmpVersion x y).then (Go.cmpBuild x.build y.build))
+        (f a) (f b) := by
+    funext a b
+    simp only [Go.compareVersions, f]
+    cases Go.comparisonKey a <;> cases Go.comparisonKey b <;> rfl
+  refine ⟨h ▸ total_comap (total_sum total_str parsed) f, fun a b ha hb => ?_⟩
+  obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp hb
+  simp [Go.compareVersions, ha, hy]
 
 end GoOrder
 
@@ -232,7 +267,7 @@ theorem goCompareAgreement : Deps.Spec.goCompareAgreement := by
   obtain ⟨_, _, _, _, _, bx⟩ := go_strict_spec ha
   obtain ⟨_, _, _, _, _, ybuild⟩ := go_strict_spec hb
   have noBuild : Go.cmpBuild [] [] = .eq := by decide
-  simp [Go.tryCompare, Go.compareVersions, ha, hb, go_parseCore_release ha px,
+  simp [Go.tryCompare, Go.compareVersions, Go.comparisonKey, ha, hb, go_parseCore_release ha px,
     go_parseCore_release hb py, bx, ybuild, noBuild]
 
 end GoAgreement

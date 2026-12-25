@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core, deps-cli**: `cooldown_fallback_view` takes `&dyn ParsedManifest` and returns `FallbackView`, and the type of `ManifestAnalysis::cooldown_fallback_view` changes with it (#2721) (#2731)
+- **deps-dart**: a caret combined with another clause (`^1.0.0 <2.0.0`) is now unrecognised and unresolved, as pub rejects it (#2718) (#2731)
 - **deps-core**: `CoverageGap` gains `InvalidAdvisoryRecord`, and `CoverageGap::ALL` has seven elements (#2658) (#2723)
 - **deps-composer, deps-core**: a bare partial Composer version such as `1.2` is now the exact version `1.2.0`, no longer a prefix (#2704, #2724)
 - **deps-core, deps-pypi**: `PipSource::UnreadInclude` carries its target, `OperatorNoticeCause` gains `SourceUnread`, `OperatorNotice::setting` returns an `Option`, and `DepsError` gains `IndexEntryMissing` (#2660, #2640, #2682)
@@ -62,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
+- **deps-composer**: verdicts follow composer/semver for branch names, numeric branches, huge components, build metadata, `@stability` flags and `||` exclusions (#2710, #2714, #2715, #2716, #2705) (#2731)
+- **deps-dart**: constraint clauses written without whitespace are split (#2717) (#2731)
+- **deps-dart**: a pre-release upper bound beside an exclusive bound of the same release admits its pre-releases (#2720) (#2731)
+- **deps-core**: a spaced caret in a compound requirement gets the same verdict as the joined form (#2719) (#2731)
+- **deps-core**: tilde, plain and `=` requirements written with a leading `v` match like the unprefixed form (#2686) (#2731)
+- **deps-core, deps-maven, deps-gradle**: each declaration keeps its own `-jre`/`-android` build, and the declared build wins over the lock file (#2721, #2722) (#2731)
+- **deps-go**: `compare_versions` is a consistent total order, with unparsed versions below parsed ones (#2702) (#2731)
+- **deps-pypi**: exclusive `<` and `>` comparisons admit the pre-releases and post-releases PEP 440 allows (#2696) (#2731)
+- **ci**: a failed or timed-out scheduled `semver`, `fuzz` or live-registry run files a tracking issue (#2689) (#2731)
 - **deps-composer**: `<` and `>=` bounds and hyphen lower edges compare with the `-dev` form (#2694, #2724)
 - **deps-composer**: tilde compares all four numeric segments and ignores the stability suffix (#2700, #2724)
 - **deps-composer**: stability flags are stripped per `||` branch and no longer change caret verdicts (#2708, #2684, #2724)
