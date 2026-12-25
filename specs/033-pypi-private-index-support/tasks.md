@@ -718,3 +718,10 @@ specifically because npm never needed a multi-hop fallback chain.
 - [[MOC-specs]] — all specifications
 - `.local/handoff/2026-09-02T21-55-03-critic.md` — the critic review this
   revision addresses
+
+## Delta 2026-12-25
+
+See [[033-pypi-private-index-support/changes/archive/2026-12-25-index-notices|delta 2026-12-25]].
+
+- [x] Unread-source notice under a sole operator index (FR-028; #2678)
+- [x] Operator index lookup by name for `deps-mcp` `resolve_latest` (FR-022 exception; #2575)

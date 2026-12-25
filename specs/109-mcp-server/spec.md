@@ -23,7 +23,7 @@ related:
 > [!info] Metadata
 > **Issue**: #710 (research/enhancement, P4)
 > **Branch**: `710-mcp-server-mode`
-> **Delivery**: one PR (#2578); deltas [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]], [[109-mcp-server/changes/archive/2026-12-17-library-docs|library docs]], [[109-mcp-server/changes/archive/2026-12-23-routing-batch|routing batch]]
+> **Delivery**: one PR (#2578); deltas [[109-mcp-server/changes/archive/2026-12-17-batch-2564|batch 2564]], [[109-mcp-server/changes/archive/2026-12-17-library-docs|library docs]], [[109-mcp-server/changes/archive/2026-12-23-routing-batch|routing batch]], [[109-mcp-server/changes/archive/2026-12-25-index-notices|index notices]]
 > **Plan**: [[plan]] · **Tasks**: [[tasks]]
 
 ## 1. Overview
@@ -43,7 +43,7 @@ A separate `deps-mcp` stdio binary exposes the existing engine to MCP clients th
 - A `--offline` flag (`--config` with `network.offline = true` covers it).
 - Write tools, HTTP/SSE transport, MCP registry listing, pagination.
 - Offering an unaffected version in place of a vulnerable `resolve_latest` pick.
-- `resolve_latest` against private or alternate registries.
+- `resolve_latest` against private or alternate registries other than those of FR-021.
 
 ## 2. User Stories
 
@@ -158,9 +158,9 @@ WHEN a text source has `ecosystem` but no `virtual_path` THE SYSTEM SHALL accept
 
 ### FR-010
 
-WHEN `resolve_latest` is called (inputs `ecosystem`, `package`, optional `requirement` and `path`) THE SYSTEM SHALL resolve the package against the ecosystem's default public route, and only when the routing check of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]] finds the name public; otherwise it SHALL fail with `private_source` and name it to no public host (also behind a corporate mirror). Go keeps its own rules: operator `GOPROXY` still applies, and a module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists (#2599). It SHALL return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
+WHEN `resolve_latest` is called (inputs `ecosystem`, `package`, optional `requirement` and `path`) THE SYSTEM SHALL resolve the package against the ecosystem's default public route, and only when the routing check of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]] finds the name public; otherwise it SHALL name it to no public host (also behind a corporate mirror) and SHALL ask the operator's own registry under FR-021, failing with `private_source` where FR-021 gives none. Go keeps its own rules: operator `GOPROXY` still applies, and a module matching `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB`, or with undeterminable routing, is never named to `proxy.golang.org` and fails as `registry_unavailable` when no permitted chain exists (#2599). It SHALL return `latest`, `latest_published_at`, `latest_satisfying` (a plain version string, same selection rule as FR-006, registry fallback when the list cannot answer), `yanked_latest`, `deprecated` and a cooldown verdict. A `requirement` that is not a version requirement of the ecosystem SHALL fail with `invalid_input`; npm and Deno `latest` answers `latest`, other dist-tags return no `latest_satisfying`.
 
-With `path`, a manifest inside the workspace root read as under FR-004, routing is judged by that manifest: a private declaration of the package in it, or in the workspace root it inherits from, gives `private_source`; the package need not be declared; a manifest of another ecosystem fails with `ecosystem_mismatch` (#2617).
+With `path`, a manifest inside the workspace root read as under FR-004, routing is judged by that manifest: a private declaration of the package in it, or in the workspace root it inherits from, keeps the name off public registries (FR-021); the package need not be declared; a manifest of another ecosystem fails with `ecosystem_mismatch` (#2617).
 
 It SHALL also return `latest_advisories`, the OSV verdict on `latest`, and, when `latest_satisfying` is present, `latest_satisfying_advisories`, each one of:
 
@@ -234,14 +234,42 @@ WHEN a whole group of checks of a call is partial THE SYSTEM SHALL report it in 
 
 - `{kind: "go_module_index_unavailable"}` from `check_manifest`, `resolve_latest` and `suggest_update`: the OSV endpoint is the operator's, the Go module index is unavailable and a `+incompatible` version was sent to OSV (#2620).
 - `{kind: "operator_routing", setting}` from `check_manifest`: an operator setting may send the manifest's packages to another source, so they were not checked against public registries (FR-020). `setting` names a variable or kind of file, never a value, host or path.
+- `{kind: "index_source_unread", source}` from `check_manifest`: without such a setting, a file or include that may name a package index was not read and packages were looked up publicly (PyPI only; #2662). At most 20 per call, one per distinct shown `source`; never given together with `operator_routing`.
+- `{kind: "index_sources_omitted", count}` from `check_manifest`, once: how many more unread sources there are.
+
+`source` is credential-redacted and sanitized:
+
+| Where the source comes from | Shown as |
+|---|---|
+| A file inside the root | `./relative/path` |
+| A file outside the root | `<outside workspace>/<file name>` |
+| An include in the manifest, or in a file inside the root | as written; an absolute path or `file:` URL follows the two rows above |
+| An include in a file outside the root | `<outside workspace>` only |
+| A shortened absolute path or `file:` URL that leaves the root | `<outside workspace>` only |
+
+For unsaved text, a source that lies outside the root is not listed at all, so the reply tells nothing about files there. A network share is never resolved.
 
 **Priority**: must
 
 ### FR-020
 
-WHEN an operator's environment variable or user- or machine-level file sends the PyPI, Bundler, Dart, Composer, Maven or Gradle packages of a project to another source, or cannot be read or understood, THE SYSTEM SHALL, except in the PyPI sole-index case below, report the affected dependencies as unresolved-repository in `deps-lsp`, `deps-cli` and `check_manifest`, ask no public registry for them, and name each responsible setting once (stderr at exit, one editor message per session, `coverage_notices`) (#2614; approved by the user). The evidence is that of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]]. For PyPI, an index chain that ends at or names `pypi.org` is dropped too. Unsaved text reads no project file. Without such a setting, results are unchanged, except that PyPI declarations read outside the manifest keep their dependencies unresolved ([[033-pypi-private-index-support/spec#Amendment r6: what a declaration says, more operator settings, other ecosystems (#2660, #2651, #2641, #2640)|033 r6]]). An index declaration that cannot be read does not by itself stop a public lookup without such a setting; `deps-lsp` and `deps-cli` name the unread file, and `check_manifest` shows no such note.
+WHEN an operator's environment variable or user- or machine-level file sends the PyPI, Bundler, Dart, Composer, Maven or Gradle packages of a project to another source, or cannot be read or understood, THE SYSTEM SHALL, except in the PyPI sole-index case below, report the affected dependencies as unresolved-repository in `deps-lsp`, `deps-cli` and `check_manifest`, ask no public registry for them, and name each responsible setting once (stderr at exit, one editor message per session, `coverage_notices`) (#2614; approved by the user). The evidence is that of [[110-mcp-library-docs/spec#NFR-SEC-007|110 NFR-SEC-007]]. For PyPI, an index chain that ends at or names `pypi.org` is dropped too. Unsaved text reads no project file. Without such a setting, results are unchanged, except that PyPI declarations read outside the manifest keep their dependencies unresolved ([[033-pypi-private-index-support/spec#Amendment r6: what a declaration says, more operator settings, other ecosystems (#2660, #2651, #2641, #2640)|033 r6]]). An index declaration that cannot be read does not by itself stop a public lookup without such a setting; `deps-lsp` and `deps-cli` name the unread file, and `check_manifest` reports it as `index_source_unread` (FR-019).
 
-WHEN the supported PyPI settings replace the default index with one usable URL and every other routing setting is silent, `deps-lsp` and `deps-cli` SHALL look up the plain registry dependencies at that index and ask no public registry for them; `check_manifest` SHALL still report them as unresolved-repository and send no request to that index ([[033-pypi-private-index-support/spec#Amendment r5: operator index (#2631)|033 r5]]; #2631; amendment approved by the user). `deps-lsp` and `deps-cli` likewise query the sole operator index of Dart, Composer, Bundler and Maven (033 r6 FR-029; #2640); `check_manifest` sends no request to it either. Gradle stays unresolved.
+WHEN the supported PyPI settings replace the default index with one usable URL and every other routing setting is silent, `deps-lsp` and `deps-cli` SHALL look up the plain registry dependencies at that index and ask no public registry for them; `check_manifest` SHALL still report them as unresolved-repository and send no request to that index (`resolve_latest` may ask it, FR-021) ([[033-pypi-private-index-support/spec#Amendment r5: operator index (#2631)|033 r5]]; #2631; amendment approved by the user). `deps-lsp` and `deps-cli` likewise query the sole operator index of Dart, Composer, Bundler and Maven (033 r6 FR-029; #2640); `check_manifest` sends no request to it either. Gradle stays unresolved.
+
+**Priority**: must
+
+### FR-021
+
+WHEN `resolve_latest` keeps a name off public registries (FR-010) and the name's plain lookup source is the default registry THE SYSTEM SHALL ask the one registry the operator configured that serves it, and SHALL fail with `private_source` when no one source can be told (#2575). No input names a registry or URL, and no output or failure contains the URL, host, alias or setting value.
+
+- **PyPI, Dart, Composer, Bundler, Maven**, with or without `path`: the sole operator index of FR-020. It is asked only if the index serves every tool of the ecosystem, the manifest of `path` leaves the package at its default source (the workspace root manifests too, when there is no `path` or it does not declare the package), and every declaration in those manifests has that source.
+- **Cargo**, only with a `path` that declares the crate (directly, renamed with `package =`, or inherited with `workspace = true`): all declarations have one source, a non-mirroring alternate registry that the user's own Cargo configuration declares ([[023-cargo-custom-registries/spec|spec 023]] FR-004). No token is sent, redirects stay within the registry's own URL prefix, and cached responses are not shared with authenticated ones; a registry that needs a login gives `registry_unavailable`.
+- **Alias case**: a manifest that declares the crate directly and also inherits it under an alias from another registry is answered from the direct declaration. A crate inherited through a renamed entry of the workspace root is refused.
+- Where the version list cannot answer a `requirement`, the operator registry is asked under the rules of FR-010.
+- `latest_advisories` for such a pick is `unchecked` with `private_source`, never `clean`.
+- 404 gives `package_not_found`, except from a Bundler mirror, which gives `registry_unavailable`; 401, 403, 5xx and a redirect to another origin give `registry_unavailable`. There is no public fallback.
+- Every other ecosystem, and `check_manifest`, `suggest_update` and `library_docs`, ask no operator registry here. Go and GitLab CI keep their FR-010 routing.
 
 **Priority**: must
 
@@ -272,7 +300,7 @@ Incomplete checks are never presented as clean: the coverage block reports `regi
 | Virtual path | Agent-given relative name of unsaved text | printable ASCII, relative, at most 4096 bytes |
 | Dependency report | One row of `check_manifest` | name, requirement, in-use, latest, latest-satisfying, licenses, trust, findings |
 | Tool failure | Structured error | kind, message |
-| Coverage notice | A partial group of checks | kind, setting |
+| Coverage notice | A partial group of checks | kind, setting, source or count |
 
 `check_manifest` returns at most 5000 dependencies per manifest and reports `truncated_at` beyond that. There is no pagination, so a very large result may exceed a client's tool-output limit.
 
@@ -343,7 +371,7 @@ None.
 | Issue | Limitation |
 |-------|------------|
 | #2573 | No Zed context server |
-| #2575 | `resolve_latest` cannot use private or alternate registries |
+| #2692 | `resolve_latest` asks no operator registry for npm, Deno, NuGet, Gradle, Cargo mirrors, or Cargo alternate registries without a `path` that declares the crate (such a name is looked up on crates.io); a crate inherited through a renamed workspace root entry is refused |
 | #2631 | `check_manifest` never queries operator-configured indexes |
 
 #2614, #2615, #2617 and #2620 are resolved by [[109-mcp-server/changes/archive/2026-12-23-routing-batch|delta 2026-12-23]].
