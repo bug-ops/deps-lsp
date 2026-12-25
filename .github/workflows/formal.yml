@@ -110,3 +110,39 @@ jobs:
         run: mise run formal:diff
         env:
           PROPTEST_CASES: "20000"
+
+  # No checkout here: this job holds `issues: write`, and the other jobs run project proof code.
+  report-failure:
+    name: report-failure
+    needs: [formal-build, formal-verify, formal-diff]
+    # A job that exceeds `timeout-minutes` ends as `cancelled`, not `failure`.
+    if: >-
+      always() && github.event_name == 'schedule' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: File or update tracking issue on failure
+        run: |
+          # Exported: `gh --jq` takes no `--arg`, so the filter reads it through `env`.
+          export title="formal: scheduled verification run failed"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="Scheduled formal verification run ${run_url} failed or was cancelled.
+
+          Job results: formal-build \`${BUILD_RESULT}\`, formal-verify \`${VERIFY_RESULT}\`, formal-diff \`${DIFF_RESULT}\`.
+
+          This workflow (\`.github/workflows/formal.yml\`) rebuilds and verifies the Lean proofs nightly and runs the differential tests with more cases than on pull requests. See the run log: a \`formal-diff\` failure can be a divergence between the Rust code and the Lean model."
+          # The search is fuzzy, so only an exact title match counts as the existing issue.
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "in:title \"${title}\"" --state open --json number,title --jq 'map(select(.title == env.title)) | .[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --label bug --label testing-infra --label P2
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_RESULT: ${{ needs.formal-build.result }}
+          VERIFY_RESULT: ${{ needs.formal-verify.result }}
+          DIFF_RESULT: ${{ needs.formal-diff.result }}
