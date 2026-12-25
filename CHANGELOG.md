@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
+- **deps-core, composer, npm, deno**: a leading `v` on the latest version or a caret requirement no longer reports the dependency outdated (#2683)
 - **deps-lsp**: package-name completion offers nothing when routing keeps the name off the public registry or no state of the manifest can be read (#2679)
 - **swift, pre-commit, github-actions**: a name the project takes from another git host, a local path or (Swift) a computed URL is no longer looked up on GitHub (#2679)
 - **pypi**: dependencies under `no-index`, excluded from PyPI by PDM package rules, or with a non-index `[tool.uv.sources]` entry get no versions or advisories (#2679)

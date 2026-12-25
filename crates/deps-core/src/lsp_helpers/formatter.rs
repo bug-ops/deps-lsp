@@ -1422,6 +1422,14 @@ fn strip_version_suffix(version: &str) -> &str {
     &version[..cut]
 }
 
+/// The dot-separated components of a caret operand or candidate version, without its leading
+/// `v` (Composer publishes `v8.2.2`, #2683) or its prerelease/build suffix.
+fn caret_components(version: &str) -> Vec<&str> {
+    strip_version_suffix(crate::github::normalize_tag(version))
+        .split('.')
+        .collect()
+}
+
 /// `requirement` with every simple `^X.Y.Z` token replaced by its major-wide range
 /// (`>=X.0.0 <A.B.C`, the caret's exclusive upper bound), or `None` when no token was replaced.
 ///
@@ -1439,7 +1447,7 @@ fn relax_caret_floors(requirement: &str, bound_sep: &str) -> Option<String> {
         let (token, tail) = rest.split_at(rest.find(is_sep).unwrap_or(rest.len()));
         let (sep, next) = tail.split_at(tail.find(|c: char| !is_sep(c)).unwrap_or(tail.len()));
         let bound = token.strip_prefix('^').and_then(|body| {
-            let parts: Vec<&str> = strip_version_suffix(body).split('.').collect();
+            let parts = caret_components(body);
             let effective = truncate_at_wildcard(&parts);
             if effective.is_empty() {
                 return None;
@@ -1486,9 +1494,8 @@ fn caret_admits_up_to_date(latest: &str, requirement: &str) -> Option<bool> {
     }) {
         return None;
     }
-    let req = strip_version_suffix(req);
-    let req_parts: Vec<&str> = req.split('.').collect();
-    let ver_parts: Vec<&str> = strip_version_suffix(latest).split('.').collect();
+    let req_parts = caret_components(req);
+    let ver_parts = caret_components(latest);
 
     match (req_parts.first(), ver_parts.first()) {
         (Some(r), Some(v)) if is_wildcard_component(r) || r == v => {}
@@ -1906,11 +1913,9 @@ pub trait RequirementResolution: Send + Sync {
         // `deps-composer`'s own `satisfies_caret`).
         if let Some(req) = requirement.strip_prefix('^') {
             // Collapses a prerelease/build-suffixed requirement floor (`^1.5.0-beta.1`) to its
-            // numeric core, same simplification `strip_version_suffix` already applies to
-            // candidates (#1637).
-            let req = strip_version_suffix(req);
-            let req_parts: Vec<&str> = req.split('.').collect();
-            let ver_parts: Vec<&str> = strip_version_suffix(version).split('.').collect();
+            // numeric core, the same simplification applied to candidates (#1637).
+            let req_parts = caret_components(req);
+            let ver_parts = caret_components(version);
 
             // Must have same major version — an `x`/`X`/`*` major component (e.g. `^x.5.0`,
             // vanishingly rare in practice) matches any candidate major.
@@ -4487,6 +4492,49 @@ mod tests {
         );
     }
 
+    /// #2683: a leading `v` on either side must not change a caret verdict.
+    #[test]
+    fn test_caret_ignores_leading_v() {
+        for (requirement, latest, expected) in [
+            ("^8.0", "v8.2.2", RequirementStatus::UpToDate),
+            ("^8.0", "V8.2.2", RequirementStatus::UpToDate),
+            ("^v8.0", "8.2.2", RequirementStatus::UpToDate),
+            ("^v8.0", "v8.2.2", RequirementStatus::UpToDate),
+            ("^8", "v8.2.2", RequirementStatus::UpToDate),
+            ("^8.0", "v9.0.0", RequirementStatus::Outdated),
+            ("^0.3", "v0.3.5", RequirementStatus::UpToDate),
+            ("^0.3", "v0.4.0", RequirementStatus::Outdated),
+        ] {
+            assert_eq!(
+                MOCK_FORMATTER.requirement_status(
+                    &VersionReq::new(requirement),
+                    &ConcreteVersion::new(latest)
+                ),
+                expected,
+                "{requirement} vs {latest}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_version_satisfies_requirement_caret_ignores_leading_v() {
+        for (requirement, version, expected) in [
+            ("^8.0", "v8.2.2", true),
+            ("^v8.0", "8.2.2", true),
+            ("^8.3", "v8.2.2", false),
+            ("^8.0", "v9.0.0", false),
+        ] {
+            assert_eq!(
+                MOCK_FORMATTER.version_satisfies_requirement(
+                    &ConcreteVersion::new(version),
+                    &VersionReq::new(requirement)
+                ),
+                expected,
+                "{requirement} vs {version}"
+            );
+        }
+    }
+
     #[test]
     fn test_build_metadata_policy_defaults_to_ignored() {
         assert_eq!(
@@ -5234,6 +5282,10 @@ mod tests {
         assert_eq!(
             relax_caret_floors("^1.5, <1.9", ", ").as_deref(),
             Some(">=1.0.0, <2.0.0, <1.9")
+        );
+        assert_eq!(
+            relax_caret_floors("^v1.5 <1.9", " ").as_deref(),
+            Some(">=1.0.0 <2.0.0 <1.9")
         );
         assert_eq!(relax_caret_floors("^x", " "), None);
         assert_eq!(relax_caret_floors(">=1 <2", " "), None);

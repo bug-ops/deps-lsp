@@ -1843,6 +1843,13 @@ mod tests {
             .is_requirement_up_to_date(&VersionReq::new(requirement), &ConcreteVersion::new(latest))
     }
 
+    /// #2683: npm accepts `^v1.2.3`.
+    #[test]
+    fn test_is_requirement_up_to_date_caret_v_prefixed_requirement() {
+        assert!(npm_up_to_date("^v1.2.3", "1.5.0"));
+        assert!(!npm_up_to_date("^v1.2.3", "2.0.0"));
+    }
+
     /// #1656: shapes the shared default heuristic misread as outdated.
     #[test]
     fn test_is_requirement_up_to_date_admitting_shapes() {

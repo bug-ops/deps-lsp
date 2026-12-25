@@ -4556,6 +4556,23 @@ mod tests {
         assert!(!up_to_date("^1.5 <1.9", "1.9.5"));
     }
 
+    /// #2683: Packagist keeps the published `v`, which a caret requirement must ignore.
+    #[test]
+    fn test_classify_requirement_status_caret_v_prefixed_latest() {
+        let status = |requirement: &str, latest: &str| {
+            ComposerFormatter
+                .requirement_status(&VersionReq::new(requirement), &ConcreteVersion::new(latest))
+        };
+        for requirement in ["^8.0", "^v8.0", "^7.0 || ^8.0"] {
+            assert_eq!(
+                status(requirement, "v8.2.2"),
+                RequirementStatus::UpToDate,
+                "{requirement}"
+            );
+        }
+        assert_eq!(status("^7.0", "v8.2.2"), RequirementStatus::Outdated);
+    }
+
     #[test]
     fn test_osv_package_name_empty_name_is_skipped() {
         let f = ComposerFormatter;
