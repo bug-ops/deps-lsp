@@ -1,0 +1,10 @@
+event: formal_candidates_marked
+id: evt-2026-12-24T21-54-35Z-formal_candidates_marked
+created: "2026-12-24T21:54:35Z"
+package: Deps
+commit: "0f9e9b156814a8373576af600d4c00cfca8dc1bd"
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-006, VORD-007, VORD-008, VORD-009, VORD-010, VORD-011, VORD-012]
+spec: specs/112-version-order-formal-phase-2/spec.md
+statements_sha256: "08572bc475aef2b41a873fa7ac898cf6b9dcfd57029b96f4ade2635087beefeb"
