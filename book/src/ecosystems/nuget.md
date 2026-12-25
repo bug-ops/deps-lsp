@@ -253,6 +253,17 @@ routed by a `<packageSourceMapping>` group is private: it is not scanned either,
 **Order inside one file**: `<clear/>` in `<packageSources>` applies where it stands. An `<add>` or
 `<remove>` before it in the same file has no effect, and those after it apply.
 
+`<clear/>` also works in `<disabledPackageSources>`, `<packageSourceCredentials>` and
+`<packageSourceMapping>`. It drops the entries before it in the same file, and those of project
+files farther from the manifest; entries after it, and those of nearer files, stay. A `<clear/>`
+inside a `<packageSource>` of the mapping does not count.
+
+A project file's `<clear/>` never removes the credentials or disabled sources of your user profile.
+After a mapping `<clear/>`, your profile's mapping rules stay too, so a repository cannot get a
+privately mapped name asked elsewhere. The exception is a profile rule that names `nuget.org`: it
+is dropped, because it would send the repository's own private names there. NuGet itself rejects a
+file with `<clear/>` in `<packageSourceCredentials>`; here it applies as in the other sections.
+
 **Additive by default**: a `NuGet.Config` with no `<clear/>` adds its declared
 sources alongside the implicit `api.nuget.org` source, matching `nuget.exe`'s
 own default-source-preservation behavior — a package present only on the new
@@ -273,9 +284,8 @@ without honoring it, an internal package name could still be looked up against
 `api.nuget.org` on a cache miss. `<packageSourceMapping>` rules are merged
 across the same root-to-leaf ancestor chain as `<packageSources>` — a broader
 ancestor mapping rule is never silently dropped by a narrower leaf file's own
-mapping (a leaf-level `<clear/>` inside `<packageSourceMapping>` itself is not
-honored — see Known Limitations below). A mapping key that is the literal
-`nuget.org` and names no declared `<packageSources>` entry resolves to the
+mapping. Only an explicit `<clear/>` drops the rules of farther project files. A mapping key that is the
+literal `nuget.org` and names no declared `<packageSources>` entry resolves to the
 real public feed rather than failing closed — the common real-world shape,
 since `nuget.org` itself typically lives in the machine/user-profile config
 this feature does not read.
@@ -407,11 +417,6 @@ now closed, not accepted risk:
   manifests immediately and purges an already-registered `AlternateRegistry`
   chain (issue #592) — only a direct `NuGet.Config` file edit still needs a
   reparse to be picked up.
-- `<packageSourceMapping><clear/>` is not honored — mapping rules only ever
-  accumulate across the ancestor chain, never reset, even by a leaf file's own
-  `<clear/>` inside that element. Deliberate: undoing the merge-not-nearest-wins
-  fix for this one element needs its own empirical verification against real
-  NuGet first.
 - Authentication is user-profile-tier only (see above) — a repo-tier
   `NuGet.Config` can never carry a credential, even opt-in: a cloned
   repository controls both the credential-shaped value and the destination

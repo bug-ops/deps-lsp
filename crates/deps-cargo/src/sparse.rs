@@ -31,7 +31,7 @@ use crate::config::{RegistryIndex, RegistryTrust};
 use crate::types::CargoVersion;
 use deps_core::{
     DepsError, HttpCache, RegistryEndpoint, Result,
-    cache::{CredentialHeader, RequestAuth},
+    cache::{CredentialHeader, CredentialPartition, RequestAuth},
     lsp_helpers::warn_rejected_value,
     net_policy::TrustedPrefix,
 };
@@ -218,6 +218,11 @@ fn parse_index_json(data: &[u8]) -> Result<Vec<CargoVersion>> {
     Ok(versions_with_parsed.into_iter().map(|(v, _)| v).collect())
 }
 
+/// Cache partition of [`IndexTransport::Confined`]. It keeps those responses apart from the plain
+/// per-URL entry, whose transport follows redirects to other origins and may have stored what
+/// such a redirect served.
+const CONFINED_PARTITION: CredentialPartition = CredentialPartition::new(1);
+
 /// Client for one sparse-index registry — crates.io's own index or an alternate/private
 /// one resolved from `.cargo/config.toml`.
 ///
@@ -249,6 +254,9 @@ enum IndexTransport {
     /// A credentialed request over an origin-confined transport, so the header cannot survive a
     /// cross-origin redirect.
     TrustedOrigin(deps_core::secret::AuthorizationValue),
+    /// An anonymous request to a Trusted index whose credential is withheld: redirects stay
+    /// under the index's own prefix.
+    Confined,
     /// An anonymous request to a Trusted index, over the system-proxy Baseline egress.
     System,
     /// An anonymous request to a workspace-declared index, over the guarded egress whose
@@ -262,6 +270,7 @@ impl IndexTransport {
             (Some(token), _) => {
                 Self::TrustedOrigin(deps_core::secret::cargo_token_header(token.as_redacted()))
             }
+            (None, RegistryTrust::Trusted) if index.is_confined() => Self::Confined,
             (None, RegistryTrust::Trusted) => Self::System,
             (None, RegistryTrust::WorkspaceDeclared) => Self::Workspace,
         }
@@ -303,7 +312,9 @@ impl SparseIndexClient {
     #[must_use]
     pub(crate) const fn trust(&self) -> RegistryTrust {
         match self.transport {
-            IndexTransport::TrustedOrigin(_) | IndexTransport::System => RegistryTrust::Trusted,
+            IndexTransport::TrustedOrigin(_)
+            | IndexTransport::Confined
+            | IndexTransport::System => RegistryTrust::Trusted,
             IndexTransport::Workspace => RegistryTrust::WorkspaceDeclared,
         }
     }
@@ -315,6 +326,11 @@ impl SparseIndexClient {
     #[cfg(test)]
     pub(crate) const fn has_auth(&self) -> bool {
         matches!(self.transport, IndexTransport::TrustedOrigin(_))
+    }
+
+    /// Whether this client asks an operator-declared index without its credential.
+    pub(crate) const fn is_confined(&self) -> bool {
+        matches!(self.transport, IndexTransport::Confined)
     }
 
     /// Fetches all versions for a crate from the sparse index.
@@ -405,6 +421,12 @@ impl SparseIndexClient {
                     .get_cached_trusted_origin(url, &self.base, auth, None)
                     .await
             }
+            IndexTransport::Confined => {
+                let auth = RequestAuth::anonymous(Some(CONFINED_PARTITION));
+                self.cache
+                    .get_cached_trusted_origin(url, &self.base, auth, None)
+                    .await
+            }
             IndexTransport::System => self.cache.get_cached(url).await,
             IndexTransport::Workspace => self.cache.get_cached_workspace(url).await,
         }
@@ -450,7 +472,9 @@ mod tests {
             let trust = index.trust();
             let client = SparseIndexClient::new(index, Arc::new(HttpCache::new()), "t");
             let expected = match client.transport {
-                IndexTransport::TrustedOrigin(_) | IndexTransport::System => EgressTier::Baseline,
+                IndexTransport::TrustedOrigin(_)
+                | IndexTransport::Confined
+                | IndexTransport::System => EgressTier::Baseline,
                 IndexTransport::Workspace => EgressTier::Guarded,
             };
             assert_eq!(expected, transport_egress);

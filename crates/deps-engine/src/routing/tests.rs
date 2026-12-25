@@ -3200,3 +3200,58 @@ fn anything_but_a_sole_replacement_keeps_packages_unresolved() {
         );
     }
 }
+
+#[test]
+fn a_project_keeps_the_default_only_when_its_own_files_move_nothing() {
+    let moved = [
+        (
+            EcosystemId::Pypi,
+            "requirements.txt",
+            "--index-url https://r.invalid/simple\nwidget\n",
+        ),
+        (
+            EcosystemId::Bundler,
+            "Gemfile",
+            "source 'https://r.invalid'\n",
+        ),
+        (
+            EcosystemId::Composer,
+            "composer.json",
+            r#"{"repositories":[{"type":"composer","url":"https://r.invalid"}]}"#,
+        ),
+        (
+            EcosystemId::Maven,
+            "pom.xml",
+            "<project><repositories><repository><id>r</id><url>https://r.invalid</url>\
+             </repository></repositories></project>",
+        ),
+    ];
+    let name = PackageName::new("widget");
+    // An operator's setting is not judged.
+    let fixture = Fixture::new().var("PIP_INDEX_URL", "https://mirror.invalid/simple");
+    let oracle = fixture.oracle();
+    for (ecosystem, file, content) in moved {
+        let path = fixture.workspace.path().join(file);
+        let keeps = |content| {
+            let scope = RoutingScope::Manifest {
+                path: &path,
+                content,
+            };
+            oracle.project_keeps_default(ecosystem, &name, scope)
+        };
+        let plain = match ecosystem {
+            EcosystemId::Composer => "{}",
+            EcosystemId::Maven => "<project/>",
+            _ => "",
+        };
+        assert!(keeps(plain), "{ecosystem:?}");
+        assert!(!keeps(content), "{ecosystem:?}");
+    }
+    assert!(oracle.project_keeps_default(EcosystemId::Dart, &name, RoutingScope::WorkspaceRoot));
+    for ecosystem in [EcosystemId::Cargo, EcosystemId::Npm, EcosystemId::NuGet] {
+        assert!(
+            !oracle.project_keeps_default(ecosystem, &name, RoutingScope::WorkspaceRoot),
+            "{ecosystem:?}"
+        );
+    }
+}

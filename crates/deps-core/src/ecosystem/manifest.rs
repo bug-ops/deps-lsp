@@ -265,6 +265,10 @@ impl<E: TypedEcosystem> ParseResult for EcosystemManifest<E> {
     fn dynamic_watched_paths(&self) -> Vec<crate::ecosystem::DynamicWatch> {
         self.parsed.dynamic_watched_paths()
     }
+
+    fn unread_index_sources(&self) -> Vec<crate::operator_routing::UnreadSource> {
+        self.parsed.unread_index_sources()
+    }
 }
 
 impl<E: TypedEcosystem> crate::sealed::ParsedManifest for EcosystemManifest<E> {}
@@ -561,6 +565,10 @@ mod tests {
                 crate::WatchedConfigEffect::ChangesRouting,
             )]
         }
+
+        fn unread_index_sources(&self) -> Vec<crate::operator_routing::UnreadSource> {
+            vec![crate::operator_routing::UnreadSource::new("pins.txt")]
+        }
     }
 
     impl TypedParseResult for Fixture {
@@ -598,6 +606,10 @@ mod tests {
         let watches = outer.dynamic_watched_paths();
         assert_eq!(watches.len(), 1);
         assert_eq!(watches[0].path, Path::new("/project/deps/custom.toml"));
+        assert_eq!(
+            outer.unread_index_sources(),
+            [crate::operator_routing::UnreadSource::new("pins.txt")]
+        );
     }
 
     #[test]

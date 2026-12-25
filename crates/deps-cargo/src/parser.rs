@@ -30,12 +30,13 @@
 //! ```
 
 use crate::config::{
-    ConfigFileCache, NativeScope, RegistryIndex, RegistryIndexError, SourceReplacement,
-    strip_sparse_prefix,
+    ConfigFileCache, NativeScope, RegistryCredentials, RegistryIndex, RegistryIndexError,
+    SourceReplacement, strip_sparse_prefix,
 };
 use crate::types::{
     CargoDependency, CargoDependencySection, CustomRegistryOrigin, DependencySource,
 };
+use deps_core::config_trust::OperatorPath;
 use deps_core::native_cooldown::{NativeCooldown, RepositoryScope};
 use deps_core::net_policy::{
     EnvSource, ProcessEnv, RegistryAccessPolicy, RegistryRejectionClassifier,
@@ -160,6 +161,8 @@ pub struct CargoParseContext {
     /// The user's home directory, whose `.cargo/config.toml` is never read for a publish-age
     /// window: it is not part of the repository.
     user_home: Option<UserHome>,
+    /// Whether resolved indexes keep the operator's token.
+    registry_credentials: RegistryCredentials,
 }
 
 impl Default for CargoParseContext {
@@ -200,7 +203,34 @@ impl CargoParseContext {
             env: Arc::new(ProcessEnv),
             native_cooldown: Arc::new(AtomicToggle::new(NativeCooldownMode::default())),
             user_home: UserHome::current().cloned(),
+            registry_credentials: RegistryCredentials::default(),
         }
+    }
+
+    /// Selects whether the indexes this context's parses resolve keep the operator's token
+    /// ([`RegistryCredentials::Attach`], the default) or are asked without it. Withholding also
+    /// lets `<home>/.cargo/config.toml` count as the user's own when `CARGO_HOME` is unset.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_cargo::config::RegistryCredentials;
+    /// use deps_cargo::parser::CargoParseContext;
+    ///
+    /// let _ctx = CargoParseContext::default().with_registry_credentials(
+    ///     RegistryCredentials::Withhold {
+    ///         workspace_root: "/work/project".into(),
+    ///     },
+    /// );
+    /// ```
+    #[must_use]
+    pub fn with_registry_credentials(mut self, credentials: RegistryCredentials) -> Self {
+        self.registry_credentials = credentials;
+        self
+    }
+
+    pub(crate) const fn registry_credentials(&self) -> &RegistryCredentials {
+        &self.registry_credentials
     }
 
     /// Test-only: reads `CARGO_HOME` and `CARGO_REGISTRIES_*` from `env` instead of the process
@@ -515,7 +545,11 @@ fn resolve_alternate_registries(
     // A literal `registry-index` URL is classified like any other: against what the operator
     // declared, so a URL equal to a `$CARGO_HOME` registry is Trusted and gets its credential.
     let env = &*ctx.env;
-    let cargo_home_path = crate::config::cargo_home_config_path_with_env(env);
+    let cargo_home_path = crate::config::user_config_path_with_env(
+        env,
+        &ctx.registry_credentials,
+        OperatorPath::home().as_ref(),
+    );
     let operator =
         crate::config::cargo_operator_with_env(cargo_home_path.as_ref(), &ctx.config_cache, env);
 

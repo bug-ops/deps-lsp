@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: `CoverageGap` gains `InvalidAdvisoryRecord`, and `CoverageGap::ALL` has seven elements (#2658) (#2723)
 - **deps-core, deps-pypi**: `PipSource::UnreadInclude` carries its target, `OperatorNoticeCause` gains `SourceUnread`, `OperatorNotice::setting` returns an `Option`, and `DepsError` gains `IndexEntryMissing` (#2660, #2640, #2682)
 - **deps-cli**: `ReleaseAgeNote` gains `NoPublishDate` (#2640, #2682)
 - **deps-core, deps-cli**: `RewriteRestriction`, `VulnFixSkip` and `NotEditable` gain `CentralVersion` (#2655, #2682)
@@ -25,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **formal**: Lean 4 model, differential tests and proofs for Composer, Go, Gradle, Dart, Swift and PEP 440 version ordering and ranges (#2670, #2671, #2672, #2673, #2674, #2675, #2713)
 - **ci**: a failed nightly formal verification run files a tracking issue (#2677, #2713)
+- **deps-mcp**: `resolve_latest` asks your own index (PyPI, Dart, Composer, Bundler, Maven) or a Cargo registry declared by the manifest in `path`, without its token, for a name it keeps off public registries; `~/.cargo/config.toml` counts when `CARGO_HOME` is unset (#2575) (#2723)
+- **deps-mcp**: `check_manifest` reports `index_source_unread` and `index_sources_omitted` coverage notices for index declarations that were not read (#2662) (#2723)
 - **deps-cli, deps-lsp**: more operator PyPI settings are followed (pip, uv, PDM and Pipenv files and variables) when they name one anonymous replacement index (#2641, #2682)
 - **deps-cli, deps-lsp**: anonymous operator mirrors are queried for Dart, Composer, Bundler and Maven (#2640, #2682)
 - **formal**: Lean 4 model, oracle, differential tests and proofs for Maven, NuGet and RubyGems version ordering and ranges (#2642, #2682)
@@ -59,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **deps-core, composer, npm, deno**: a leading `v` on the latest version or a caret requirement no longer reports the dependency outdated (#2687)
+- **deps-cli, deps-lsp**: under an operator PyPI index, the notice names the unread file or include that keeps the index from being queried (#2678) (#2723)
+- **deps-nuget**: `<clear/>` in `disabledPackageSources`, `packageSourceCredentials` and `packageSourceMapping` drops the earlier entries (user-profile mapping rules are kept unless they name nuget.org, and user-profile credentials are kept), and is no longer read as a credentialed source (#2663) (#2723)
+- **deps-maven, deps-gradle**: a security fix keeps the `-jre` or `-android` build when the registry latest is the other build of the same version (#2664) (#2723)
+- **deps-gradle**: an open version catalog is reanalyzed when a build script is created beside it in a build without `settings.gradle` (#2652) (#2723)
+- **deps-cli**: the summary note for an invalid advisory record names the advisory source instead of truncation or tag lookups (#2658) (#2723)
+- **deps-cli**: `--help` no longer shows internal requirement ids, issue numbers or code names (#2654) (#2723)
+- **CI**: the weekly live registry sweep no longer runs the trybuild compile-fail tests (#2665) (#2723)
 - **deps-lsp**: package-name completion offers nothing when routing keeps the name off the public registry or no state of the manifest can be read (#2679)
 - **swift, pre-commit, github-actions**: a name the project takes from another git host, a local path or (Swift) a computed URL is no longer looked up on GitHub (#2679)
 - **pypi**: dependencies under `no-index`, excluded from PyPI by PDM package rules, or with a non-index `[tool.uv.sources]` entry get no versions or advisories (#2679)

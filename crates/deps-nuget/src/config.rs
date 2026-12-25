@@ -27,7 +27,9 @@
 //!   a root mapping `{CorpFeed: ["MyCompany.*"], nuget.org: ["*"]}` combined with a leaf
 //!   mapping `{nuget.org: ["*"]}` must still route `MyCompany.Internal` to `CorpFeed` — taking
 //!   only the leaf's `*` entire would leak the private package name to `nuget.org`, exactly
-//!   the dependency-confusion attack this feature exists to close. See
+//!   the dependency-confusion attack this feature exists to close. Only a project's explicit
+//!   `<clear/>` drops the farther project files' rules. Unlike in `NuGet`, the user-profile
+//!   rules then stay, except those naming `nuget.org`. See
 //!   `PackageSourceMapping::resolve_keys_for`.
 //! - **A `packageSourceMapping` key resolving to more than one distinct declared source is
 //!   treated as unresolvable, not fanned out to every match.** Source-key matching is
@@ -682,6 +684,32 @@ fn resolve_mapping_source_key<'s>(
     resolved
 }
 
+/// Whether `url` is an address of nuget.org: the V3 index, or a V2 address that older
+/// configurations name.
+fn is_nuget_org_address(url: &str) -> bool {
+    let url = url.trim_end_matches('/');
+    [
+        crate::registry::NUGET_ORG_INDEX_URL,
+        "https://www.nuget.org/api/v2",
+        "https://nuget.org/api/v2",
+    ]
+    .iter()
+    .any(|known| url.eq_ignore_ascii_case(known))
+}
+
+/// Whether a `<packageSourceMapping>` rule naming `key` sends a name to nuget.org, read as
+/// [`NuGetConfig::hops_for_mapping_keys`] reads it: an undeclared `nuget.org` key is the
+/// public feed.
+fn mapping_key_names_nuget_org(key: &str, sources: &[PackageSourceEntry]) -> bool {
+    match resolve_mapping_source_key(key, sources) {
+        Some(entry) => entry
+            .value
+            .as_ref()
+            .is_ok_and(|url| is_nuget_org_address(url.as_str())),
+        None => key.eq_ignore_ascii_case("nuget.org"),
+    }
+}
+
 /// Resolved `NuGet.Config` view for one manifest's directory — the merged result of every
 /// in-repo ancestor `NuGet.Config` (root-to-leaf accumulation, see this module's doc).
 #[derive(Debug, Default)]
@@ -742,17 +770,6 @@ impl NuGetConfig {
         if !self.fallback_folders.is_empty() {
             return false;
         }
-        // The V3 index, and the V2 addresses older configurations name.
-        let nuget_org = |url: &str| {
-            let url = url.trim_end_matches('/');
-            [
-                crate::registry::NUGET_ORG_INDEX_URL,
-                "https://www.nuget.org/api/v2",
-                "https://nuget.org/api/v2",
-            ]
-            .iter()
-            .any(|known| url.eq_ignore_ascii_case(known))
-        };
         let enabled = |entry: &PackageSourceEntry| {
             !matches!(
                 &entry.value,
@@ -762,8 +779,8 @@ impl NuGetConfig {
         let public = |entry: &PackageSourceEntry| {
             !enabled(entry)
                 || match &entry.value {
-                    Ok(url) => nuget_org(url.as_str()),
-                    Err(invalid) => nuget_org(invalid.raw.as_ref()),
+                    Ok(url) => is_nuget_org_address(url.as_str()),
+                    Err(invalid) => is_nuget_org_address(invalid.raw.as_ref()),
                 }
         };
         if self.mapping.is_empty() {
@@ -1272,6 +1289,10 @@ struct TieredCredential {
 /// `MtimeFileCache`), a later, *differently-content* `Arc` can be allocated at the exact same
 /// address, silently colliding two distinct config states onto one fingerprint.
 #[derive(Debug, Default, Clone, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent `<clear/>` flag per section, plus `malformed`"
+)]
 struct RawNuGetConfigFile {
     /// The document could not be parsed, so every declaration in it is lost.
     malformed: bool,
@@ -1288,15 +1309,24 @@ struct RawNuGetConfigFile {
     /// impl-critic) that no later `<clear/>` of the same file drops. Applied after all of
     /// `sources` during accumulation, so a `<remove>` also wins over a later `<add>` of its key.
     removed: Vec<String>,
-    /// `(key, value)` from `<disabledPackageSources><add key=".." value=".."/></...>`.
+    /// `<disabledPackageSources><clear/></disabledPackageSources>`.
+    disabled_cleared: bool,
+    /// `(key, value)` from `<disabledPackageSources><add key=".." value=".."/></...>` that no
+    /// later `<clear/>` of the same file drops.
     disabled: Vec<(String, String)>,
-    /// Child element names under `<packageSourceCredentials>` — never their contents.
+    /// `<packageSourceCredentials><clear/></packageSourceCredentials>`.
+    credentials_cleared: bool,
+    /// Child element names under `<packageSourceCredentials>` — never their contents — that no
+    /// later `<clear/>` of the same file drops.
     credentialed_keys: Vec<String>,
-    /// `(packageSource key, patterns)` from `<packageSourceMapping>`.
+    /// `<packageSourceMapping><clear/></packageSourceMapping>`.
+    mapping_cleared: bool,
+    /// `(packageSource key, patterns)` from `<packageSourceMapping>` that no later `<clear/>`
+    /// of the same file drops.
     mapping: Vec<(String, Vec<String>)>,
     /// Per-credential-element raw `Username`/`ClearTextPassword` literals (issue #561, FR-002)
     /// — one entry per element under `<packageSourceCredentials>` that had a `Start` (not
-    /// self-closing) tag, in document order.
+    /// self-closing) tag and no later `<clear/>` of the same file drops, in document order.
     credentials: Vec<RawCredential>,
 }
 
@@ -1309,6 +1339,17 @@ enum ConfigSection {
     FallbackFolders,
 }
 
+/// Where the parser is within `<packageSourceMapping>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappingScope {
+    /// Directly under the section, where `<clear/>` applies.
+    Section,
+    /// Inside a `<packageSource>` that names a source.
+    Source,
+    /// Inside a `<packageSource>` without a key, whose patterns are ignored.
+    KeylessSource,
+}
+
 /// Parses one `NuGet.Config` file's content into its raw sections. Never fails: a malformed
 /// XML document degrades to an all-default (empty) [`RawNuGetConfigFile`] rather than
 /// propagating a parse error — a syntactically broken config must not crash the LSP or block
@@ -1319,7 +1360,7 @@ enum ConfigSection {
 /// path, unlike a remote registry response.
 #[expect(
     clippy::too_many_lines,
-    reason = "11 mutable section-state flags threaded through one XML event loop"
+    reason = "section state threaded through one XML event loop"
 )]
 fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
     let mut out = RawNuGetConfigFile::default();
@@ -1328,7 +1369,7 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
 
     let mut section: Option<ConfigSection> = None;
     let mut credential_source: Option<String> = None;
-    let mut mapping_source_key: Option<String> = None;
+    let mut mapping_scope = MappingScope::Section;
 
     loop {
         // H1 fix (security review): a malformed document must degrade to the all-default
@@ -1421,6 +1462,10 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                             out.sources.push(add);
                         }
                     }
+                    (Some(ConfigSection::Disabled), "clear") => {
+                        out.disabled_cleared = true;
+                        out.disabled.clear();
+                    }
                     (Some(ConfigSection::Disabled), "add") => {
                         let mut key = String::new();
                         let mut value = String::new();
@@ -1433,6 +1478,17 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                         }
                         if !key.is_empty() {
                             out.disabled.push((key, value));
+                        }
+                    }
+                    // Never a credential key. NuGet itself rejects a file holding it, so
+                    // this follows the other sections (#2663).
+                    (Some(ConfigSection::Credentials), "clear") if credential_source.is_none() => {
+                        out.credentials_cleared = true;
+                        out.credentialed_keys.clear();
+                        out.credentials.clear();
+                        // `<clear></clear>` is skipped like a credential element.
+                        if is_start {
+                            credential_source = Some(local);
                         }
                     }
                     (Some(ConfigSection::Credentials), _) if credential_source.is_none() => {
@@ -1480,14 +1536,26 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                                 key = decode_attr(&attr.value);
                             }
                         }
+                        if is_start {
+                            mapping_scope = if key.is_empty() {
+                                MappingScope::KeylessSource
+                            } else {
+                                MappingScope::Source
+                            };
+                        }
                         if !key.is_empty() {
-                            if is_start {
-                                mapping_source_key = Some(key.clone());
-                            }
                             out.mapping.push((key, Vec::new()));
                         }
                     }
-                    (Some(ConfigSection::Mapping), "package") if mapping_source_key.is_some() => {
+                    (Some(ConfigSection::Mapping), "clear")
+                        if mapping_scope == MappingScope::Section =>
+                    {
+                        out.mapping_cleared = true;
+                        out.mapping.clear();
+                    }
+                    (Some(ConfigSection::Mapping), "package")
+                        if mapping_scope == MappingScope::Source =>
+                    {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == "pattern"
                                 && let Some(last) = out.mapping.last_mut()
@@ -1513,7 +1581,7 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                         section = None;
                     }
                     Some(ConfigSection::Mapping) if local == "packageSource" => {
-                        mapping_source_key = None;
+                        mapping_scope = MappingScope::Section;
                     }
                     Some(ConfigSection::FallbackFolders) if local == "fallbackPackageFolders" => {
                         section = None;
@@ -2067,6 +2135,13 @@ struct AccumulatedConfig {
 /// entirely when `user_profile_sources` is `Disabled` (NFR-005). A repo-tier file's
 /// contribution is unaffected by the flag and always applies in full. `cleared` is sticky for
 /// the rest of the walk once set — see this module's doc.
+///
+/// A project `<clear/>` in `<disabledPackageSources>`, `<packageSourceMapping>` or
+/// `<packageSourceCredentials>` drops that section's entries from the farther project files.
+/// It never unbinds or unsuppresses the operator's credential. After a mapping `<clear/>` the
+/// user-profile rules stay, so a repository cannot get a privately mapped name asked
+/// elsewhere, except those naming nuget.org, which would send the repository's own private
+/// names there.
 fn accumulate_config_tiers(
     ancestors: &[(ConfigTier, Arc<RawNuGetConfigFile>)],
     operator: &OperatorRegistries,
@@ -2080,7 +2155,11 @@ fn accumulate_config_tiers(
     let mut disabled_raw: Vec<(String, String)> = Vec::new();
     let mut repo_credentialed_raw: Vec<String> = Vec::new();
     let mut user_credentialed_raw: Vec<String> = Vec::new();
-    let mut mapping = PackageSourceMapping::default();
+    // Merged after the walk: what a project `<clear/>` keeps of the user-profile rules depends
+    // on every declared source.
+    let mut user_rules: Vec<&(String, Vec<String>)> = Vec::new();
+    let mut project_rules: Vec<&(String, Vec<String>)> = Vec::new();
+    let mut mapping_cleared = false;
 
     // Credential-half accumulators (§3.8) — populated identically regardless of the flag.
     let mut user_credentials: Vec<TieredCredential> = Vec::new();
@@ -2128,6 +2207,9 @@ fn accumulate_config_tiers(
                 }
             }
         } else {
+            if file.credentials_cleared {
+                repo_credentialed_raw.clear();
+            }
             repo_credentialed_raw.extend(file.credentialed_keys.iter().cloned());
         }
 
@@ -2157,11 +2239,29 @@ fn accumulate_config_tiers(
             }
         }
         if tier == ConfigTier::Project {
+            if file.disabled_cleared {
+                disabled_raw.clear();
+            }
             disabled_raw.extend(file.disabled.iter().cloned());
         }
-        for (source_key, patterns) in &file.mapping {
-            mapping.extend(source_key, patterns);
+        match tier {
+            ConfigTier::User => user_rules.extend(&file.mapping),
+            ConfigTier::Project => {
+                if file.mapping_cleared {
+                    project_rules.clear();
+                    mapping_cleared = true;
+                }
+                project_rules.extend(&file.mapping);
+            }
         }
+    }
+
+    if mapping_cleared {
+        user_rules.retain(|(key, _)| !mapping_key_names_nuget_org(key, &sources));
+    }
+    let mut mapping = PackageSourceMapping::default();
+    for (source_key, patterns) in user_rules.into_iter().chain(project_rules) {
+        mapping.extend(source_key, patterns);
     }
 
     AccumulatedConfig {
@@ -6319,5 +6419,251 @@ mod tests {
             config.resolve_source_for(&name),
             DependencySource::UnresolvedRepository
         );
+    }
+
+    // --- #2663: `<clear/>` in every section that takes entries ---
+
+    #[test]
+    fn test_2663_clear_drops_earlier_entries_of_the_same_file() {
+        let raw = parse_nuget_config_raw(
+            r#"<configuration>
+                <disabledPackageSources>
+                    <add key="a" value="true" />
+                    <clear />
+                </disabledPackageSources>
+                <packageSourceCredentials>
+                    <feed><add key="Username" value="u" /></feed>
+                    <clear />
+                </packageSourceCredentials>
+                <packageSourceMapping>
+                    <packageSource key="a"><package pattern="*" /></packageSource>
+                    <clear />
+                </packageSourceMapping>
+            </configuration>"#,
+        );
+
+        assert!(raw.disabled.is_empty());
+        assert!(raw.credentialed_keys.is_empty());
+        assert!(raw.credentials.is_empty());
+        assert!(raw.mapping.is_empty());
+    }
+
+    #[test]
+    fn test_2663_entries_after_an_expanded_clear_survive() {
+        let raw = parse_nuget_config_raw(
+            r#"<configuration>
+                <disabledPackageSources>
+                    <clear></clear>
+                    <add key="b" value="true" />
+                </disabledPackageSources>
+                <packageSourceCredentials>
+                    <clear></clear>
+                    <corp><add key="Username" value="u" /></corp>
+                </packageSourceCredentials>
+                <packageSourceMapping>
+                    <clear></clear>
+                    <packageSource key="b"><package pattern="Corp.*" /></packageSource>
+                </packageSourceMapping>
+            </configuration>"#,
+        );
+
+        assert_eq!(raw.disabled, [("b".to_string(), "true".to_string())]);
+        assert_eq!(raw.credentialed_keys, ["corp"]);
+        assert_eq!(raw.credentials.len(), 1);
+        assert!(raw.credentials[0].username.is_some());
+        assert_eq!(raw.mapping, [("b".to_string(), vec!["Corp.*".to_string()])]);
+    }
+
+    #[test]
+    fn test_2663_clear_inside_a_mapped_package_source_keeps_the_mapping() {
+        let raw = parse_nuget_config_raw(
+            r#"<configuration><packageSourceMapping>
+                <packageSource key="a"><package pattern="*" /><clear /></packageSource>
+                <packageSource key=""><clear /></packageSource>
+            </packageSourceMapping></configuration>"#,
+        );
+
+        assert_eq!(raw.mapping, [("a".to_string(), vec!["*".to_string()])]);
+    }
+
+    const CORP_SOURCE: &str = r#"<packageSources>
+        <add key="corp" value="https://corp.example/v3/index.json" />
+    </packageSources>"#;
+
+    /// Resolves a project whose `NuGet.Config` holds `leaf`, below one holding `parent`.
+    fn resolve_nested(parent: &str, leaf: &str) -> NuGetConfig {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        write_config(
+            root.path(),
+            &format!("<configuration>{parent}</configuration>"),
+        );
+        write_config(&project, &format!("<configuration>{leaf}</configuration>"));
+        resolve(&project, &NuGetConfigCache::new(), &all_policy())
+    }
+
+    #[test]
+    fn test_2663_leaf_clear_drops_what_the_parent_declared_and_not_the_reverse() {
+        for (section, entry) in [
+            (
+                "disabledPackageSources",
+                r#"<add key="corp" value="true" />"#,
+            ),
+            (
+                "packageSourceCredentials",
+                r#"<corp><add key="Username" value="u" /></corp>"#,
+            ),
+        ] {
+            let declared = format!("{CORP_SOURCE}<{section}>{entry}</{section}>");
+            let cleared = format!("<{section}><clear /></{section}>");
+
+            let config = resolve_nested(&declared, &cleared);
+            assert_eq!(config.resolved_chains().len(), 1, "{section}");
+
+            let config = resolve_nested(&cleared, &declared);
+            assert!(config.resolved_chains().is_empty(), "{section}");
+        }
+    }
+
+    #[test]
+    fn test_2663_leaf_clear_drops_the_parent_mapping_and_not_the_reverse() {
+        let declared = format!(
+            r#"{CORP_SOURCE}<packageSourceMapping>
+                <packageSource key="corp"><package pattern="*" /></packageSource>
+            </packageSourceMapping>"#
+        );
+        let cleared = "<packageSourceMapping><clear /></packageSourceMapping>";
+
+        assert!(resolve_nested(&declared, cleared).mapping.is_empty());
+        assert!(!resolve_nested(cleared, &declared).mapping.is_empty());
+    }
+
+    const ALL_CLEARED: &str = r"
+        <disabledPackageSources><clear /></disabledPackageSources>
+        <packageSourceCredentials><clear /></packageSourceCredentials>
+        <packageSourceMapping><clear /></packageSourceMapping>";
+
+    /// Resolves a project that declares `CorpFeed` and clears every section, under
+    /// `user_profile`.
+    fn resolve_cleared_project(user_profile: &str) -> NuGetConfig {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let user_profile = write_user_profile(root.path(), user_profile);
+        write_config(
+            &repo,
+            &format!(
+                r#"<configuration><packageSources>
+                    <add key="CorpFeed" value="https://corp.example/v3/index.json" />
+                </packageSources>{ALL_CLEARED}</configuration>"#
+            ),
+        );
+        resolve_ctx(
+            &repo,
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            Some(&user_profile),
+            UserProfileSources::Enabled,
+        )
+    }
+
+    #[test]
+    fn test_2663_project_clear_keeps_the_user_profile_credential() {
+        let config = resolve_cleared_project(CORP_CRED_USER_PROFILE);
+
+        assert!(config.resolved_chains()[0].hops[0].auth.is_some());
+    }
+
+    #[test]
+    fn test_2663_project_clear_keeps_the_user_profile_credential_suppression() {
+        let config = resolve_cleared_project(&CORP_CRED_USER_PROFILE.replace(
+            "</configuration>",
+            r#"<disabledPackageSources><add key="CorpFeed" value="true" /></disabledPackageSources>
+            </configuration>"#,
+        ));
+
+        assert!(config.resolved_chains().is_empty());
+    }
+
+    #[test]
+    fn test_2663_project_clear_drops_project_mappings_and_keeps_the_user_profile_one() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let project = repo.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let user_profile = write_user_profile(
+            root.path(),
+            r#"<configuration><packageSourceMapping>
+                <packageSource key="user"><package pattern="User.*" /></packageSource>
+            </packageSourceMapping></configuration>"#,
+        );
+        write_config(
+            &repo,
+            r#"<configuration><packageSourceMapping>
+                <packageSource key="parent"><package pattern="Parent.*" /></packageSource>
+            </packageSourceMapping></configuration>"#,
+        );
+        write_config(
+            &project,
+            r#"<configuration><packageSourceMapping>
+                <clear />
+                <packageSource key="leaf"><package pattern="Leaf.*" /></packageSource>
+            </packageSourceMapping></configuration>"#,
+        );
+
+        let config = resolve_ctx(
+            &project,
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            Some(&user_profile),
+            UserProfileSources::Enabled,
+        );
+
+        let keys = |name| config.mapping.resolve_keys_for(name);
+        assert_eq!(keys("user.lib"), Some(vec!["user"]));
+        assert_eq!(keys("leaf.lib"), Some(vec!["leaf"]));
+        assert_eq!(keys("parent.lib"), None);
+    }
+
+    #[test]
+    fn test_2663_project_clear_drops_the_user_profile_rules_naming_nuget_org() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let user_profile = write_user_profile(
+            root.path(),
+            r#"<configuration>
+                <packageSources>
+                    <add key="public" value="https://api.nuget.org/v3/index.json" />
+                </packageSources>
+                <packageSourceMapping>
+                    <packageSource key="nuget.org"><package pattern="*" /></packageSource>
+                    <packageSource key="public"><package pattern="*" /></packageSource>
+                    <packageSource key="user"><package pattern="User.*" /></packageSource>
+                </packageSourceMapping>
+            </configuration>"#,
+        );
+        write_config(
+            &repo,
+            r#"<configuration><packageSourceMapping>
+                <clear />
+                <packageSource key="corp"><package pattern="*" /></packageSource>
+                <packageSource key="nuget.org"><package pattern="Open.*" /></packageSource>
+            </packageSourceMapping></configuration>"#,
+        );
+
+        let config = resolve_ctx(
+            &repo,
+            &NuGetConfigCache::new(),
+            &all_policy(),
+            Some(&user_profile),
+            UserProfileSources::Enabled,
+        );
+
+        let keys = |name| config.mapping.resolve_keys_for(name);
+        assert_eq!(keys("corp.secret"), Some(vec!["corp"]));
+        assert_eq!(keys("user.lib"), Some(vec!["user"]));
+        assert_eq!(keys("open.lib"), Some(vec!["nuget.org"]));
     }
 }

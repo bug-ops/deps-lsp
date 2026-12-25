@@ -18,7 +18,7 @@ pub mod endpoint;
 pub mod pip_files;
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use url::Url;
@@ -447,13 +447,16 @@ pub enum OperatorNoticeCause {
     IndexReturnedNoData,
     /// The operator's index refused an anonymous request.
     IndexRefusedAccess,
-    /// A place that may name an index was not read; the packages were looked up without it.
+    /// A place that may name an index was not read, or holds an option that is not
+    /// recognised; the packages were looked up without it.
     SourceUnread,
 }
 
-/// A file, or a requirements include, that may name a package index and was not read.
+/// A file, or a requirements include, that may name a package index and was not read, or was
+/// read and holds an option that is not recognised.
 ///
-/// Shows the name with any credentials redacted, shortened when very long.
+/// `Display` and `Debug` show the name with any credentials redacted, shortened when very long,
+/// and without a Windows `\\?\` prefix. [`Self::place`] says where it comes from.
 ///
 /// # Examples
 ///
@@ -462,31 +465,235 @@ pub enum OperatorNoticeCause {
 ///
 /// let source = UnreadSource::new("https://user:hunter2@r.example/constraints.txt");
 /// assert_eq!(source.to_string(), "https://***@r.example/constraints.txt");
+/// assert!(!format!("{source:?}").contains("hunter2"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct UnreadSource(String);
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UnreadSource {
+    shown: String,
+    origin: UnreadOrigin,
+    cause: UnreadCause,
+    target: Target,
+}
+
+/// The owned form of a [`NamedPlace`].
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Target {
+    Remote,
+    Path(PathBuf),
+    UnknownFile,
+}
+
+impl Target {
+    /// What `name`, an include as written, names.
+    fn of(name: &str) -> Self {
+        if !pip_files::is_url(name) {
+            return Self::Path(PathBuf::from(name));
+        }
+        let is_file = name
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        if !is_file {
+            return Self::Remote;
+        }
+        url::Url::parse(name)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .map_or(Self::UnknownFile, Self::Path)
+    }
+}
+
+/// What the name of an [`UnreadSource`] points at.
+///
+/// Taken from the name as written, before it is redacted and shortened for display, so that an
+/// adapter can tell where it leads. A path here is never to be shown as it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NamedPlace<'a> {
+    /// A remote URL, which is no place on disk.
+    Remote,
+    /// A path, absolute or relative to the directory of the file that writes it. A `file:` URL
+    /// gives the path it names.
+    Path(&'a Path),
+    /// A `file:` URL that names no path of this machine.
+    UnknownFile,
+}
+
+impl std::fmt::Debug for NamedPlace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Remote => "Remote",
+            Self::Path(_) => "Path(..)",
+            Self::UnknownFile => "UnknownFile",
+        })
+    }
+}
+
+/// Why an [`UnreadSource`] says nothing about indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum UnreadCause {
+    NotRead,
+    UnrecognisedOption,
+}
+
+/// The owned form of an [`UnreadPlace`].
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum UnreadOrigin {
+    Manifest,
+    File(PathBuf),
+    IncludedBy(PathBuf),
+}
+
+/// Where an [`UnreadSource`] comes from.
+///
+/// A path is kept as it is: whoever shows it must first contain it, for instance to the
+/// workspace. `Debug` names the variant only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnreadPlace<'a> {
+    /// The text of the parsed manifest itself.
+    Manifest,
+    /// A file that was not read.
+    File(&'a Path),
+    /// A name an include wrote. The file decides whether it may be shown: the one the include
+    /// is written in, or the included file itself.
+    IncludedBy(&'a Path),
+}
+
+impl std::fmt::Debug for UnreadPlace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Manifest => "Manifest",
+            Self::File(_) => "File(..)",
+            Self::IncludedBy(_) => "IncludedBy(..)",
+        })
+    }
+}
 
 impl UnreadSource {
     /// Longest name kept.
     const MAX_CHARS: usize = 200;
 
-    /// The source named `name`, an include target as written.
-    #[must_use]
-    pub fn new(name: &str) -> Self {
-        let redacted = RedactedUrl::new(name).into_inner();
-        Self(truncate_for_diagnostic(&redacted, Self::MAX_CHARS).into_owned())
+    fn from_origin(name: &str, origin: UnreadOrigin) -> Self {
+        // Redaction would take the `?` of a Windows verbatim prefix for the start of a query.
+        let written = name.strip_prefix(r"\\?\").unwrap_or(name);
+        let redacted = RedactedUrl::new(written).into_inner();
+        Self {
+            shown: truncate_for_diagnostic(&redacted, Self::MAX_CHARS).into_owned(),
+            origin,
+            cause: UnreadCause::NotRead,
+            target: Target::of(name),
+        }
     }
 
-    /// The file at `path`.
+    /// The source named `name`, text of the parsed manifest itself.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        Self::from_origin(name, UnreadOrigin::Manifest)
+    }
+
+    /// The file at `path`, which was not read.
     #[must_use]
     pub fn file(path: &Path) -> Self {
-        Self::new(&path.to_string_lossy())
+        Self {
+            target: Target::Path(path.to_path_buf()),
+            ..Self::from_origin(
+                &path.to_string_lossy(),
+                UnreadOrigin::File(path.to_path_buf()),
+            )
+        }
+    }
+
+    /// The include `target`, as the file `file` writes it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_core::operator_routing::{UnreadPlace, UnreadSource};
+    ///
+    /// let file = Path::new("/srv/pins/base.txt");
+    /// let source = UnreadSource::included_by("${BASE}/x.txt", file);
+    /// assert_eq!(source.to_string(), "${BASE}/x.txt");
+    /// assert_eq!(source.place(), UnreadPlace::IncludedBy(file));
+    /// ```
+    #[must_use]
+    pub fn included_by(target: &str, file: &Path) -> Self {
+        Self::from_origin(target, UnreadOrigin::IncludedBy(file.to_path_buf()))
+    }
+
+    /// The included file at `path`, which was read and holds an option that is not recognised
+    /// and may name an index. A notice says so instead of saying the file was not read.
+    ///
+    /// Its place is [`UnreadPlace::IncludedBy`] the file itself: an include wrote its name,
+    /// possibly in a file whose contents must not be shown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_core::EcosystemId;
+    /// use deps_core::operator_routing::{OperatorRoutes, UnreadPlace, UnreadSource};
+    ///
+    /// let file = Path::new("/srv/pins.txt");
+    /// let source = UnreadSource::unrecognised_option(file);
+    /// assert_eq!(source.place(), UnreadPlace::IncludedBy(file));
+    ///
+    /// let routes = OperatorRoutes::default();
+    /// routes.note_unread(EcosystemId::Pypi, source);
+    /// let notice = routes.take_notices()[0].to_string();
+    /// assert!(notice.contains("pins.txt has an unrecognised option"));
+    /// ```
+    #[must_use]
+    pub fn unrecognised_option(path: &Path) -> Self {
+        Self {
+            cause: UnreadCause::UnrecognisedOption,
+            target: Target::Path(path.to_path_buf()),
+            ..Self::included_by(&path.to_string_lossy(), path)
+        }
+    }
+
+    /// What the name points at, for deciding whether it may be shown.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_core::operator_routing::{NamedPlace, UnreadSource};
+    ///
+    /// // Shown as `pins`, but it leads elsewhere.
+    /// let source = UnreadSource::new("pins?/../../x.txt");
+    /// assert_eq!(source.to_string(), "pins");
+    /// assert_eq!(source.named(), NamedPlace::Path(Path::new("pins?/../../x.txt")));
+    /// assert_eq!(UnreadSource::new("https://r.example/x.txt").named(), NamedPlace::Remote);
+    /// ```
+    #[must_use]
+    pub fn named(&self) -> NamedPlace<'_> {
+        match &self.target {
+            Target::Remote => NamedPlace::Remote,
+            Target::Path(path) => NamedPlace::Path(path),
+            Target::UnknownFile => NamedPlace::UnknownFile,
+        }
+    }
+
+    /// Where the text or file comes from.
+    #[must_use]
+    pub fn place(&self) -> UnreadPlace<'_> {
+        match &self.origin {
+            UnreadOrigin::Manifest => UnreadPlace::Manifest,
+            UnreadOrigin::File(path) => UnreadPlace::File(path),
+            UnreadOrigin::IncludedBy(path) => UnreadPlace::IncludedBy(path),
+        }
     }
 }
 
 impl std::fmt::Display for UnreadSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.shown)
+    }
+}
+
+/// Shows what `Display` shows.
+impl std::fmt::Debug for UnreadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("UnreadSource").field(&self.shown).finish()
     }
 }
 
@@ -593,7 +800,38 @@ enum NoticeSubject {
         setting: OperatorSetting,
         cause: SettingCause,
     },
-    Unread(UnreadSource),
+    Unread(UnreadReport),
+    /// The index `setting` names is not queried because of `source`.
+    IndexUnread {
+        setting: OperatorSetting,
+        source: UnreadReport,
+    },
+}
+
+/// What a notice says about an [`UnreadSource`]: sources reported alike are noticed once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UnreadReport {
+    shown: String,
+    cause: UnreadCause,
+}
+
+impl From<UnreadSource> for UnreadReport {
+    fn from(source: UnreadSource) -> Self {
+        Self {
+            shown: source.shown,
+            cause: source.cause,
+        }
+    }
+}
+
+impl std::fmt::Display for UnreadReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = &self.shown;
+        match self.cause {
+            UnreadCause::NotRead => write!(f, "{shown} was not read"),
+            UnreadCause::UnrecognisedOption => write!(f, "{shown} has an unrecognised option"),
+        }
+    }
 }
 
 /// The causes a setting can raise.
@@ -615,7 +853,9 @@ impl OperatorNotice {
     #[must_use]
     pub const fn setting(&self) -> Option<&OperatorSetting> {
         match &self.subject {
-            NoticeSubject::Setting { setting, .. } => Some(setting),
+            NoticeSubject::Setting { setting, .. } | NoticeSubject::IndexUnread { setting, .. } => {
+                Some(setting)
+            }
             NoticeSubject::Unread(_) => None,
         }
     }
@@ -630,6 +870,7 @@ impl OperatorNotice {
                 SettingCause::IndexRefusedAccess => OperatorNoticeCause::IndexRefusedAccess,
             },
             NoticeSubject::Unread(_) => OperatorNoticeCause::SourceUnread,
+            NoticeSubject::IndexUnread { .. } => OperatorNoticeCause::Rerouted,
         }
     }
 }
@@ -658,8 +899,15 @@ impl std::fmt::Display for OperatorNotice {
             NoticeSubject::Unread(source) => {
                 return write!(
                     f,
-                    "{source} was not read, so an index it may name is ignored and {packages} \
-                     packages were checked as without it"
+                    "{source}, so an index it may name is ignored and {packages} packages were \
+                     checked as without it"
+                );
+            }
+            NoticeSubject::IndexUnread { setting, source } => {
+                return write!(
+                    f,
+                    "{source}, so the {packages} index set by {setting} is not queried and \
+                     packages were not checked"
                 );
             }
         };
@@ -934,7 +1182,84 @@ impl OperatorRoutes {
     /// assert_eq!(routes.take_notices()[0].cause(), OperatorNoticeCause::SourceUnread);
     /// ```
     pub fn note_unread(&self, ecosystem: EcosystemId, source: UnreadSource) {
-        record(&self.notices, ecosystem, NoticeSubject::Unread(source));
+        record(
+            &self.notices,
+            ecosystem,
+            NoticeSubject::Unread(source.into()),
+        );
+    }
+
+    /// Records that `source` was not read, so packages of `ecosystem` were not looked up at the
+    /// index `setting` names. The notice's cause is [`OperatorNoticeCause::Rerouted`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::EcosystemId;
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::operator_routing::{OperatorRoutes, OperatorSetting, UnreadSource};
+    ///
+    /// let routes = OperatorRoutes::default();
+    /// let setting = OperatorSetting::Variable(OperatorEnvName::fixed("PIP_INDEX_URL"));
+    /// routes.note_index_unread(EcosystemId::Pypi, &setting, UnreadSource::new("${BASE}/x.txt"));
+    /// assert_eq!(
+    ///     routes.take_notices()[0].to_string(),
+    ///     "${BASE}/x.txt was not read, so the PyPI index set by PIP_INDEX_URL is not queried \
+    ///      and packages were not checked"
+    /// );
+    /// ```
+    pub fn note_index_unread(
+        &self,
+        ecosystem: EcosystemId,
+        setting: &OperatorSetting,
+        source: UnreadSource,
+    ) {
+        record(
+            &self.notices,
+            ecosystem,
+            NoticeSubject::IndexUnread {
+                setting: setting.clone(),
+                source: source.into(),
+            },
+        );
+    }
+
+    /// The source a package of `ecosystem` has at the operator's index, under the settings that
+    /// apply to the directory `project`, or `None` for unsaved text. `register` is that of
+    /// [`Self::apply_with_index`].
+    ///
+    /// `Some` only when the settings replace the default index, this handle answers
+    /// [`OperatorRoute::Index`] and `register` returns a key; the source is then a
+    /// [`DependencySource::AlternateRegistry`] that does not mirror the public registry.
+    /// Records no notice.
+    ///
+    /// Blocking: it reads files.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::EcosystemId;
+    /// use deps_core::operator_routing::OperatorRoutes;
+    ///
+    /// let routes = OperatorRoutes::default().with_index_queries();
+    /// let found = routes.index_source(EcosystemId::Dart, None, |_, _| Some("key".into()));
+    /// assert_eq!(found, None);
+    /// ```
+    #[must_use]
+    pub fn index_source(
+        &self,
+        ecosystem: EcosystemId,
+        project: Option<&Path>,
+        register: impl FnOnce(&OperatorIndex, IndexReporter) -> Option<String>,
+    ) -> Option<DependencySource> {
+        let OperatorRoute::Index(index) = self.judge(ecosystem, project) else {
+            return None;
+        };
+        let key = register(&index, self.index_reporter(ecosystem, &index))?;
+        Some(DependencySource::AlternateRegistry {
+            index: key,
+            mirrors_public_registry: false,
+        })
     }
 
     /// Where lookups at `index` report that they gave no data.
@@ -1157,6 +1482,90 @@ mod tests {
             .empty();
         let shown = format!("{:?}", routes.take_notices());
         assert!(!shown.contains("s3cr3t"), "{shown}");
+    }
+
+    #[test]
+    fn an_index_source_is_answered_only_for_a_registered_opted_in_index() {
+        let routes = OperatorRoutes::new(Arc::new(Replaced));
+        let register = |_: &OperatorIndex, _: IndexReporter| Some("key".to_owned());
+
+        assert_eq!(
+            routes.index_source(EcosystemId::Pypi, None, register),
+            None,
+            "index queries are withheld"
+        );
+        let opted = routes.with_index_queries();
+        assert_eq!(
+            opted.index_source(EcosystemId::Pypi, None, |_, _| None),
+            None
+        );
+        assert_eq!(
+            opted.index_source(EcosystemId::Pypi, None, register),
+            Some(DependencySource::AlternateRegistry {
+                index: "key".to_owned(),
+                mirrors_public_registry: false,
+            })
+        );
+        assert!(opted.take_notices().is_empty());
+    }
+
+    #[test]
+    fn an_unread_source_keeps_its_place_and_debug_shows_only_its_name() {
+        let file = Path::new("/srv/secret-dir/base.txt");
+        let included = UnreadSource::included_by("https://u:hunter2@r.example/p.txt", file);
+        assert_eq!(included.place(), UnreadPlace::IncludedBy(file));
+        assert_eq!(UnreadSource::file(file).place(), UnreadPlace::File(file));
+        assert_eq!(UnreadSource::new("x.txt").place(), UnreadPlace::Manifest);
+        assert_eq!(
+            format!("{included:?}"),
+            r#"UnreadSource("https://***@r.example/p.txt")"#
+        );
+        assert_eq!(format!("{:?}", included.place()), "IncludedBy(..)");
+    }
+
+    /// The `?` of a Windows verbatim prefix is no start of a query.
+    #[test]
+    fn a_verbatim_path_is_shown_and_still_redacted() {
+        for (name, shown) in [
+            (r"\\?\C:\pins\a.txt", r"C:\pins\a.txt"),
+            (r"\\?\C:\pins\a.txt?sig=hunter2", r"C:\pins\a.txt"),
+            (r"\\?\UNC\host\share\a.txt", r"UNC\host\share\a.txt"),
+        ] {
+            assert_eq!(UnreadSource::new(name).to_string(), shown, "{name}");
+        }
+        let path = Path::new(r"\\?\C:\pins\a.txt");
+        for source in [
+            UnreadSource::file(path),
+            UnreadSource::unrecognised_option(path),
+        ] {
+            assert_eq!(source.to_string(), r"C:\pins\a.txt");
+            assert_eq!(source.named(), NamedPlace::Path(path));
+        }
+    }
+
+    #[test]
+    fn sources_that_show_alike_are_noticed_once_per_kind_of_notice() {
+        let routes = OperatorRoutes::default();
+        let setting = index().setting().clone();
+        for source in [
+            UnreadSource::new("${BASE}/x.txt"),
+            UnreadSource::included_by("${BASE}/x.txt", Path::new("/srv/a.txt")),
+        ] {
+            routes.note_unread(EcosystemId::Pypi, source.clone());
+            routes.note_index_unread(EcosystemId::Pypi, &setting, source);
+        }
+        let notices: Vec<_> = routes
+            .take_notices()
+            .iter()
+            .map(|notice| (notice.cause(), notice.setting().cloned()))
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                (OperatorNoticeCause::SourceUnread, None),
+                (OperatorNoticeCause::Rerouted, Some(setting)),
+            ]
+        );
     }
 
     #[tokio::test]

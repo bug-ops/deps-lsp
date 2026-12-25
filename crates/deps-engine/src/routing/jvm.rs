@@ -73,6 +73,14 @@ const OPTIONS_FILE_OPTIONS: [&str; 2] = ["-XX:VMOptionsFile=", "-Xoptionsfile="]
 const MAX_PARENT_DEPTH: usize = 16;
 
 pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
+    Evidence::first(
+        std::iter::once_with(|| verdict(maven_operator(oracle, Some(&project.dir))))
+            .chain(std::iter::once_with(|| maven_project(oracle, project))),
+    )
+}
+
+/// The repositories of the project's POMs and of their parents.
+pub(super) fn maven_project(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
     let declared = |pom: &str| {
         xml::parse(pom).map_or(Evidence::Unknown, |pom| {
             Evidence::rerouted_if(declares_repository(&pom, is_central))
@@ -82,8 +90,10 @@ pub(super) fn maven(oracle: &RoutingOracle, project: &Project<'_>) -> Evidence {
         .map(|dir| dir.join("pom.xml"))
         .filter(|path| !project.supersedes(path));
     Evidence::first(
-        std::iter::once_with(|| verdict(maven_operator(oracle, Some(&project.dir))))
-            .chain(project.manifests.iter().map(|m| declared(&m.content)))
+        project
+            .manifests
+            .iter()
+            .map(|m| declared(&m.content))
             .chain(std::iter::once_with(|| check_files(above, declared)))
             .chain(
                 project

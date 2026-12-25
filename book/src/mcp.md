@@ -118,7 +118,20 @@ A top-level `coverage_notices` array appears when something made a whole group o
 | `kind` | Meaning |
 | ------ | ------- |
 | `operator_routing` | One of your own settings can send packages of this manifest to another source, so they were not checked against public registries. `setting` names the variable or kind of file, never its value. See [operator settings](cli.md#operator-registry-settings) |
+| `index_source_unread` | A file or include that may name a PyPI index was not read, and packages were looked up on the public registry as if it named none. One notice per name in `source`. See [indexes declared in other files](ecosystems/pypi.md#indexes-declared-in-other-files) |
+| `index_sources_omitted` | At most 20 `index_source_unread` notices are listed; `count` says how many more there are |
 | `go_module_index_unavailable` | The Go module list behind [letter-case matching](ecosystems/go.md#vulnerability-matching) could not be read from your `DEPS_OSV_BASE_URL` endpoint |
+
+`index_source_unread` appears only when no setting of yours reroutes PyPI (otherwise you get
+`operator_routing`). `source` is the include as written, with credentials redacted, or the file,
+written from the workspace root. A path outside the workspace is shown as
+`<outside workspace>/<file name>`, and an include written in a file outside it only as
+`<outside workspace>`. For [unsaved text](#checking-unsaved-text), sources outside the workspace
+get no notice:
+
+```json
+"coverage_notices": [{ "kind": "index_source_unread", "source": "${BASE}/constraints.txt" }]
+```
 
 `licenses` comes from the registry. Where the registry declares none, the server uses what deps.dev
 reports for the version in use. An empty list means "unknown", not "unlicensed".
@@ -208,10 +221,10 @@ select by requirement, so for a `go` requirement such as a pseudo-version the fi
 [release-age hold](cross-ecosystem/version-diagnostics.md#release-age-holds) applies to `latest`.
 
 This tool asks the ecosystem's default public registry (mirrors you configure, such as `GOPROXY`,
-still apply). It does not resolve against private or alternate registries, except as your own Go
-settings direct. A name that your project or settings send elsewhere fails as `private_source`
-and is not sent to the public registry; see [private names](#private-names). Go modules follow
-your Go settings:
+still apply). A name that your project or settings send elsewhere is not sent to the public
+registry; see [private names](#private-names). The server asks an [index of your own](#your-own-index)
+where it can tell that one serves the package, and fails as `private_source` otherwise. Go modules
+follow your Go settings:
 
 - A Go module that matches `GOPRIVATE`, `GONOPROXY` or `GONOSUMDB` is never sent to
   `proxy.golang.org`.
@@ -243,6 +256,44 @@ Only `clean` states that no advisory is known. `reason` takes the values that
 [`suggest_update`](#suggest_update) lists for `unchecked`, or `advisory_unavailable`. A missing
 verdict does not fail the call, and a vulnerable pick is reported as is: no unaffected version is
 suggested in its place.
+
+#### Your own index
+
+Suppose your company serves packages from a mirror, and `PIP_INDEX_URL` in the server's
+environment points at it. `resolve_latest` asks that mirror instead of failing:
+
+```json
+{ "ecosystem": "pypi", "package": "acme-client" }
+```
+
+The arguments and the result fields are the same as for a public package, and neither shows the
+address. No argument selects a registry: only your own configuration does.
+
+| Ecosystem | When your index is asked |
+| --------- | ------------------------ |
+| PyPI | A setting that applies to every kind of manifest names [your index](ecosystems/pypi.md#your-own-package-index): `PIP_INDEX_URL`, `UV_INDEX_URL`, `UV_DEFAULT_INDEX` or a `pip.conf`. A `uv.toml`, PDM or Pipenv setting alone does not count |
+| Dart | [`PUB_HOSTED_URL`](ecosystems/dart.md#your-own-mirror) |
+| Composer | Your global [`config.json`](ecosystems/composer.md#your-own-mirror) |
+| Bundler | A [mirror for rubygems.org](ecosystems/bundler.md#your-own-mirror) |
+| Maven | A [`settings.xml` mirror or `MAVEN_REPO_CENTRAL`](ecosystems/maven-gradle.md#your-own-mirror). Google groups such as `androidx.*` only through a `*` or `external:*` mirror |
+| Cargo | Only with `path`, for a crate that manifest declares from a [registry of your own configuration](ecosystems/cargo.md#lookups-from-deps-mcp) |
+| Go, GitLab CI/CD | As before: your `GOPROXY` and `GOPRIVATE` settings, and your configured GitLab instance |
+| npm, Deno, NuGet, Gradle, Swift, GitHub Actions, pre-commit | Never: the call fails as `private_source` |
+
+For PyPI, Dart, Composer, Bundler and Maven, `path` is optional. Your index is asked only if the
+project files leave the package at its default source. Every declaration of the package in the
+manifest of `path`, or in the workspace root manifests, must lead to that index. A project that
+declares the package from a source of its own, a manifest that cannot be read, or a PyPI include
+that is not read, gives `private_source`.
+
+- Requests are anonymous and follow the [common rules](cli.md#operator-index). No token is sent.
+- A missing package fails as `package_not_found`, except at a Bundler mirror, where a 404 fails as
+  `registry_unavailable`. A refusal, a server error or a redirect to
+  another origin fails as `registry_unavailable`. The server never falls back to the public registry.
+- The name is not sent to OSV.dev or deps.dev, so the advisory verdicts are `unchecked` with
+  `private_source`, never `clean`.
+
+`check_manifest`, `suggest_update` and `library_docs` do not ask your index.
 
 ### suggest_update
 
@@ -422,14 +473,15 @@ A `version` that cannot be one, for example with spaces or `..`, fails as
 ##### Private names
 
 `resolve_latest` and `library_docs` send a name to a public registry only when nothing the server
-reads routes it elsewhere. Otherwise `resolve_latest` fails as `private_source` and `library_docs`
-answers `availability: private_source`. This covers private and alternate registries, private
+reads routes it elsewhere. Otherwise `library_docs` answers `availability: private_source`, and
+`resolve_latest` fails as `private_source` unless it can ask [your own index](#your-own-index). This covers private and alternate registries, private
 feeds, path and git dependencies, and Go modules that your `GOPRIVATE` or `GOPROXY` settings keep
 from public services.
 
 > **Important:** A corporate mirror counts as a redirect. If `pip.conf`, `.npmrc`,
-> `settings.xml` or a similar file points the default registry at a mirror, public packages of
-> that ecosystem are answered `private_source` too.
+> `settings.xml` or a similar file points the default registry at a mirror, `library_docs` answers
+> `private_source` for public packages of that ecosystem too, and so does `resolve_latest` unless
+> it can [ask the mirror](#your-own-index).
 
 The server reads both project files and your own settings:
 
@@ -495,7 +547,7 @@ If one of these is the only thing that makes a package private, do not pass its 
 tools. `check_manifest` and `suggest_update` do not apply this full check: they look packages up as
 `deps-cli` does, which includes your [operator settings](cli.md#operator-registry-settings). One
 difference: they never query [your own index or mirror](cli.md#operator-index), and report its
-packages as unchecked.
+packages as unchecked. In this server, only [`resolve_latest`](#your-own-index) does.
 
 `exactness` says how closely the content is tied to the version:
 
@@ -562,7 +614,7 @@ Arguments that do not match a tool's input schema fail the same way, as `invalid
 | ---- | ------- |
 | `invalid_input`, `invalid_package_name`, `unknown_ecosystem` | Fix the arguments |
 | `outside_workspace`, `symlink_refused`, `not_found`, `not_a_file`, `not_a_manifest`, `ecosystem_mismatch`, `too_large`, `read_failed`, `parse_failed` | The manifest cannot be read as asked |
-| `private_source` | `resolve_latest` did not send the name to a public registry. See [private names](#private-names) |
+| `private_source` | `resolve_latest` did not send the name to a public registry, and no [index of your own](#your-own-index) could be asked. See [private names](#private-names) |
 | `package_not_found`, `version_not_found`, `not_declared`, `advisory_not_found` | Nothing by that name |
 | `version_ambiguous`, `version_unselectable` | `library_docs` cannot choose a version; pass `version` |
 | `docs_unavailable` | The documentation source failed, you are offline and it is not cached, or a Gradle plugin is not found outside the Plugin Portal, which `library_docs` does not ask |
@@ -614,8 +666,11 @@ vulnerability scan also downloads the module list from `vuln.go.dev`, a request 
 module. Registry
 hosts declared by a repository are limited to public ones unless you opt in through `--config` and
 the [private registry allowlist](configuration.md#private-registry-allowlist); registries you
-declared in your own user-level files are used as they are in `deps-cli`. `resolve_latest` and
-`library_docs` withhold [private names](#private-names), within the limits listed there.
+declared in your own user-level files are used as they are in `deps-cli`, except that
+`resolve_latest` sends no Cargo token. `resolve_latest` and `library_docs` withhold
+[private names](#private-names) from public registries, within the limits listed there.
+`resolve_latest` can send such a name to [your own index](#your-own-index), for any name your
+agent asks about in PyPI, Dart, Composer, Bundler or Maven.
 
 **Untrusted text.** Package names, advisory summaries and other strings in the results come from
 manifests, registries and OSV.dev. The server tells the client not to follow instructions found in

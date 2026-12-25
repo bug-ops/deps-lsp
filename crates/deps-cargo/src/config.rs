@@ -36,6 +36,11 @@
 //!   - A request carrying a credential travels over an origin-confined transport, so a redirect
 //!     cannot move the header to another origin.
 //!
+//! - **Lookups the caller chooses.** Under [`RegistryCredentials::Withhold`] no index keeps its
+//!   credential and a Trusted one is confined to its own prefix on redirects. Only there, and only
+//!   with `CARGO_HOME` unset, `<home>/.cargo/config.toml` outside the workspace also counts as
+//!   the operator's.
+//!
 //! See spec `specs/023-cargo-custom-registries/spec.md` FR-008/FR-009, spec 084 and the
 //! design review handoffs cited there for the rounds of critique the credential boundary
 //! survived.
@@ -58,7 +63,7 @@ use deps_core::net_policy::{
     RedactedUrl, RegistryAccessPolicy, RegistryRejectionClassifier, RegistryRejectionReason,
     RegistryUrlKind, TrustedConstantRegistryUrl, TrustedPrefix, ValidatedRegistryUrl,
 };
-use deps_core::{DEFAULT_MAX_CACHED_FILES, EcosystemId, MtimeFileCache};
+use deps_core::{DEFAULT_MAX_CACHED_FILES, EcosystemId, MtimeFileCache, fs_probe};
 
 /// A registry bearer-token credential, redacted everywhere except the one call site that
 /// formats it into an `Authorization` header.
@@ -91,6 +96,29 @@ impl AuthToken {
 }
 
 deps_core::impl_redacted_fmt!(AuthToken);
+
+/// Whether the requests of a parse's resolved indexes may carry the operator's registry token.
+///
+/// # Examples
+///
+/// ```
+/// use deps_cargo::config::RegistryCredentials;
+///
+/// assert_eq!(RegistryCredentials::default(), RegistryCredentials::Attach);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RegistryCredentials {
+    /// A request carries the token the operator bound to its index URL.
+    #[default]
+    Attach,
+    /// No request carries a token. Used where the caller, not the user, chooses which names are
+    /// looked up (`deps-mcp` `resolve_latest`).
+    Withhold {
+        /// The root of the project being answered. A `~/.cargo/config.toml` inside it belongs to
+        /// the repository and does not count as the user's own config.
+        workspace_root: PathBuf,
+    },
+}
 
 /// Where a [`ResolvedRegistryEntry`] came from.
 ///
@@ -196,10 +224,13 @@ deps_core::impl_redacted_fmt!(OperatorCredential);
 ///
 /// `Credentialed` implies [`RegistryTrust::Trusted`]: its only constructor is
 /// [`OperatorCredential::for_trusted`]. `Anonymous` carries the URL-alone classification.
+/// `Withheld` is Trusted too: only [`RegistryIndex::without_credential`] makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IndexAccess {
     Credentialed(OperatorCredential),
     Anonymous(RegistryTrust),
+    /// A Trusted index asked without its credential, confined to its own prefix on redirects.
+    Withheld,
 }
 
 /// A validated, `sparse+`-prefix-stripped sparse-index URL.
@@ -379,7 +410,7 @@ impl RegistryIndex {
     #[must_use]
     pub const fn trust(&self) -> RegistryTrust {
         match self.access {
-            IndexAccess::Credentialed(_) => RegistryTrust::Trusted,
+            IndexAccess::Credentialed(_) | IndexAccess::Withheld => RegistryTrust::Trusted,
             IndexAccess::Anonymous(trust) => trust,
         }
     }
@@ -395,8 +426,24 @@ impl RegistryIndex {
     pub(crate) const fn credential(&self) -> Option<&AuthToken> {
         match &self.access {
             IndexAccess::Credentialed(credential) => Some(&credential.0),
-            IndexAccess::Anonymous(_) => None,
+            IndexAccess::Anonymous(_) | IndexAccess::Withheld => None,
         }
+    }
+
+    /// The same index, asked without a credential. A Trusted index is also confined to its own
+    /// prefix on redirects, so the package name reaches no host the operator did not declare.
+    /// A workspace-declared index is returned unchanged.
+    pub(crate) fn without_credential(mut self) -> Self {
+        self.access = match self.trust() {
+            RegistryTrust::Trusted => IndexAccess::Withheld,
+            RegistryTrust::WorkspaceDeclared => self.access,
+        };
+        self
+    }
+
+    /// Whether [`Self::without_credential`] confined this index.
+    pub(crate) const fn is_confined(&self) -> bool {
+        matches!(self.access, IndexAccess::Withheld)
     }
 
     /// Test-only: an anonymous index of the given trust, built through the same classification
@@ -1023,7 +1070,8 @@ impl ConfigFileCache {
 /// `$CARGO_HOME/config.toml`'s path, or `None` if `$CARGO_HOME` is unset or relative.
 ///
 /// Deliberately reads only the `CARGO_HOME` environment variable — no fallback to
-/// `$HOME`/`%USERPROFILE%` when it is unset (spec FR-004), and no `dirs`/`home` crate
+/// `$HOME`/`%USERPROFILE%` when it is unset (spec FR-004; the one exception is a parse under
+/// [`RegistryCredentials::Withhold`]), and no `dirs`/`home` crate
 /// dependency added to compute one. A relative `CARGO_HOME` would resolve against a directory a
 /// repository can influence, so it names no operator-owned location and is ignored.
 #[must_use]
@@ -1045,6 +1093,39 @@ pub(crate) fn cargo_home_config_path_with_env(
             None
         }
     }
+}
+
+/// The config file that counts as the user's own for a parse under `credentials`:
+/// [`cargo_home_config_path`], or, only where credentials are withheld and `CARGO_HOME` is unset
+/// or empty, `<home>/.cargo/config.toml` when it lies outside the workspace.
+pub(crate) fn user_config_path_with_env(
+    env: &(impl EnvSource + ?Sized),
+    credentials: &RegistryCredentials,
+    home: Option<&OperatorPath>,
+) -> Option<OperatorPath> {
+    match credentials {
+        RegistryCredentials::Withhold { workspace_root }
+            if OperatorPath::from_env(env, OperatorEnvVar::CargoHome) == EnvPath::Unset =>
+        {
+            home_config_outside(home?, workspace_root)
+        }
+        RegistryCredentials::Withhold { .. } | RegistryCredentials::Attach => {
+            cargo_home_config_path_with_env(env)
+        }
+    }
+}
+
+/// `<home>/.cargo/config.toml`, unless that location or the file it resolves to lies inside
+/// `workspace_root`: a repository checked out as the home directory would otherwise supply the
+/// "user's" registry address.
+fn home_config_outside(home: &OperatorPath, workspace_root: &Path) -> Option<OperatorPath> {
+    let path = home.join(".cargo").join("config.toml");
+    let root = fs_probe::canonicalize(workspace_root).ok()?;
+    let location = fs_probe::canonicalize(home.as_path())
+        .ok()?
+        .join(".cargo/config.toml");
+    let target = fs_probe::canonicalize(path.as_path()).ok()?;
+    (!location.starts_with(&root) && !target.starts_with(&root)).then_some(path)
 }
 
 /// The loaded, per-file tiers a [`resolve`] call operates against — workspace tiers
@@ -1642,6 +1723,85 @@ mod tests {
 
     fn cargo_home_config(dir: &Path) -> OperatorPath {
         OperatorPath::for_test(dir.join("config.toml"))
+    }
+
+    #[test]
+    fn without_credential_confines_only_a_trusted_index() {
+        let trusted = RegistryIndex::credentialed_for_test("https://a.example", "t");
+        for index in [
+            trusted,
+            RegistryIndex::for_test("https://a.example", RegistryTrust::Trusted),
+        ] {
+            let withheld = index.without_credential();
+            assert!(!withheld.has_credential());
+            assert!(withheld.is_confined());
+            assert_eq!(withheld.trust(), RegistryTrust::Trusted);
+        }
+
+        let workspace =
+            RegistryIndex::for_test("https://a.example", RegistryTrust::WorkspaceDeclared);
+        assert_eq!(workspace.clone().without_credential(), workspace);
+    }
+
+    #[test]
+    fn the_home_config_counts_only_when_withholding_with_cargo_home_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let project = base.join("project");
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(home.join(".cargo/config.toml"), "").unwrap();
+        let operator_home = OperatorPath::for_test(&home);
+        let withhold = |root: &Path| RegistryCredentials::Withhold {
+            workspace_root: root.to_path_buf(),
+        };
+        let found = |env: MapEnv, credentials: &RegistryCredentials| {
+            user_config_path_with_env(&env, credentials, Some(&operator_home))
+                .map(|path| path.as_path().to_path_buf())
+        };
+        let home_config = Some(home.join(".cargo/config.toml"));
+
+        assert_eq!(found(MapEnv::new(), &withhold(&project)), home_config);
+        let empty = MapEnv::new().with_var("CARGO_HOME", "");
+        assert_eq!(found(empty, &withhold(&project)), home_config);
+        assert_eq!(found(MapEnv::new(), &RegistryCredentials::Attach), None);
+        let relative = MapEnv::new().with_var("CARGO_HOME", "relative/cargo");
+        assert_eq!(found(relative, &withhold(&project)), None);
+        let set = MapEnv::new().with_var("CARGO_HOME", project.to_str().unwrap());
+        assert_eq!(
+            found(set, &withhold(&project)),
+            Some(project.join("config.toml"))
+        );
+        for root in [&home, &base] {
+            assert_eq!(found(MapEnv::new(), &withhold(root)), None, "{root:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_config_that_resolves_into_the_workspace_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let project = base.join("project");
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("planted.toml"), "").unwrap();
+        std::os::unix::fs::symlink(
+            project.join("planted.toml"),
+            home.join(".cargo/config.toml"),
+        )
+        .unwrap();
+
+        let credentials = RegistryCredentials::Withhold {
+            workspace_root: project,
+        };
+        let operator_home = OperatorPath::for_test(&home);
+        assert_eq!(
+            user_config_path_with_env(&MapEnv::new(), &credentials, Some(&operator_home)),
+            None
+        );
     }
 
     #[test]

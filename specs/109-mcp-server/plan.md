@@ -86,7 +86,7 @@ crates/deps-<ecosystem>/src/  formatter.rs (identity and requirement-shape overr
 
 | Tool | Input | Output |
 |------|-------|--------|
-| `check_manifest` | `{source}` | `{manifest, ecosystem, dependencies[{name, requirement?, in_use?, latest?, latest_published_at?, latest_satisfying?{status, version?}, licenses[], trust?{scorecard?{score, self_reported}, provenance?}, findings[]}], findings[], summary{}, coverage{}}` |
+| `check_manifest` | `{source}` | `{manifest, ecosystem, dependencies[{name, requirement?, in_use?, latest?, latest_published_at?, latest_satisfying?{status, version?}, licenses[], trust?{scorecard?{score, self_reported}, provenance?}, findings[]}], findings[], summary{}, coverage{}, coverage_notices?}` |
 | `resolve_latest` | `{ecosystem, package, requirement?, path?}` | `{latest?, latest_published_at?, latest_satisfying?, yanked_latest, deprecated?, cooldown, latest_advisories, latest_satisfying_advisories?, coverage_notices?}`; an advisory check is `clean`, `vulnerable{advisory_ids, total_advisories}` or `unchecked{reason}`; cooldown is `not_evaluated`, `cleared`, `blocked{by, newest}` or `native_held{newest}` |
 | `suggest_update` | `{path, package, mode?}` | `{up_to_date, unchecked?, updates[{outcome, ...}], target_probes_unanswered, latest_osv_unchecked}`; outcome is `applied{target, range, current_text, new_text}`, `applied_via_lockfile`, `skipped{reason, target?}`, `requires_lockfile_update{target?}` or `unfixable{reason}`, each with `advisory_ids` and `cooldown_fallback?` |
 | `explain_advisory` | `{id}` | `{id, modified, withdrawn?, summary?, aliases[], cvss?, osv_url, affected[{ecosystem, name, severity, fixed[]}], unsupported_affected}` |

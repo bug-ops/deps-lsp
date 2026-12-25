@@ -73,6 +73,39 @@ for that URL, so which entry registers first never matters.
 The token is sent verbatim in the `Authorization` header, with no `Bearer` prefix, exactly as
 Cargo itself sends it.
 
+### Lookups from deps-mcp
+
+A coding agent can ask [`deps-mcp`](../mcp.md#resolve_latest) for the latest version of a crate
+from your private registry. Pass the manifest that declares it:
+
+```json
+{ "ecosystem": "cargo", "package": "acme-core", "path": "Cargo.toml" }
+```
+
+Here `Cargo.toml` holds `acme-core = { version = "1", registry = "corp" }`, and your own
+configuration gives `corp` its address:
+
+```toml
+# ~/.cargo/config.toml
+[registries.corp]
+index = "sparse+https://index.corp.example/"
+```
+
+Your configuration is `$CARGO_HOME/config.toml`, or `CARGO_REGISTRIES_<ALIAS>_INDEX`. When
+`CARGO_HOME` is unset or empty, `resolve_latest` also reads `~/.cargo/config.toml`, unless that
+file lies inside the workspace. A relative `CARGO_HOME` is ignored.
+
+- **No token is sent.** A registry that requires a login fails as `registry_unavailable`.
+- A redirect out of the registry's own URL prefix is refused and fails the same way, even if
+  `deps-cli` can follow it.
+- The crate must be declared in the manifest of `path`, directly, renamed with `package =`, or
+  inherited with `workspace = true` (but not under a renamed entry of the workspace root). Without
+  `path`, the registry is not asked, and a crate that
+  no manifest of the workspace root declares is looked up on crates.io.
+- The call fails as `private_source` when only the repository's config defines the registry, when
+  declarations of the crate disagree, or when the workspace root manifest cannot be read. So does
+  a crate inherited under a renamed entry of the workspace root, and a mirror of crates.io.
+
 **Mirroring crates.io (`[source]` replace-with)**: a workspace's
 `[source.crates-io] replace-with = "<name>"` chain, terminating at a
 `[source.<name>] registry = "sparse+https://…"` entry, reroutes every plain

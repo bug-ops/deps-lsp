@@ -2106,15 +2106,47 @@ impl<'v> FixCandidates<'v> {
     /// The qualifying releases on the compatibility line of `target`: its major, plus the minor
     /// for a `0.x` release. Empty when `target` has no readable line.
     pub fn on_line_of(&self, target: &str) -> impl Iterator<Item = &'v ConcreteVersion> + '_ {
+        self.on_line_of_by_base(target, |version| version)
+    }
+
+    /// Like [`on_line_of`](Self::on_line_of), but a release is bounded by the registry `latest`
+    /// on their bases, as `base` reads them.
+    ///
+    /// It serves ecosystems that publish one version in several builds: the builds of the
+    /// `latest` base qualify, whichever of them the registry names. `base` must return the part
+    /// of its input that orders releases, so that it never widens a version.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::ConcreteVersion;
+    /// use deps_core::edit::FixCandidates;
+    ///
+    /// fn jre_build<'v>(
+    ///     candidates: &FixCandidates<'v>,
+    ///     target: &str,
+    /// ) -> Option<&'v ConcreteVersion> {
+    ///     candidates
+    ///         .on_line_of_by_base(target, |version| {
+    ///             version.split_once('-').map_or(version, |(base, _)| base)
+    ///         })
+    ///         .find(|version| version.as_str().ends_with("-jre"))
+    /// }
+    /// ```
+    pub fn on_line_of_by_base(
+        &self,
+        target: &str,
+        base: fn(&str) -> &str,
+    ) -> impl Iterator<Item = &'v ConcreteVersion> + '_ {
         let line = compatibility_line(target);
         self.registry.available.iter().filter(move |candidate| {
             line.is_some()
                 && compatibility_line(candidate.as_str()) == line
-                && self.qualifies(candidate)
+                && self.qualifies(candidate, base)
         })
     }
 
-    fn qualifies(&self, candidate: &ConcreteVersion) -> bool {
+    fn qualifies(&self, candidate: &ConcreteVersion, base: fn(&str) -> &str) -> bool {
         let version = candidate.as_str();
         // A lost publish time cannot prove a release is old enough, so it counts as in cooldown.
         let in_cooldown = self.registry.missing_publish_time_of(candidate).is_some()
@@ -2124,7 +2156,8 @@ impl<'v> FixCandidates<'v> {
                 .is_some_and(|published_at| {
                     crate::CooldownWindow::DEFAULT.contains(published_at.age_secs_from(self.now))
                 });
-        crate::osv::compare_version_strings(version, self.registry.latest.as_str()).is_le()
+        crate::osv::compare_version_strings(base(version), base(self.registry.latest.as_str()))
+            .is_le()
             && !self.flagged.contains(version)
             && self.registry.gossip_excluded_version.as_ref() != Some(candidate)
             && !in_cooldown
@@ -4004,6 +4037,46 @@ mod tests {
             );
             assert_eq!(resolved_for("4.18.0", &pv), "4.18.0");
         }
+    }
+
+    /// The base bounds candidates by `latest` without lifting any other rule (#2664).
+    #[test]
+    fn candidates_bounded_by_base_still_skip_flagged_and_young_releases() {
+        use std::sync::Arc;
+
+        let now = crate::PublishTime::now();
+        let days_ago = |days: i64| {
+            crate::ReleaseAge::Dated(crate::PublishTime::from_unix_secs(
+                now.as_unix_secs() - days * 86_400,
+            ))
+        };
+        let releases: Arc<[ConcreteVersion]> =
+            ["1.1.0-b", "1.0.0-a", "1.0.0-b", "1.0.0-c", "1.0.0-d"]
+                .into_iter()
+                .map(ConcreteVersion::new)
+                .collect();
+        let pv = PackageVersions::new(ConcreteVersion::new("1.0.0-a"), releases)
+            .with_yanked(Arc::from(vec![(
+                ConcreteVersion::new("1.0.0-c"),
+                RemovalStatus::AdvisoryDeprecated,
+            )]))
+            .with_release_ages(Arc::from(vec![
+                days_ago(30),
+                days_ago(30),
+                days_ago(30),
+                days_ago(30),
+                days_ago(1),
+            ]));
+        let candidates = FixCandidates::new(&pv, now);
+        let base: fn(&str) -> &str =
+            |version| version.split_once('-').map_or(version, |(base, _)| base);
+
+        let picked: Vec<&str> = candidates
+            .on_line_of_by_base("1.0.0", base)
+            .map(ConcreteVersion::as_str)
+            .collect();
+
+        assert_eq!(picked, ["1.0.0-a", "1.0.0-b"]);
     }
 
     // --- plan_vulnerability_fix: #1344 requirement-already-admits-fix gate, #1347

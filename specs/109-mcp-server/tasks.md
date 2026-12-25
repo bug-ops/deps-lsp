@@ -199,6 +199,13 @@ See [[109-mcp-server/changes/archive/2026-12-23-routing-batch|delta]].
 - [x] T013: `resolve_latest` `path` (FR-010; #2617)
 - [x] T014: Go `coverage_notices` and known published spellings (FR-019; #2619, #2620)
 
+## Delta 2026-12-25
+
+See [[109-mcp-server/changes/archive/2026-12-25-index-notices|delta 2026-12-25]].
+
+- [x] T015: `index_source_unread` and `index_sources_omitted` notices (FR-019; #2662)
+- [x] T016: `resolve_latest` asks the operator's index or Cargo registry (FR-021; #2575)
+
 ---
 
 ## Implementation Notes

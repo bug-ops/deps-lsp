@@ -89,6 +89,19 @@ impl EcosystemBase for DartEcosystem {
         self.registry.clone() as Arc<dyn Registry>
     }
 
+    fn operator_lookup(
+        &self,
+        name: &deps_core::PackageName,
+        project: Option<&std::path::Path>,
+    ) -> Option<deps_core::RegistryLookup> {
+        let source = self.operator_routes.index_source(
+            deps_core::EcosystemId::Dart,
+            project,
+            |index, reporter| self.registry.register_operator_index(index, reporter),
+        )?;
+        Some(deps_core::RegistryLookup::new(name.clone(), source))
+    }
+
     fn lockfile_provider(&self) -> Option<Arc<dyn deps_core::lockfile::LockFileProvider>> {
         Some(Arc::new(crate::lockfile::PubspecLockParser))
     }

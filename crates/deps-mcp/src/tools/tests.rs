@@ -71,6 +71,7 @@ impl Fixture {
         Arc::new(State {
             root: WorkspaceRoot::new(self.dir.path()).unwrap(),
             docs: deps_engine::library_docs::DocsSources::new(Arc::clone(handles.cache())),
+            operator_ecosystems: handles.operator_index_registry(self.dir.path()),
             handles,
             policy,
             update_ignore: Vec::new(),
