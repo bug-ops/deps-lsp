@@ -78,7 +78,7 @@ pub(super) async fn route_in_manifest(
     route(state, ecosystem, name, None).await
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Failure> {
     tokio::task::spawn_blocking(work)
@@ -88,7 +88,10 @@ async fn blocking<T: Send + 'static>(
 
 /// The manifests of `ecosystem` in the workspace root, or `None` when one of them, or the root
 /// itself, cannot be read.
-fn root_manifests(state: &State, ecosystem: &dyn Ecosystem) -> Option<Vec<LoadedManifest>> {
+pub(super) fn root_manifests(
+    state: &State,
+    ecosystem: &dyn Ecosystem,
+) -> Option<Vec<LoadedManifest>> {
     let root: &Path = state.root.path();
     let (entries, gaps) = read_dir_bounded(root, MAX_ROOT_ENTRIES).split(root);
     if !gaps.is_empty() {

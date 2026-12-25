@@ -21,12 +21,10 @@ Create the implementation in `ecosystem.rs`:
 //! {Ecosystem} implementation for deps-lsp.
 
 use std::sync::Arc;
-use tower_lsp_server::ls_types::Range;
 use url::Url;
 
 use deps_core::{
-    EcosystemBase, HttpCache, PackageName, Registry, Result, TypedEcosystem,
-    completion::{Completions, CompletionRequest, complete_package_names_generic, complete_versions_at_position},
+    EcosystemBase, HttpCache, Registry, Result, TypedEcosystem,
     ecosystem::BoxFuture,
     lockfile::LockFileProvider,
 };
@@ -44,6 +42,7 @@ pub struct {Ecosystem}Ecosystem {
 }
 
 impl {Ecosystem}Ecosystem {
+    /// Creates the ecosystem over a shared HTTP cache.
     pub fn new(cache: Arc<HttpCache>) -> Self {
         Self {
             registry: Arc::new({Ecosystem}Registry::new(cache)),
@@ -95,7 +94,9 @@ impl EcosystemBase for {Ecosystem}Ecosystem {
     // completion path builds its own insert text via
     // `build_package_completion`/`complete_package_names_generic` and never calls this.
     fn completion_insert_text(&self, metadata: &dyn deps_core::Metadata) -> Option<String> {
-        Some(format!("\"{}\" = \"{}\"", metadata.name(), metadata.latest_version()))
+        let name = metadata.name().as_str();
+        let latest = metadata.latest_version().as_str();
+        Some(format!("\"{name}\" = \"{latest}\""))
     }
 }
 
@@ -130,48 +131,43 @@ impl TypedEcosystem for {Ecosystem}Ecosystem {
     // hand-write that match again in a new ecosystem crate; implement the three hooks it
     // dispatches to instead).
 
-    // Required — every ecosystem serves version completion, and this is the one hook with
-    // no default. Resolved by cursor position, not by name (issue #593):
-    // complete_versions_at_position re-derives the dependency at `request.position` from
-    // `request.parsed` and gates the lookup on that dependency's own
-    // `Dependency::source()` via the formatter's `SourcePolicy::can_resolve_source` — do NOT
-    // call a registry directly from `package_name`/`prefix` alone (issue #1136: doing so
-    // skips that gate and can leak a private/non-registry dependency's name to the public
-    // registry on every keystroke).
-    fn complete_version<'a>(
-        &'a self,
-        request: CompletionRequest<'a, {Ecosystem}ParseResult>,
-        _package_name: PackageName,
-        prefix: String,
-    ) -> BoxFuture<'a, Completions> {
-        Box::pin(async move {
-            complete_versions_at_position(
-                self.registry.as_ref(),
-                &self.formatter,
-                request.parsed,
-                request.position,
-                &prefix,
-                &[],
-                request.freshness,
-            )
-            .await
-            .into()
-        })
-    }
+    // Version completion needs no code. The default `complete_version` resolves the
+    // dependency by cursor position, not by name (issue #593), and asks the registry only
+    // when the formatter's `SourcePolicy::can_resolve_source` accepts that dependency's
+    // `Dependency::source()`. Never call a registry from `package_name` alone: that skips
+    // the gate and can send a private dependency's name to the public registry (issue #1136).
+    // Override `version_operator_chars` if your version syntax has leading operators
+    // (such as `^` or `>=`).
 
-    // Optional — default is `Completions::default()` (no package-name search), correct
-    // for an ecosystem with no package-name index. Override to search a registry:
+    // Optional — the default searches `registry()` through `complete_package_names_generic`,
+    // and a registry with no package-name index answers with an empty list. Override only
+    // for different behavior. `query` is the typed text that the `SearchGate` has already
+    // allowed to reach a public search. An override needs these imports:
+    //
+    // use deps_core::{
+    //     completion::{
+    //         CompletionRequest, Completions, PACKAGE_NAME_COMPLETION_LIMIT,
+    //         complete_package_names_generic,
+    //     },
+    //     search_gate::PublicQuery,
+    // };
+    // use tower_lsp_server::ls_types::Range;
     //
     // fn complete_package_name<'a>(
     //     &'a self,
     //     _request: CompletionRequest<'a, {Ecosystem}ParseResult>,
-    //     prefix: String,
+    //     query: PublicQuery,
     //     range: Range,
     // ) -> BoxFuture<'a, Completions> {
     //     Box::pin(async move {
-    //         complete_package_names_generic(self.registry.as_ref(), &prefix, 20, range)
-    //             .await
-    //             .into()
+    //         complete_package_names_generic(
+    //             self.registry.as_ref(),
+    //             &query,
+    //             PACKAGE_NAME_COMPLETION_LIMIT,
+    //             range,
+    //         )
+    //         .await
+    //         .into()
     //     })
     // }
     //

@@ -329,6 +329,7 @@ impl PypiParser {
                 Vec::new()
             },
             dynamic_watches: Vec::new(),
+            unread_index_sources: Vec::new(),
             dependency_truncation: if keep { budget.truncation() } else { None },
             invalid_declarations: if keep {
                 invalid_declarations

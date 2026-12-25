@@ -46,7 +46,8 @@ pub enum Command {
     /// pipeline `deps-lsp` uses, and report findings.
     Check(CheckArgs),
     /// Plan and write back version-requirement edits for one manifest's outdated or
-    /// vulnerable dependencies (spec 068, #1329).
+    /// vulnerable dependencies.
+    // Spec 068, #1329.
     Update(UpdateArgs),
 }
 
@@ -74,7 +75,7 @@ pub struct CheckArgs {
     /// Comma-separated categories that make the run exit with code 1: `outdated`, `yanked`,
     /// `vulnerable`, `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch`, `unknown-ref`,
     /// `license`, `deprecated`, `quarantined`, `other`.
-    /// Defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted (FR-010); an explicit
+    /// Defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted; an explicit
     /// value replaces that default. `sha-comment-mismatch` selects SHA pins whose version
     /// comment is not confirmed by the repository's tag index. `unknown-ref` selects tag pins
     /// whose ref is neither a published tag nor a branch of the repository (a full release
@@ -101,6 +102,7 @@ pub struct CheckArgs {
     /// categories rather than replacing them: `--fail-on unchecked` keeps the default
     /// `vulnerable,yanked,unsatisfiable,quarantined`, and `--fail-on outdated,unchecked` fails on `outdated`
     /// plus the gate. It cannot be combined with `--offline`, which checks nothing (exit 2).
+    // The default list is FR-010.
     #[arg(long, value_delimiter = ',')]
     pub fail_on: Vec<FailOnToken>,
 
@@ -125,19 +127,21 @@ pub struct CheckArgs {
     pub config: Option<PathBuf>,
 
     /// Restore `.gitignore`/`.ignore` awareness during the walk (`git`'s own default
-    /// behavior). `check` does not respect either by default (issue #1109): as a CI
+    /// behavior). `check` does not respect either by default: as a CI
     /// security gate (`git checkout && deps-cli check .` against an untrusted fork PR), both
     /// files are attacker-controlled input, and a one-line addition to either would otherwise
     /// silently remove a manifest from the scan with no warning and exit code 0. Pass this
     /// flag only when scanning a target you trust as much as your own `deps.toml`.
+    // #1109.
     #[arg(long)]
     pub respect_gitignore: bool,
 
     /// Follow symlinks during the directory walk and resolve a symlinked manifest's target for
-    /// scanning (issue #1112). A symlink whose resolved, canonicalized target falls outside the
+    /// scanning. A symlink whose resolved, canonicalized target falls outside the
     /// walked root is never followed regardless of this flag. When this flag is not passed (the
     /// default), a symlink to a manifest-shaped file is still detected and reported via a warning
     /// (non-zero exit code), it is simply not resolved and scanned.
+    // #1112.
     #[arg(long)]
     pub follow_symlinks: bool,
 
@@ -276,33 +280,33 @@ impl UpdateOnly {
     }
 }
 
-/// Arguments for `deps-cli update` (spec 068, #1329).
-///
-/// `--config`/`--offline`/`--cooldown` clap attributes are **duplicated** from
-/// [`CheckArgs`]'s equivalents rather than shared via a `CommonArgs` flatten (NFR-005) — this
-/// keeps `CheckArgs`' existing public field layout and clap surface untouched. No
-/// `--respect-gitignore`/`--follow-symlinks` (Out of Scope: an explicitly named manifest path
-/// is already an explicit choice).
+/// Arguments for `deps-cli update`.
+// Spec 068, #1329. `--config`/`--offline`/`--cooldown` are duplicated from `CheckArgs` rather
+// than shared via a flattened `CommonArgs` (NFR-005), which keeps the public field layout and
+// clap surface of `CheckArgs` untouched. No `--respect-gitignore`/`--follow-symlinks`: an
+// explicitly named manifest path is already an explicit choice.
 #[derive(Debug, Parser)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each field is an independent command-line switch clap parses as a flag"
 )]
 pub struct UpdateArgs {
-    /// The single manifest to update (FR-002 — a directory, a glob expanding to more than
-    /// one path, or a path no ecosystem recognizes is an execution error).
+    /// The single manifest to update. A directory, a glob expanding to more than one path,
+    /// or a path no ecosystem recognizes is an execution error.
+    // FR-002.
     pub manifest: PathBuf,
 
-    /// Narrows the update set to only the named dependencies (repeatable), matched after
-    /// `formatter.normalize_package_name` on both sides (FR-005).
+    /// Narrows the update set to only the named dependencies (repeatable). Names are compared
+    /// the way the manifest's ecosystem compares them.
+    // FR-005: `formatter.normalize_package_name` on both sides.
     #[arg(long, action = clap::ArgAction::Append)]
     pub package: Vec<String>,
 
-    /// Targets only OSV-`Vulnerable` dependencies, via `recommended_fix()` rather than
-    /// `latest`; overrides every `[update].ignore` rule (FR-008 through FR-015). For a
-    /// registry that does not report yank status at all, the yank check is inert for that
-    /// ecosystem — a documented limitation (FR-013), not a bug: such a dependency can still
-    /// be classified `applied` even though its yanked status was never actually checked.
+    /// Updates only dependencies with known vulnerabilities, to the version that fixes them
+    /// rather than the latest one, and overrides every `[update].ignore` rule. A registry that
+    /// does not report yanked releases cannot be checked for them, so such a dependency can be
+    /// reported `applied` although its yanked status is unknown.
+    // FR-008 through FR-015; the yank limitation is FR-013.
     #[arg(long)]
     pub security_only: bool,
 
@@ -320,8 +324,9 @@ pub struct UpdateArgs {
     #[arg(long, value_enum, default_value_t = UpdateOutputFormat::Table)]
     pub format: UpdateOutputFormat,
 
-    /// Path to a `deps.toml` config file — the only way `[update].ignore` rules are loaded
-    /// (FR-007: `update` never auto-discovers a `deps.toml`).
+    /// Path to a `deps.toml` config file, the only way `[update].ignore` rules are loaded:
+    /// `update` never discovers a `deps.toml` on its own.
+    // FR-007.
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -336,8 +341,8 @@ pub struct UpdateArgs {
     pub cache_persistence: Option<CachePersistenceArg>,
 
     /// Overrides `freshness.cooldown_secs` for this run. Accepts a bare number of seconds
-    /// or a suffixed duration (`30m`, `12h`, `3d`). No effect under `--security-only`
-    /// (FR-014).
+    /// or a suffixed duration (`30m`, `12h`, `3d`). No effect under `--security-only`.
+    // FR-014.
     #[arg(long, value_parser = parse_cooldown)]
     pub cooldown: Option<u64>,
 
@@ -429,6 +434,39 @@ mod tests {
 
         assert!(help.starts_with("Dependency-health checks"), "{help}");
         assert!(!help.contains("# Examples"), "{help}");
+    }
+
+    /// #2654: help is written for users of the command, at every level of it.
+    #[test]
+    fn long_help_of_every_command_holds_no_internal_references() {
+        fn assert_user_facing(command: &mut clap::Command) {
+            let help = command.render_long_help().to_string();
+            for word in ["FR-", "NFR-", "recommended_fix", "normalize_package_name"] {
+                assert!(!help.contains(word), "{word}: {help}");
+            }
+            for prefix in ["#", "spec "] {
+                let numbered = help
+                    .split(prefix)
+                    .skip(1)
+                    .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+                assert!(!numbered, "{prefix}<number>: {help}");
+            }
+            // Lowercase snake_case reads as a code name; these two are names a user writes.
+            let identifiers = help
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|word| word.contains('_') && !word.chars().any(|c| c.is_ascii_uppercase()));
+            for identifier in identifiers {
+                assert!(
+                    ["cooldown_secs", "pull_request_target"].contains(&identifier),
+                    "{identifier}: {help}"
+                );
+            }
+            command.get_subcommands_mut().for_each(assert_user_facing);
+        }
+
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        assert_user_facing(&mut command);
     }
 
     #[test]

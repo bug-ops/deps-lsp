@@ -6,13 +6,18 @@ use std::sync::Arc;
 use deps_cli::MAX_MANIFEST_FILE_SIZE;
 use deps_cli::walk::{GitignorePolicy, SymlinkPolicy, walk_from};
 use deps_core::ecosystem::ClaimBound;
-use deps_core::fs_probe::WalkGap;
+use deps_core::fs_probe::{WalkGap, lexically_normalize};
+use deps_core::operator_routing::pip_files::is_network_share;
+use deps_core::operator_routing::{NamedPlace, UnreadPlace, UnreadSource};
 use deps_core::{Ecosystem, EcosystemId, EcosystemRegistry};
 
 use crate::failure::{Failure, FailureKind};
 
 /// Longest path or virtual path accepted, in bytes.
 const MAX_PATH_BYTES: usize = 4096;
+
+/// How a path outside the workspace root is named.
+const OUTSIDE: &str = "<outside workspace>";
 
 /// The canonical directory every path tool is confined to.
 #[derive(Debug, Clone)]
@@ -51,13 +56,73 @@ impl WorkspaceRoot {
         text.replace(&*self.path.to_string_lossy(), ".")
     }
 
+    /// `path` written from the root, `None` when it lies outside.
+    fn relative(&self, path: &Path) -> Option<PathBuf> {
+        path.strip_prefix(&self.path)
+            .ok()
+            .map(|relative| Path::new(".").join(relative))
+    }
+
+    /// How a tool may name `source`: a path inside the root from the root, one outside by its
+    /// file name only, and an include written in a file outside the root not at all.
+    ///
+    /// `dir` is the directory the manifest lies in, or is read as lying in.
+    pub(crate) fn contain_source(&self, source: &UnreadSource, dir: &Path) -> SourceName {
+        let name = match source.place() {
+            UnreadPlace::File(path) => self.contain_path(path),
+            UnreadPlace::Manifest => self.contain_include(source, dir),
+            UnreadPlace::IncludedBy(file) => match (self.contain_path(file), file.parent()) {
+                (SourceName::Within(_), Some(dir)) => self.contain_include(source, dir),
+                _ => SourceName::Outside(OUTSIDE.to_owned()),
+            },
+        };
+        // Redacted and shortened as the source itself is.
+        name.map(|text| {
+            let shown = UnreadSource::new(&text).to_string();
+            deps_core::redact::sanitize_invisible(&shown).into_owned()
+        })
+    }
+
+    /// An include written in a file of `dir`. One that names no place on disk stays as written,
+    /// as does a relative one, which still says whether it leaves the root.
+    fn contain_include(&self, source: &UnreadSource, dir: &Path) -> SourceName {
+        let written = source.to_string();
+        let path = match source.named() {
+            NamedPlace::Remote => return SourceName::Within(written),
+            NamedPlace::UnknownFile => return SourceName::Outside(OUTSIDE.to_owned()),
+            NamedPlace::Path(path) => path,
+        };
+        let contained = if is_network_share(&path.to_string_lossy()) {
+            // Resolving it would contact its host.
+            outside(path)
+        } else {
+            self.contain_path(&dir.join(path))
+        };
+        match contained {
+            // Shortened as written: no part of a path outside the root is shown then.
+            SourceName::Outside(_) if path.has_root() && written.ends_with('\u{2026}') => {
+                SourceName::Outside(OUTSIDE.to_owned())
+            }
+            contained if path.has_root() => contained,
+            SourceName::Within(_) => SourceName::Within(written),
+            SourceName::Outside(_) => SourceName::Outside(written),
+        }
+    }
+
+    fn contain_path(&self, path: &Path) -> SourceName {
+        resolved(path)
+            .and_then(|real| self.relative(&real))
+            .map_or_else(
+                || outside(path),
+                |inside| SourceName::Within(inside.display().to_string()),
+            )
+    }
+
     /// `gap` with its path relative to the root, or unnamed when it lies outside.
     pub(crate) fn contain(&self, gap: &WalkGap) -> WalkGap {
         let contain = |path: &Path| {
-            path.strip_prefix(&self.path).map_or_else(
-                |_| PathBuf::from("<outside workspace>"),
-                |relative| Path::new(".").join(relative),
-            )
+            self.relative(path)
+                .unwrap_or_else(|| PathBuf::from(OUTSIDE))
         };
         match gap {
             WalkGap::Unreadable { dir, kind } => WalkGap::Unreadable {
@@ -71,6 +136,44 @@ impl WorkspaceRoot {
             WalkGap::Budget { dir } => WalkGap::Budget { dir: contain(dir) },
         }
     }
+}
+
+/// How a tool may name an unread index source, by where it lies.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SourceName {
+    /// In the workspace, or no place on disk: a URL, a variable, a relative include.
+    Within(String),
+    /// Somewhere else on disk, so naming it can tell that something is there.
+    Outside(String),
+}
+
+impl SourceName {
+    fn map(self, shown: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Within(text) => Self::Within(shown(text)),
+            Self::Outside(text) => Self::Outside(shown(text)),
+        }
+    }
+}
+
+/// `path`, which lies outside the root, named by its file name only.
+fn outside(path: &Path) -> SourceName {
+    SourceName::Outside(path.file_name().map_or_else(
+        || OUTSIDE.to_owned(),
+        |name| format!("{OUTSIDE}/{}", name.to_string_lossy()),
+    ))
+}
+
+/// `path`, folded as the include walker folds it and with the symlinks of its existing part
+/// resolved, so that it compares with the canonical root. `None` for a relative path.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let path = lexically_normalize(path)?;
+    path.ancestors().find_map(|existing| {
+        let rest = path.strip_prefix(existing).ok()?;
+        let mut real = std::fs::canonicalize(existing).ok()?;
+        real.extend(rest);
+        Some(real)
+    })
 }
 
 /// A regular file proven to be inside the workspace root.
@@ -363,8 +466,116 @@ mod tests {
     use deps_core::net_policy::MapEnv;
     use deps_core::osv::OsvEndpoint;
     use deps_core::policy_config::{CachePersistence, PolicyConfig};
+    use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn an_unread_source_never_names_a_directory_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let root = WorkspaceRoot::new(&workspace).unwrap();
+        let dir_of_manifest = root.path().join("sub");
+        let named = |source: UnreadSource| root.contain_source(&source, &dir_of_manifest);
+        let within = |text: &str| SourceName::Within(text.to_owned());
+        let elsewhere = |text: &str| SourceName::Outside(text.to_owned());
+
+        let outside = dir.path().join("elsewhere/pins.txt");
+        let inside = root.path().join("sub/pins.txt");
+        let file_url = url::Url::from_file_path(&outside).unwrap();
+        // Leaves the root only past the point the shown name is cut at.
+        let long_relative = format!("{}{}pins.txt", "a/".repeat(100), "../".repeat(103));
+        let inside_shown = Path::new(".").join("sub").join("pins.txt");
+        for (source, expected) in [
+            (UnreadSource::new("${BASE}/a.txt"), within("${BASE}/a.txt")),
+            (UnreadSource::new("../x/a.txt"), within("../x/a.txt")),
+            (
+                UnreadSource::new("../../x/a.txt"),
+                elsewhere("../../x/a.txt"),
+            ),
+            (UnreadSource::new("b/../../../x"), elsewhere("b/../../../x")),
+            // Shown cut at the `?`, judged by all of it.
+            (UnreadSource::new("x?/../../../a.txt"), elsewhere("x")),
+            (
+                UnreadSource::new("https://pins.invalid/../../a.txt"),
+                within("https://pins.invalid/../../a.txt"),
+            ),
+            (
+                UnreadSource::new(outside.to_str().unwrap()),
+                elsewhere("<outside workspace>/pins.txt"),
+            ),
+            (
+                UnreadSource::new(file_url.as_str()),
+                elsewhere("<outside workspace>/pins.txt"),
+            ),
+            (
+                UnreadSource::file(&inside),
+                within(&inside_shown.display().to_string()),
+            ),
+            (
+                UnreadSource::file(&outside),
+                elsewhere("<outside workspace>/pins.txt"),
+            ),
+            (
+                UnreadSource::included_by("${BASE}/a.txt", &inside),
+                within("${BASE}/a.txt"),
+            ),
+            (
+                UnreadSource::included_by("../../a.txt", &inside),
+                elsewhere("../../a.txt"),
+            ),
+            (
+                UnreadSource::included_by("https://pins.invalid/t0ken/a.txt", &outside),
+                elsewhere("<outside workspace>"),
+            ),
+        ] {
+            assert_eq!(named(source), expected);
+        }
+        for written in [long_relative.as_str(), "file:../../../x/pins.txt"] {
+            assert_matches!(named(UnreadSource::new(written)), SourceName::Outside(_));
+        }
+
+        // A shortened name may end in a directory, however it is written.
+        let long = dir.path().join("secret-dir".repeat(30)).join("a.txt");
+        for written in [
+            long.to_str().unwrap().to_owned(),
+            url::Url::from_file_path(&long).unwrap().to_string(),
+        ] {
+            assert_eq!(
+                named(UnreadSource::new(&written)),
+                elsewhere("<outside workspace>")
+            );
+        }
+    }
+
+    /// A name shortened for display is still judged by the whole path.
+    #[test]
+    fn an_unread_source_with_a_long_name_inside_the_root_stays_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot::new(dir.path()).unwrap();
+        let file = root
+            .path()
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("pins.txt");
+        let written = file.to_str().unwrap();
+        let relative = format!("{}/{}/pins.txt", "a".repeat(120), "b".repeat(120));
+        let url = url::Url::from_file_path(&file).unwrap();
+
+        for source in [
+            UnreadSource::unrecognised_option(&file),
+            UnreadSource::included_by(written, &root.path().join("base.txt")),
+            UnreadSource::new(url.as_str()),
+            UnreadSource::new(&relative),
+        ] {
+            assert_matches!(
+                root.contain_source(&source, root.path()),
+                SourceName::Within(_),
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn virtual_paths_reject_anything_that_names_more_than_a_relative_file() {

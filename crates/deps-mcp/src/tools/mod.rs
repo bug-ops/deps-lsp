@@ -3,6 +3,7 @@
 pub(crate) mod advisory;
 pub(crate) mod check;
 pub(crate) mod docs;
+mod operator;
 mod private;
 pub(crate) mod resolve;
 pub(crate) mod suggest;
@@ -60,6 +61,14 @@ pub(crate) enum CoverageNotice {
         #[schemars(with = "String")]
         setting: OperatorSetting,
     },
+    /// A file or include that may name a package index was not read, and packages were looked
+    /// up publicly as if it named none.
+    IndexSourceUnread {
+        /// The include or file, credentials redacted and paths kept inside the workspace.
+        source: String,
+    },
+    /// More of those were not read than are listed.
+    IndexSourcesOmitted { count: usize },
 }
 
 fn as_text<S: Serializer>(setting: &OperatorSetting, serializer: S) -> Result<S::Ok, S::Error> {

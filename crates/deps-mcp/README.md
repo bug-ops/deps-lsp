@@ -49,7 +49,7 @@ home directory are rejected.
 | Tool | Arguments | Returns |
 | ---- | --------- | ------- |
 | `check_manifest` | `source`: `{path}`, or `{text, virtual_path, ecosystem}` | Versions, licenses, trust signals, findings and what could not be checked |
-| `resolve_latest` | `ecosystem`, `package`, `requirement?`, `path?` | Latest and latest-satisfying version from the default public registry, their OSV.dev verdicts, yanked, deprecated, cooldown |
+| `resolve_latest` | `ecosystem`, `package`, `requirement?`, `path?` | Latest and latest-satisfying version from the default public registry, or from an index of your own, their OSV.dev verdicts, yanked, deprecated, cooldown |
 | `suggest_update` | `path`, `package`, `mode?` (`latest`, `security`) | The planned text edit per occurrence; nothing is written |
 | `explain_advisory` | `id` | OSV.dev summary, aliases, CVSS and fixed versions |
 | `library_docs` | `package`, `ecosystem?` or `path?`, `version?`, `section?` | README sections of the exact release in use, or metadata and links |
@@ -61,7 +61,10 @@ where the host is `gitlab.com` or your configured `registries.gitlab_instance_ho
 Read `coverage` in a `check_manifest` result before you treat it as clean. For example,
 `osv_unchecked` counts the dependencies with no vulnerability lookup. An empty `licenses` list means
 unknown. `coverage_notices` says when a whole group of checks is partial, for example because your
-own registry settings redirect packages.
+own registry settings redirect packages. `index_source_unread` names a file or include that may name
+a package index and was not read (at most 20, then `index_sources_omitted` with the count). For unsaved
+text, which is read as if it lay at `virtual_path` in the workspace, nothing that leads outside the
+workspace is named: a relative include is shown as written only when it stays inside.
 
 - In `check_manifest`, `latest_satisfying` is `{status: listed, version}`, `{status: none}` or
   `{status: unmodellable}`. In `resolve_latest` it is a string. Prereleases are offered only on a
@@ -111,13 +114,18 @@ own registry settings redirect packages.
 - **Containment covers agent-named paths only.** The engine also reads lock files and settings in
   parent directories and your home directory, and environment variables, as `deps-lsp` and
   `deps-cli` do. This is not a sandbox.
-- `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go. It
-  fails as `private_source` for a name it does not send there.
+- `resolve_latest` uses default public registry routes, and your `GOPROXY` settings for Go. A name
+  it does not send there is asked at the index you configured, for PyPI, Dart, Composer, Bundler and
+  Maven when that index serves every declaration of the package, and for a Cargo crate that the
+  manifest in `path` declares from a registry of your own Cargo configuration. No token is sent
+  there, and no advisory state is reported for such a version. Otherwise it fails as
+  `private_source`.
 - Repository-declared registry hosts are limited to public ones unless you opt in through
   `--config` and `DEPS_LSP_PRIVATE_REGISTRY_HOSTS`.
 - **Private names.** `resolve_latest` and `library_docs` send a name to a public registry only when
   the project files and your own package-manager settings do not route it elsewhere, or cannot be
-  read. A corporate mirror counts: public packages behind one are answered `private_source` too.
+  read. A corporate mirror counts: public packages behind one are answered `private_source` by
+  `library_docs`, and by `resolve_latest` unless it can ask the mirror itself.
   Without `path`, the workspace root decides. The check is not a guarantee: command-line
   flags, custom MSBuild SDKs, machine-wide NuGet configuration, Gradle `buildSrc`, SwiftPM
   `mirrors.json` and some other sources are not read. `check_manifest` and `suggest_update` look

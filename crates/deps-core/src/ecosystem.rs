@@ -737,6 +737,19 @@ pub trait ParseResult: Send + Sync {
         Vec::new()
     }
 
+    /// The places that may name a package index and were not read while a package was looked up
+    /// publicly without an operator setting, sorted and unique.
+    ///
+    /// An adapter that hears no [`OperatorNotice`](crate::operator_routing::OperatorNotice)
+    /// shows these. Empty never proves that everything was read when a setting reroutes the
+    /// ecosystem.
+    ///
+    /// Default empty: an ecosystem overrides this when its manifests depend on files or includes
+    /// it may fail to read.
+    fn unread_index_sources(&self) -> Vec<crate::operator_routing::UnreadSource> {
+        Vec::new()
+    }
+
     /// Dependency-count ceiling info (#796): a [`crate::DependencyTruncation`] once this document's
     /// dependency count was truncated to [`crate::dependency_cap::MAX_DEPENDENCIES_PER_DOCUMENT`]
     /// by [`parse_manifest_blocking`], `None` otherwise.
@@ -2136,6 +2149,62 @@ pub trait EcosystemBase: Send + Sync + private::Sealed {
             name.clone(),
             crate::parser::DependencySource::Registry,
         ))
+    }
+
+    /// Where the operator's own index serves a package known only by its name: the lookup whose
+    /// source the ecosystem's parser gives a plain declaration under the same settings. Sends no
+    /// request.
+    ///
+    /// `name` must already pass
+    /// [`validate_registry_package_name`](crate::lsp_helpers::PackageNaming::validate_registry_package_name).
+    /// `project` is the directory whose project-level settings apply, if any. Implementors
+    /// answer `None` when the index does not serve the name for every tool of the ecosystem.
+    ///
+    /// May block on filesystem I/O: call it only from a blocking context.
+    ///
+    /// # Default Implementation
+    ///
+    /// `None`: no operator index is asked by name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::test_util::{StubEcosystem, StubParseResult};
+    /// use deps_core::{EcosystemBase, PackageName};
+    ///
+    /// let ecosystem = StubEcosystem::<StubParseResult>::new();
+    /// assert!(ecosystem.operator_lookup(&PackageName::new("serde"), None).is_none());
+    /// ```
+    fn operator_lookup(
+        &self,
+        _name: &crate::PackageName,
+        _project: Option<&Path>,
+    ) -> Option<RegistryLookup> {
+        None
+    }
+
+    /// Whether `source`, taken from a parse by this instance, is a registry the operator
+    /// declared, which this instance asks without a credential.
+    ///
+    /// Implementors answer `false` for a mirror of the public registry, a workspace-declared
+    /// registry and an unregistered source.
+    ///
+    /// # Default Implementation
+    ///
+    /// `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::parser::DependencySource;
+    /// use deps_core::test_util::{StubEcosystem, StubParseResult};
+    /// use deps_core::EcosystemBase;
+    ///
+    /// let ecosystem = StubEcosystem::<StubParseResult>::new();
+    /// assert!(!ecosystem.queries_operator_registry(&DependencySource::Registry));
+    /// ```
+    fn queries_operator_registry(&self, _source: &crate::parser::DependencySource) -> bool {
+        false
     }
 
     /// Get the lock file provider for this ecosystem.

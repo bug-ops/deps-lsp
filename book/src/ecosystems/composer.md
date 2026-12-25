@@ -139,7 +139,8 @@ ask that repository when the file either redefines `packagist.org` as one `compo
 ```
 
 or turns it off and adds exactly one `composer` repository. It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). `deps-mcp` does not query it.
+[common rules](../cli.md#operator-index). In
+[`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
 
 The file is read from the home directory Composer itself uses: `COMPOSER_HOME` when set (it must lie
 outside the project). Otherwise it is the first that exists of `~/.config/composer` (or

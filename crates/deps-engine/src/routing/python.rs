@@ -588,7 +588,7 @@ fn config_dirs(oracle: &RoutingOracle) -> Result<impl Iterator<Item = PathBuf>, 
 
 /// The manifests named, and every `pyproject.toml` above the project: a uv workspace member
 /// inherits its root's indexes.
-fn manifests(project: &Project<'_>) -> Evidence {
+pub(super) fn manifests(project: &Project<'_>) -> Evidence {
     let named = project
         .manifests
         .iter()

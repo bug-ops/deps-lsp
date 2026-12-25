@@ -424,7 +424,7 @@ impl PipIncludes {
 }
 
 /// Whether pip would fetch `target` rather than open it.
-fn is_url(target: &str) -> bool {
+pub(super) fn is_url(target: &str) -> bool {
     target.contains("://")
         || target.split_once(':').is_some_and(|(scheme, _)| {
             ["http", "https", "file"]

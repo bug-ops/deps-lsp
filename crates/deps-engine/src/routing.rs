@@ -418,6 +418,65 @@ impl RoutingOracle {
         }
     }
 
+    /// Whether the project's own files leave `name` at the default source of `ecosystem`, so
+    /// that an operator setting alone may move it. Operator settings are not judged.
+    ///
+    /// `true` only when the manifests of `scope` are readable and declare nothing else, and only
+    /// for `PyPI`, Bundler, Dart, Composer and Maven, whose default an operator's index can
+    /// replace for every project.
+    ///
+    /// Blocking: it reads files.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    /// use deps_core::net_policy::ProcessEnv;
+    /// use deps_core::{EcosystemId, PackageName};
+    /// use deps_engine::routing::{RoutingOracle, RoutingScope};
+    ///
+    /// let oracle = RoutingOracle::new("/nonexistent".into(), None, Arc::new(ProcessEnv));
+    /// let name = PackageName::new("widget");
+    /// let path = Path::new("/nonexistent/Gemfile");
+    /// let plain = RoutingScope::Manifest { path, content: "gem 'widget'" };
+    /// assert!(oracle.project_keeps_default(EcosystemId::Bundler, &name, plain));
+    /// let moved = RoutingScope::Manifest { path, content: "source 'https://r.example/'" };
+    /// assert!(!oracle.project_keeps_default(EcosystemId::Bundler, &name, moved));
+    /// ```
+    #[must_use]
+    pub fn project_keeps_default(
+        &self,
+        ecosystem: EcosystemId,
+        name: &PackageName,
+        scope: RoutingScope<'_>,
+    ) -> bool {
+        self.project(ecosystem, name.as_str(), scope)
+            .is_ok_and(|project| self.declared(ecosystem, &project) == Some(Evidence::Default))
+    }
+
+    /// What the project's own files say, `None` for an ecosystem without a replaceable default.
+    fn declared(&self, ecosystem: EcosystemId, project: &Project<'_>) -> Option<Evidence> {
+        match ecosystem {
+            EcosystemId::Pypi => Some(python::manifests(project)),
+            EcosystemId::Bundler => Some(packages::bundler_project(self, project)),
+            // No file of a project moves pub.dev for a plain declaration.
+            EcosystemId::Dart => Some(Evidence::Default),
+            EcosystemId::Composer => Some(packages::composer_project(project)),
+            EcosystemId::Maven => Some(jvm::maven_project(self, project)),
+            EcosystemId::Cargo
+            | EcosystemId::Npm
+            | EcosystemId::Deno
+            | EcosystemId::Go
+            | EcosystemId::Gradle
+            | EcosystemId::Swift
+            | EcosystemId::NuGet
+            | EcosystemId::GithubActions
+            | EcosystemId::GitlabCi
+            | EcosystemId::PreCommit => None,
+        }
+    }
+
     fn judge(
         &self,
         ecosystem: EcosystemId,

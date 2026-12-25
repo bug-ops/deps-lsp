@@ -165,6 +165,10 @@ impl<P: TypedParseResult> ParseResult for ParsedView<'_, P> {
     fn dynamic_watched_paths(&self) -> Vec<crate::ecosystem::DynamicWatch> {
         self.erased.dynamic_watched_paths()
     }
+
+    fn unread_index_sources(&self) -> Vec<crate::operator_routing::UnreadSource> {
+        self.erased.unread_index_sources()
+    }
 }
 
 impl<P: TypedParseResult> TypedParseResult for ParsedView<'_, P> {

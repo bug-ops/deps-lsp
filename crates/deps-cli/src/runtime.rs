@@ -13,6 +13,7 @@ use deps_core::osv::{OsvClient, OsvEndpoint};
 use deps_core::policy_config::{PolicyConfig, WorkspaceRegistriesEffect};
 use deps_core::{DepsDevClient, EcosystemRegistry, HttpCache, NetworkMode};
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,6 +101,8 @@ pub struct RuntimeHandles {
     lockfile_cache: Arc<deps_core::lockfile::LockFileCache>,
     cache: Arc<HttpCache>,
     ecosystem_registry: EcosystemRegistry,
+    /// What `ecosystem_registry` was built from, so a second registry can share it.
+    ecosystem_runtime: EcosystemRuntime,
     /// Shared with the parsers in `ecosystem_registry`, which record notices in it.
     operator_routes: OperatorRoutes,
 }
@@ -118,6 +121,55 @@ impl RuntimeHandles {
     #[must_use]
     pub const fn ecosystem_registry(&self) -> &EcosystemRegistry {
         &self.ecosystem_registry
+    }
+
+    /// A second registry over the same cache and policy, whose parsers move packages to the
+    /// indexes the operator's settings name and whose Cargo registries are asked without a
+    /// token.
+    ///
+    /// For lookups by a name someone else than the operator chose, where
+    /// [`Self::ecosystem_registry`] sends nothing. Its clients are its own.
+    ///
+    /// `workspace_root` is the canonical root of the project being answered: a Cargo
+    /// configuration file inside it does not count as the operator's own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use deps_cli::runtime::build_runtime_handles;
+    /// use deps_core::EcosystemId;
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::OperatorRoutes;
+    /// use deps_core::osv::OsvEndpoint;
+    /// use deps_core::policy_config::PolicyConfig;
+    ///
+    /// let (handles, _) = build_runtime_handles(
+    ///     &PolicyConfig::default(),
+    ///     &MapEnv::default(),
+    ///     OperatorRoutes::default(),
+    ///     &OsvEndpoint::Public,
+    /// );
+    /// let operator = handles.operator_index_registry(Path::new("/work/project"));
+    /// assert!(operator.get(EcosystemId::Dart).is_some());
+    /// ```
+    #[must_use]
+    pub fn operator_index_registry(&self, workspace_root: &Path) -> EcosystemRegistry {
+        let runtime = self
+            .ecosystem_runtime
+            .clone()
+            .with_operator_routing(self.operator_routes.clone().with_index_queries());
+        #[cfg(feature = "cargo")]
+        let runtime = runtime.with_cargo_registry_credentials(
+            deps_engine::setup::RegistryCredentials::Withhold {
+                workspace_root: workspace_root.to_path_buf(),
+            },
+        );
+        #[cfg(not(feature = "cargo"))]
+        let _ = workspace_root;
+        let registry = EcosystemRegistry::new();
+        register_ecosystems(&registry, Arc::clone(&self.cache), &runtime);
+        registry
     }
 
     /// The operator's routing settings the parsers judge the public registry by, and the
@@ -359,6 +411,7 @@ pub fn build_runtime_handles(
         lockfile_cache,
         cache,
         ecosystem_registry,
+        ecosystem_runtime,
         operator_routes: routes,
     };
     (handles, warnings)
