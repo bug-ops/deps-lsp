@@ -11,7 +11,7 @@ related:
 
 # Delta: index notices
 
-Changes to [[109-mcp-server/spec|spec 109]] from branch `index-notices` (PR #PR).
+Changes to [[109-mcp-server/spec|spec 109]] from branch `index-notices` (PR #2723).
 
 ## ADDED
 

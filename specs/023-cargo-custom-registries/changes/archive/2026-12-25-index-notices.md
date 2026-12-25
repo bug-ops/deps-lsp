@@ -11,7 +11,7 @@ related:
 
 # Delta: index notices
 
-Changes to [[023-cargo-custom-registries/spec|spec 023]] from branch `index-notices` (PR #PR).
+Changes to [[023-cargo-custom-registries/spec|spec 023]] from branch `index-notices` (PR #2723).
 
 ## MODIFIED
 

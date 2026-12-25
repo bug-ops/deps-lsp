@@ -11,7 +11,7 @@ related:
 
 # Delta: index notices
 
-Changes to [[035-nuget-private-feed-support/spec|spec 035]] from branch `index-notices` (PR #PR).
+Changes to [[035-nuget-private-feed-support/spec|spec 035]] from branch `index-notices` (PR #2723).
 
 ## MODIFIED
 

@@ -11,7 +11,7 @@ related:
 
 # Delta: index notices
 
-Changes to [[110-mcp-library-docs/spec|spec 110]] from branch `index-notices` (PR #PR).
+Changes to [[110-mcp-library-docs/spec|spec 110]] from branch `index-notices` (PR #2723).
 
 ## MODIFIED
 

@@ -11,7 +11,7 @@ related:
 
 # Delta: index notices
 
-Changes to [[033-pypi-private-index-support/spec|spec 033]] from branch `index-notices` (PR #PR).
+Changes to [[033-pypi-private-index-support/spec|spec 033]] from branch `index-notices` (PR #2723).
 
 ## MODIFIED
 
