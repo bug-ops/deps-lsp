@@ -271,7 +271,15 @@ serde = "1.0.0"
         "diagnostics": { "outdated_severity": 1 }
     }));
 
-    let _ = client.wait_for_notification(60, |_| false);
+    let _first = client
+        .wait_for_notification(INITIAL_PUBLISH_ATTEMPTS, |n| {
+            n.method == "textDocument/publishDiagnostics" && n.params["uri"] == uri.as_str()
+        })
+        .expect("Server should publish diagnostics once the document's fetch completes");
+    assert!(
+        client.wait_for_quiescence(&uri, QUIET_PERIOD, QUIESCENCE_DEADLINE),
+        "the document kept publishing diagnostics after its initial load"
+    );
     let published: Vec<_> = client
         .get_notifications()
         .into_iter()

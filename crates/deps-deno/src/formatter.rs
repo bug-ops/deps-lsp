@@ -773,6 +773,19 @@ mod tests {
         }
     }
 
+    /// #2683: npm ranges accept `^v1.2.3`.
+    #[test]
+    fn test_is_requirement_up_to_date_caret_v_prefixed_requirement() {
+        let up_to_date = |latest: &str| {
+            DenoFormatter.is_requirement_up_to_date(
+                &VersionReq::new("^v1.2.3"),
+                &ConcreteVersion::new(latest),
+            )
+        };
+        assert!(up_to_date("1.5.0"));
+        assert!(!up_to_date("2.0.0"));
+    }
+
     /// #1965: the route follows the `.npmrc` entry recorded at parse time, and defaults to
     /// private for anything unrouted.
     #[test]
