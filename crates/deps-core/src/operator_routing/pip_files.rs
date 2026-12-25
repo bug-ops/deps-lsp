@@ -42,21 +42,30 @@ pub const fn is_python_space(c: char) -> bool {
 
 /// Whether `target`, a path as written, names a network share, which opening would contact.
 ///
+/// Any two leading separators count, device paths included, except before the verbatim form of
+/// a local drive, `\\?\C:\`, which Windows gives every canonicalized path.
+///
 /// # Examples
 ///
 /// ```
 /// use deps_core::operator_routing::pip_files::is_network_share;
 ///
 /// assert!(is_network_share(r"\\host\share\a.txt"));
+/// assert!(is_network_share(r"\\?\UNC\host\share\a.txt"));
+/// assert!(!is_network_share(r"\\?\C:\a.txt"));
 /// assert!(!is_network_share("/srv/a.txt"));
 /// ```
 #[must_use]
 pub fn is_network_share(target: &str) -> bool {
+    let verbatim_drive = target.strip_prefix(r"\\?\").is_some_and(
+        |rest| matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()),
+    );
     let mut chars = target.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some('/' | '\\'), Some('/' | '\\'))
-    )
+    !verbatim_drive
+        && matches!(
+            (chars.next(), chars.next()),
+            (Some('/' | '\\'), Some('/' | '\\'))
+        )
 }
 
 /// Where one piece of a logical line starts, in the line and in the document.
@@ -663,6 +672,29 @@ mod tests {
             });
             assert_eq!(found, Some(true), "{content:?}");
             assert!(includes.included().is_empty(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_verbatim_local_drive_is_no_network_share_among_double_separators() {
+        for local in [r"\\?\C:\a.txt", r"\\?\z:\"] {
+            assert!(!is_network_share(local), "{local}");
+        }
+        for share in [
+            r"\\host\share\a.txt",
+            "//host/share/a.txt",
+            r"/\host\a.txt",
+            r"\\?\UNC\host\share\a.txt",
+            r"\\?\GLOBALROOT\Device\Mup\host\share",
+            r"\\?\Volume{1}\a.txt",
+            r"\\.\C:\a.txt",
+            r"\\.\pipe\x",
+            "//?/C:/a.txt",
+            r"\\?\C:",
+            r"\\?\C:a.txt",
+            r"\\?\1:\a.txt",
+        ] {
+            assert!(is_network_share(share), "{share}");
         }
     }
 

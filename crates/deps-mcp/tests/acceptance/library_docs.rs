@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::harness::{OFFLINE, Reply, Server, Setup, Tree};
+use crate::harness::{OFFLINE, Reply, Server, Setup, Tree, pip_path};
 
 const MARK: &str = "PUBLISHERTEXT";
 const INDEX: &str = "/index.crates.io/wi/dg/widget";
@@ -1464,7 +1464,7 @@ fn check_manifest_of_unsaved_text_is_silent_about_outside_files() {
             .call("check_manifest", json!({ "source": source }))
             .ok()
     };
-    let at = |name: &str| outside.path.join(name).to_string_lossy().into_owned();
+    let at = |name: &str| pip_path(&outside.path.join(name));
 
     let missing = reply(&at("missing.txt"));
     assert_eq!(missing.get("coverage_notices"), None, "{missing:#}");

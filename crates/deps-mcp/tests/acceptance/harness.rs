@@ -32,6 +32,15 @@ impl Tree {
     }
 }
 
+/// `path` as a requirements line names it on every platform: without the Windows verbatim prefix
+/// and with forward slashes, as pip's splitting takes a `\` for an escape.
+pub(crate) fn pip_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    path.strip_prefix(r"\\?\")
+        .unwrap_or(&path)
+        .replace('\\', "/")
+}
+
 /// Whether variable `name` can route a package name or point at a configuration file.
 fn routes_packages(name: &str) -> bool {
     const PREFIXES: [&str; 8] = [

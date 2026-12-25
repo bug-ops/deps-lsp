@@ -455,8 +455,8 @@ pub enum OperatorNoticeCause {
 /// A file, or a requirements include, that may name a package index and was not read, or was
 /// read and holds an option that is not recognised.
 ///
-/// `Display` and `Debug` show the name with any credentials redacted, shortened when very long.
-/// [`Self::place`] says where it comes from.
+/// `Display` and `Debug` show the name with any credentials redacted, shortened when very long,
+/// and without a Windows `\\?\` prefix. [`Self::place`] says where it comes from.
 ///
 /// # Examples
 ///
@@ -572,7 +572,9 @@ impl UnreadSource {
     const MAX_CHARS: usize = 200;
 
     fn from_origin(name: &str, origin: UnreadOrigin) -> Self {
-        let redacted = RedactedUrl::new(name).into_inner();
+        // Redaction would take the `?` of a Windows verbatim prefix for the start of a query.
+        let written = name.strip_prefix(r"\\?\").unwrap_or(name);
+        let redacted = RedactedUrl::new(written).into_inner();
         Self {
             shown: truncate_for_diagnostic(&redacted, Self::MAX_CHARS).into_owned(),
             origin,
@@ -1519,6 +1521,26 @@ mod tests {
             r#"UnreadSource("https://***@r.example/p.txt")"#
         );
         assert_eq!(format!("{:?}", included.place()), "IncludedBy(..)");
+    }
+
+    /// The `?` of a Windows verbatim prefix is no start of a query.
+    #[test]
+    fn a_verbatim_path_is_shown_and_still_redacted() {
+        for (name, shown) in [
+            (r"\\?\C:\pins\a.txt", r"C:\pins\a.txt"),
+            (r"\\?\C:\pins\a.txt?sig=hunter2", r"C:\pins\a.txt"),
+            (r"\\?\UNC\host\share\a.txt", r"UNC\host\share\a.txt"),
+        ] {
+            assert_eq!(UnreadSource::new(name).to_string(), shown, "{name}");
+        }
+        let path = Path::new(r"\\?\C:\pins\a.txt");
+        for source in [
+            UnreadSource::file(path),
+            UnreadSource::unrecognised_option(path),
+        ] {
+            assert_eq!(source.to_string(), r"C:\pins\a.txt");
+            assert_eq!(source.named(), NamedPlace::Path(path));
+        }
     }
 
     #[test]

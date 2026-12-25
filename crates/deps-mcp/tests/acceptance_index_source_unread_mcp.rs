@@ -11,7 +11,7 @@ mod harness;
 #[expect(dead_code, reason = "shared mock, partly used here")]
 mod index_mock;
 
-use harness::{Server, Setup, Tree};
+use harness::{Server, Setup, Tree, pip_path};
 use index_mock::Mock;
 use serde_json::{Value, json};
 
@@ -87,7 +87,7 @@ fn check_manifest_contains_the_paths_it_names() {
         "ws/requirements.txt",
         &format!(
             "-r unreadable-inside.txt\n-r {}\n-r missing.txt\nzzcorp==1.0.0\n",
-            outside.display()
+            pip_path(&outside)
         ),
     );
     // A directory exists but cannot be read as a requirements file.
@@ -106,6 +106,9 @@ fn check_manifest_contains_the_paths_it_names() {
     );
     assert!(!found.contains("missing.txt"), "{body:#}");
     assert!(!found.contains(&*tree.path.to_string_lossy()), "{found}");
+    // However a leaked path is spelled, it holds the name of the temporary directory.
+    let tree_name = tree.path.file_name().expect("named tempdir");
+    assert!(!found.contains(&*tree_name.to_string_lossy()), "{found}");
 }
 
 #[test]
