@@ -12,8 +12,8 @@ use crate::package::strip_build_metadata;
 use crate::position::Position;
 
 use super::{
-    BoundedVersionReq, CandidateSet, PackageVersions, RequirementMatcher, RequirementStatus,
-    is_same_major_minor, position_in_range,
+    BoundedVersionReq, BuildVariant, CandidateSet, PackageVersions, RequirementMatcher,
+    RequirementStatus, is_same_major_minor, position_in_range,
 };
 use crate::package::NormalizedName;
 use crate::{
@@ -1474,9 +1474,10 @@ fn caret_components(version: &str) -> Vec<&str> {
 ///
 /// Extends #1622 S2 (a caret's lower-bound floor must not make `latest` look outdated) to
 /// compound requirements: `^1.5 <1.9` -> `>=1.0.0 <2.0.0 <1.9`.
-/// Tokens are delimited by whitespace, `|`, and `,`; wildcard-led or unparseable carets are
-/// left untouched. `bound_sep` joins the two bounds of a replaced caret (`" "` for npm-style
-/// grammars, `", "` for Cargo's comma-separated one, whose parser rejects a bare space).
+/// Tokens are delimited by whitespace, `|`, and `,`, except that a spaced `^ 1.5` is one token,
+/// the same as `^1.5` (#2719); wildcard-led or unparseable carets are left untouched.
+/// `bound_sep` joins the two bounds of a replaced caret (`" "` for npm-style grammars, `", "`
+/// for Cargo's comma-separated one, whose parser rejects a bare space).
 fn relax_caret_floors(
     requirement: &str,
     bound_sep: &str,
@@ -1487,9 +1488,13 @@ fn relax_caret_floors(
     let mut replaced = false;
     let mut rest = requirement;
     while !rest.is_empty() {
-        let (token, tail) = rest.split_at(rest.find(is_sep).unwrap_or(rest.len()));
+        let (caret, unprefixed) = rest
+            .strip_prefix('^')
+            .map_or((false, rest), |body| (true, body.trim_start()));
+        let (operand, tail) =
+            unprefixed.split_at(unprefixed.find(is_sep).unwrap_or(unprefixed.len()));
         let (sep, next) = tail.split_at(tail.find(|c: char| !is_sep(c)).unwrap_or(tail.len()));
-        let bound = token.strip_prefix('^').and_then(|body| {
+        let bound = caret.then_some(operand).and_then(|body| {
             let parts = caret_components(body);
             let effective = truncate_at_wildcard(&parts);
             if effective.is_empty() {
@@ -1505,7 +1510,7 @@ fn relax_caret_floors(
                     ">={floor_major}.0.0{bound_sep}<{major}.{minor}.{patch}"
                 ));
             }
-            None => out.push_str(token),
+            None => out.push_str(rest.split_at(rest.len() - tail.len()).0),
         }
         out.push_str(sep);
         rest = next;
@@ -1773,6 +1778,28 @@ pub fn up_to_date_via_compiled_matcher<F: RequirementResolution + ?Sized>(
 /// needing the tri-state distinction use
 /// [`RequirementGate::requirement_status`], not the boolean method.
 pub trait RequirementResolution: Send + Sync {
+    /// The build of a release that `text`, a declared or published version, names, for an
+    /// ecosystem shipping one release as several (Maven's `-jre` and `-android`).
+    ///
+    /// Each declaration then takes the "latest" of its own build, see
+    /// [`PackageVersions::for_declaration`].
+    ///
+    /// Default: `None`, the text names no build.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::lsp_helpers::RequirementResolution;
+    ///
+    /// struct DefaultFormatter;
+    /// impl RequirementResolution for DefaultFormatter {}
+    ///
+    /// assert_eq!(DefaultFormatter.build_variant("31.1-android"), None);
+    /// ```
+    fn build_variant(&self, _text: &str) -> Option<BuildVariant> {
+        None
+    }
+
     /// The release channel `requirement` names, for an ecosystem with dist-tags; `None` for a
     /// version requirement.
     ///
@@ -1964,6 +1991,9 @@ pub trait RequirementResolution: Send + Sync {
     /// requirement is a floor rather than an auto-following range (see `deps-nuget`)
     /// overrides that method, not this one.
     ///
+    /// The default ignores a leading `v` on the version and on a caret, tilde, plain or `=`
+    /// operand (#2686).
+    ///
     /// Takes a [`BoundedVersionReq`]: [`RequirementGate::version_satisfies_requirement`] — the
     /// entry point callers use — reports an oversized requirement `false` before this hook is
     /// ever called.
@@ -2018,7 +2048,10 @@ pub trait RequirementResolution: Send + Sync {
 
         // Tilde allows patch-level changes: ~2.0 -> 2.0.x, ~2.0.1 -> 2.0.x where x >= 1
         if let Some(req) = requirement.strip_prefix('~') {
-            return tilde_admits_version(req, version);
+            return tilde_admits_version(
+                crate::github::normalize_tag(req),
+                crate::github::normalize_tag(version),
+            );
         }
 
         // Plain version, partial version, or npm's `x`/`X`/`*` wildcard-range requirement
@@ -2028,15 +2061,18 @@ pub trait RequirementResolution: Send + Sync {
         // admitted e.g. `1.20.0` for a `1.2` requirement; `is_same_major_minor` against the
         // suffix-stripped `version_core` is the correct component-wise replacement, shared with
         // the wildcard check below.
+        let requirement = crate::github::normalize_tag(requirement);
+        let version = crate::github::normalize_tag(version);
+        let pinned = requirement
+            .strip_prefix('=')
+            .map_or(requirement, crate::github::normalize_tag);
         let req_parts: Vec<&str> = requirement.split('.').collect();
         let is_partial_version = req_parts.len() <= 2;
         let version_core = split_patch_component(version).0;
         let ver_parts: Vec<&str> = version_core.split('.').collect();
 
-        self.build_metadata_policy().versions_equal(
-            version,
-            requirement.strip_prefix('=').unwrap_or(requirement),
-        ) || (is_partial_version && is_same_major_minor(requirement, version_core))
+        self.build_metadata_policy().versions_equal(version, pinned)
+            || (is_partial_version && is_same_major_minor(requirement, version_core))
             || matches_wildcard_components(&req_parts, &ver_parts)
     }
 
@@ -4142,6 +4178,35 @@ mod tests {
         ));
     }
 
+    /// #2686: a leading `v` on either side does not change a tilde, plain or `=` verdict.
+    #[test]
+    fn test_version_satisfies_requirement_ignores_leading_v() {
+        for (requirement, version, expected) in [
+            ("~v1.2.3", "1.2.5", true),
+            ("~1.2.3", "v1.2.5", true),
+            ("~v1.2.3", "1.2.2", false),
+            ("~v1.2.3", "1.3.0", false),
+            ("v1.2.3", "1.2.3", true),
+            ("1.2.3", "v1.2.3", true),
+            ("=v1.2.3", "1.2.3", true),
+            ("=v1.2.3", "1.2.4", false),
+            ("v1.2", "1.2.5", true),
+            ("1.2", "v1.2.5", true),
+            ("v1.2", "1.3.0", false),
+            ("v1.x", "1.4.0", true),
+            ("v1.x", "2.0.0", false),
+        ] {
+            assert_eq!(
+                MOCK_FORMATTER.version_satisfies_requirement(
+                    &ConcreteVersion::new(version),
+                    &VersionReq::new(requirement)
+                ),
+                expected,
+                "{requirement} vs {version}"
+            );
+        }
+    }
+
     /// A tilde requirement without its own patch component (`~1.5`) keeps the pre-#1636
     /// major/minor-only floor — every patch is admitted.
     #[test]
@@ -5372,6 +5437,9 @@ mod tests {
         };
         assert!(up_to_date("^1.5, <1.9", "1.4.9"));
         assert!(!up_to_date("^1.5, <1.9", "1.9.5"));
+        // #2719: the spaced caret gets the same verdict as the joined form.
+        assert!(up_to_date("^ 1.5, <1.9", "1.4.9"));
+        assert!(!up_to_date("^ 1.5, <1.9", "1.9.5"));
     }
 
     #[test]
@@ -5400,6 +5468,23 @@ mod tests {
             relax_caret_floors(">=1 <2", " ", CaretBound::LeftmostNonZero),
             None
         );
+    }
+
+    #[test]
+    fn test_relax_caret_floors_spaced_operand() {
+        let relax = |requirement| relax_caret_floors(requirement, " ", CaretBound::LeftmostNonZero);
+        for (spaced, joined) in [
+            ("^ 1.5 <1.9", "^1.5 <1.9"),
+            ("^ 1.5 || ^ 2.5", "^1.5 || ^2.5"),
+            ("<3 ^  v1.5", "<3 ^v1.5"),
+            ("^\t1.5,<1.9", "^1.5,<1.9"),
+        ] {
+            assert!(relax(joined).is_some(), "{joined}");
+            assert_eq!(relax(spaced), relax(joined), "{spaced}");
+        }
+        for requirement in ["^ x", "^ || 1.5", "^ , 1.5", "^"] {
+            assert_eq!(relax(requirement), None, "{requirement}");
+        }
     }
 
     #[test]

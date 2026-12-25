@@ -53,13 +53,13 @@ heuristic statements of section 4.3, so that dropping one ecosystem loses none o
 **Formal**: algorithm
 **Formal target**: L2
 
-THE SYSTEM SHALL order Composer versions by a total preorder on all strings.
+THE SYSTEM SHALL order Composer versions by a total preorder on all strings. Named branches sort
+below every release and among themselves by name; no comparator or range orders them.
 
 WHEN a Composer requirement is recognised and bounded THE SYSTEM SHALL answer as the Composer row
 of section 4.1 says, and as the documentation says for the forms of section 4.4.
 
-WHERE the requirement text has no `|`, THE SYSTEM SHALL NOT admit a version that the requirement
-explicitly excludes.
+THE SYSTEM SHALL NOT admit a version that a recognised, bounded requirement explicitly excludes.
 
 WHEN a `^a.b.c` requirement carries a stability flag THE SYSTEM SHALL answer "up to date" as for the
 same requirement without the flag, and the same holds for any single caret term (`^8@beta`).
@@ -77,8 +77,8 @@ THE SYSTEM SHALL order the Go versions that `try_compare_versions` parses by a t
 and answer nothing for any other pair.
 
 WHEN both versions parse strictly and neither has a pre-release THE SYSTEM SHALL give the same
-answer from `compare_versions`. Elsewhere `compare_versions` is not transitive, and a statement
-holds a concrete counterexample.
+answer from `compare_versions`. `compare_versions` SHALL be a total preorder on all strings, with
+a version it cannot parse below every version it parses.
 
 WHEN a Go requirement is recognised and bounded THE SYSTEM SHALL answer as the Go row of
 section 4.1 says, and as the documentation says for the forms of section 4.4.
@@ -161,14 +161,14 @@ The four are `satisfies`, the compiled matcher, "already resolves" and "up to da
 For recognised text of at most 256 bytes. "Denotation" is the `satisfies` meaning. No ecosystem
 overrides "already resolves", which is `matcher = Some(true)`. "Up to date" is the shared heuristic
 of section 4.3; Composer passes it the requirement with the spaces after `>`, `<` and `=` removed and
-without stability flags, except the flag of a comparator.
+without stability flags, except the flag of a comparator written without a space.
 
 | Ecosystem | `satisfies` | matcher |
 |---|---|---|
 | Composer | OR of AND of clauses | same; none for `@dev`, `dev-*`, `*-dev`, where `satisfies` may still be true (`2.0@dev` / `2.0`) |
 | Go | exact, or prefix followed by `.`, `-`, `+` | none for a pseudo-version, a placeholder or non-canonical text |
 | Gradle | range, `+` prefix, `!!`, `latest.*`, exact; a `-SNAPSHOT` pin is satisfied by every version | separate branch order; none for a union, which satisfies nothing |
-| Dart | AND of clauses split at all whitespace, after the whitespace following `<`, `>`, `=` and `^` is removed; `<V` rejects a pre-release of `V` unless a clause other than `<` and `<=` (`>=`, `>`, `^` or an exact version) has a pre-release of the same release | same |
+| Dart | AND of clauses split at all whitespace and before a `<`, `>` or `^` joined to the previous clause, after the whitespace following `<`, `>`, `=` and `^` is removed; a `^` combined with another clause admits nothing and is unrecognised and unresolved; `<V` rejects a pre-release of `V` unless a lower bound or exact clause (`>=`, `>`, `^` or a bare version) has a pre-release of the same release, or a clause has a maximum below `V` | same |
 | Swift | `VersionReq` with pre-release exclusion, at most 32 comparators | same; none if either side does not parse. A `v`-prefixed candidate satisfies nothing, although the order accepts it |
 | PEP 440 | OR of specifier sets, including Poetry shapes | same; none for placeholders and local-version requirements |
 
@@ -177,13 +177,17 @@ of `V`, with equal epochs; `!=V.*` is its negation.
 
 Composer bounds: a stability flag other than `@stable` on the operand of `>=`, `>`, `<=`, `<`, `!=`
 or `<>` qualifies a version with no suffix or a `stable` one (`<2.0@beta` compares with `2.0-beta`);
-`=` and `==` ignore it. A `patch`, `pl` or `p` suffix sorts above the release, so `1.0.0` does not
-admit `1.0.0-patch`. `^`, `~` and wildcard ranges admit only a candidate that starts with a digit
-after its `v`, so not `dev-master`.
+`=` and `==` ignore it, and a flag behind a spaced operator (`>= 2.0@beta`) is dropped. A `patch`,
+`pl` or `p` suffix sorts above the release, so `1.0.0` does not admit `1.0.0-patch`. Build metadata
+is ignored, and numeric components have no size limit. A numeric branch `a.b.x-dev` sorts at the top
+of its series, as `a.b.9999999.9999999-dev`. A named branch (`dev-master`) lies inside no comparator
+other than `!=` and inside no range; besides `!=`, only a requirement made of wildcards alone (`*`, `*.*`, `v*`)
+admits it.
 
-Composer exclusion: with `|` in the text, a `!=` in any branch excludes, even if another branch
-admits. A version can also be excluded without any `!=`: `<1.0 || >=2.0` explicitly excludes `1.5`,
-which lies in the gap between the branches.
+Composer exclusion: a version is explicitly excluded only when the requirement does not admit it,
+so a `!=` in one `|` branch excludes nothing that another branch admits. A version can also be
+excluded without any `!=`: `<1.0 || >=2.0` explicitly excludes `1.5`, which lies in the gap between
+the branches. A named branch is in no gap.
 
 ### 4.2 `latest_satisfying` (O4)
 
@@ -194,16 +198,16 @@ order is partial), because `latest` is found by string equality.
 
 | Ecosystem | `cmp` | Is `available` newest first in Rust? |
 |---|---|---|
-| Composer | `compare_versions` after stripping a leading `v`, as `walk_requirement` compares | operator indexes are sorted by the normalised version; for Packagist the server's order is trusted |
+| Composer | `compare_versions` after stripping a leading `v`, as `walk_requirement` compares; named branches last | operator indexes are sorted by the normalised version; for Packagist the server's order is trusted |
 | Go | the strict order | **no**: its own sort key with a fallback for non-canonical entries; not guaranteed |
 | Gradle | Maven `compare_versions` (Gradle's own comparator is partial) | **not always**: the Maven registry moves `<release>` ahead of newer entries |
 | Dart | `compare_versions` | sorted by it |
 | Swift | `TagOrder`, then SemVer, not the formatter's order | Git tags: yes. Package registries: no sort found; not guaranteed |
 | PEP 440 | the `pep440_rs` order | sorted by it |
 
-Composer's `compare` oracle op is this stripped comparison: the raw order gives `v1.2.0` an empty
-core, and the Rust order is only reachable through `<=b` and `!=b`, which strip (`>=b` bounds at
-`b-dev`).
+Composer's `compare` oracle op is this stripped comparison: the Rust order is only reachable through
+`<=b` and `!=b`, which strip (`>=b` bounds at `b-dev`). Neither orders a named branch, so the
+differential test compares releases and numeric branches only.
 
 ### 4.3 Up to date
 
@@ -221,11 +225,11 @@ For any other `latest` the code drops one leading `v` or `V` and everything from
 `+`, compares the first component with that of the requirement as text, reads at most three
 components, counting a missing one as `0`, and answers up to date when one of them is not a number.
 
-No statement covers the other shapes. A single-token caret (`^1`, `^1.5`, `^0.0.3-beta`) is also
+No statement covers the other shapes. In compound text too, `^ X` reads as `^X`. A single-token caret (`^1`, `^1.5`, `^0.0.3-beta`) is also
 decided by the upper bound alone, never by `satisfies`: another first component is outdated, and a
 bound that cannot be read or built is up to date. Only a compound text (whitespace, `|`, `,` or
 another comparator after the `^`) is up to date when `latest` satisfies the requirement or the
-requirement with its caret floors relaxed. So Dart `^0.0.3` / `0.0.9` is satisfied and up to date,
+requirement with its caret floors relaxed. Dart accepts a caret only on its own. So Dart `^0.0.3` / `0.0.9` is satisfied and up to date,
 and PyPI `^1.5` / `1.4.9` is up to date without being satisfied.
 
 ### 4.4 Documented forms
@@ -256,17 +260,12 @@ narrows the premise or is marked "stated", **and** adds a row; never only the fi
 
 | Ecosystem | Not guaranteed |
 |---|---|
-| Composer | `^a.b.c` whose locked (incremented) component is `2^64 - 1` satisfies nothing; this is outside the premise |
-| Composer | comparators, hyphen ranges, an exact version and the candidate read a numeric component of `2^64` or more as `0` (`>=18446744073709551616.0` admits `1.0`); `^`, `~` and wildcard with such a component satisfy nothing |
-| Composer | `>=`, `<`, AND, OR, tilde, wildcard, hyphen and exact forms are stated for stable candidates only; `>`, `<=`, `!=` and `^a.b.c` for every version text; the `-dev` bound of `>=` and `<` for every version text that is not a branch name |
+| Composer | AND, OR, tilde, wildcard, hyphen and exact forms and the two-comparator ranges are stated for stable candidates only; `>`, `>=`, `!=` and `^a.b.c` for every version text; `<=` and `<` for every version text, admitting only one that starts with a digit after its `v`, so no named branch |
+| Composer | stated: a requirement made of wildcards alone (`*`, `*.*`, `x.x`, `v*`) admits a named branch such as `dev-master` |
 | Composer | a bound with a pre-release or stability suffix, or with a leading `v`, is outside the documented forms |
-| Composer | branch names are outside the `-dev` bound form: `<2.0` admits `dev-master` and `<1.2.3` admits `1.2.x-dev`, which Composer rejects |
-| Composer | stated: `<=` admits `dev-*` branch names (`<=2.0` admits `dev-master`) |
-| Composer | stated: a numeric branch `a.b.x-dev` is read as `a.b.0` by `>`, `<=`, `!=` and `^a.b.c`, while Composer reads `a.b.9999999.9999999-dev` (`>1.2.0` and `!=1.2.0` reject `1.2.x-dev`, `<=1.2.3` admits it, `^1.2.3` rejects it, `^0.0.0` admits `0.0.x-dev`) |
-| Composer | `^1.2.3+b`, a bound with build metadata, admits `1.2.3-beta`, which Composer rejects |
 | Composer | the denotation covers canonical text only: AND as one space or `,`, OR as ` \|\| `, no `@flag` alone as a clause; spaced operators (`>= 1.0`), a single `\|` and hyphen ranges inside a longer text are not covered |
 | Composer | the denotation covers at most one leading `v` on the candidate (`vv1.0` satisfies `1.0 \|\| 2.0`, not `1.0`) |
-| Go | the prefix match is this project's own; `compare_versions` is not transitive |
+| Go | the prefix match is this project's own |
 | Go | a version component of `2^64` or more is not parsed |
 | Go | build metadata other than `+incompatible` is not ordered (SemVer ignores it); the documented forms have no build metadata |
 | Gradle | an exclusive upper bound admits versions that start with it (`[1.0,2.0)` admits `2.0-rc1`; documented as a prefix exclude) |
@@ -278,19 +277,14 @@ narrows the premise or is marked "stated", **and** adds a row; never only the fi
 | Gradle | `a!!` is stated only when `a` is not a `latest.*` selector, which is a status, not a version |
 | Gradle | the two-bound forms are stated only for `a` below `b` |
 | Gradle | bounds and versions of the documented forms hold letters, digits, `.` and `-` only |
-| Dart | clauses written with no whitespace between them are read as one (`>=1.0.0<2.0.0` admits `3.0.0`) |
-| Dart | a pre-release `<=` bound beside a `<` of the same release is not merged (`<=2.0.0-b <2.0.0` rejects `2.0.0-a`, which `pub_semver` admits); no documented form has both |
 | Dart | an operand that does not start with a digit is outside the documented forms |
 | Dart | the caret form is stated for a floor `a.b.c` of numbers without pre-release or build and a candidate `x.y.…`, with `a`, `b`, `x`, `y` below `2^64` |
 | Swift | pre-release handling is that of the `semver` crate, not SwiftPM's |
 | Swift | the `Package.swift` forms are stated for releases with components below `2^64` and no leading zeros only; no documented statement covers a pre-release |
 | Swift | `.upToNextMinor` of a minor of `2^64 - 1` has no upper bound, so later majors are admitted |
-| PEP 440 | `<V` with a pre-release `V` rejects the earlier pre-releases of the same release (`<1.0rc1` rejects `1.0b1`) |
-| PEP 440 | `<E!V` rejects a pre-release or development release with the same release numbers in a lower epoch (`<1!1.0` rejects `1.0a1`, although it admits `1.0`); the documented `<V` therefore leaves out every pre- or development candidate of the same release numbers when `V` is one or has a higher epoch |
-| PEP 440 | `>V` with a pre-release or development `V` without a post segment rejects a post-release of the same release (`>1.0a1` and `>1.0.dev1` reject `1.0.post1`) |
 | PEP 440 | pre-releases are not excluded implicitly (`>=1.0` admits `1.1a1`): the statements describe the match relation only, not candidate selection |
 | PEP 440 | `===` compares normalised text |
-| PEP 440 | a development number of `2^64 - 1` ties with no development release (`==1.0a1.dev18446744073709551615` admits `1.0a1`) |
+| PEP 440 | a development number of `2^64 - 1` ties with no development release (`==1.0a1.dev18446744073709551615` admits `1.0a1`); for such a `V`, the documented `>V` leaves out the post-releases of its release |
 
 ### 5.2 Statements that do not reach common forms
 
@@ -347,8 +341,7 @@ THEN no theorem depends on sorry or on an axiom outside propext, Classical.choic
 |---|---|
 | Numeric component written with a leading `+` | `parse::<u64>` accepts it; the models that parse this way do too |
 | Component of `2^64 - 1` in a Dart or Swift caret, the heuristic, or a `Package.swift` bound | no upper bound |
-| `2^64 - 1` as the locked (incremented) component of a Composer caret | recognised, satisfies nothing; elsewhere it is accepted (`^1.18446744073709551615.0`) |
-| A component of `2^64` or more in a Composer caret | satisfies nothing, wherever it is |
+| A component of `2^64 - 1` or more in a Composer requirement or version | compared as written; Composer has no size limit |
 | `2^64 - 1` as the incremented component of a PyPI caret | not recognised |
 | Version with `v` prefix (Swift) | ordered, but satisfies no requirement |
 | Requirement over 256 bytes | not covered |

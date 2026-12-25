@@ -273,8 +273,10 @@ pub async fn inspect_manifest(
                 Some(&analysis.resolved_version_candidates),
                 analysis.ecosystem_id,
             );
-            let cached = cached_package_versions(&analysis.cached_versions, dep, formatter);
             let requirement = dep.version_requirement();
+            let entry = cached_package_versions(&analysis.cached_versions, dep, formatter)
+                .map(|versions| versions.for_declaration(requirement, formatter));
+            let cached = entry.as_deref();
             let registry_source = matches!(
                 dep.source(),
                 DependencySource::Registry | DependencySource::AlternateRegistry { .. }

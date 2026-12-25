@@ -182,8 +182,10 @@ impl PoetryRequirement {
     }
 }
 
-/// [`VersionSpecifier::contains`] with PEP 440's zero padding for `==V.*` and `!=V.*`, which
-/// `pep440_rs` 0.7 compares only up to the shorter release (#2699).
+/// [`VersionSpecifier::contains`] corrected where `pep440_rs` 0.7 departs from PEP 440: `==V.*`
+/// and `!=V.*` pad the release with zeros (#2699), and `<V` and `>V` reject only the
+/// pre-releases and post-releases of `V` itself, not all those sharing its release numbers
+/// (#2696).
 fn specifier_contains(spec: &VersionSpecifier, version: &Version) -> bool {
     let in_series = || {
         let prefix = spec.version();
@@ -200,6 +202,22 @@ fn specifier_contains(spec: &VersionSpecifier, version: &Version) -> bool {
     match spec.operator() {
         Operator::EqualStar => in_series(),
         Operator::NotEqualStar => !in_series(),
+        Operator::LessThan => {
+            let bound = spec.version();
+            // Unless `V` is a pre-release, `<V` stops at `V.dev0`, the first pre-release of `V`.
+            let limit = if bound.any_prerelease() {
+                bound.clone()
+            } else {
+                bound.clone().with_dev(Some(0))
+            };
+            version.clone().without_local() < limit
+        }
+        Operator::GreaterThan => {
+            let public = version.clone().without_local();
+            let post_of_bound = public.is_post()
+                && public.clone().with_post(None).with_dev(None) == *spec.version();
+            public > *spec.version() && !post_of_bound
+        }
         _ => spec.contains(version),
     }
 }
@@ -321,6 +339,42 @@ mod tests {
                 specifiers(requirement).as_deref(),
                 Some(expected),
                 "{requirement}"
+            );
+        }
+    }
+
+    /// #2696: `<V` and `>V` reject only the pre-releases and post-releases of `V` itself.
+    #[test]
+    fn exclusive_comparisons_follow_pep440() {
+        for (requirement, candidate, expected) in [
+            ("<1.0rc1", "1.0b1", true),
+            ("<1.0rc1", "1.0rc1", false),
+            ("<1!1.0", "1.0a1", true),
+            ("<1!1.0", "1!1.0a1", false),
+            ("<1.0", "1.0rc1", false),
+            ("<1.0", "1.0.dev0+local", false),
+            ("<1.0.0", "1.0rc1", false),
+            ("<1.0", "0.9rc1", true),
+            ("<1.0.post1", "1.0rc1", true),
+            ("<1.0.post1", "1.0.post1.dev0", false),
+            ("<1.0.post1", "1.0", true),
+            (">1.0a1", "1.0.post1", true),
+            (">1.0a1", "1.0a1.post1", false),
+            (">1.0.dev1", "1.0.post1", true),
+            (">1.0", "1.0.post1", false),
+            (">1.0", "1.0.0.post1.dev0", false),
+            (">1.0", "1.0+local", false),
+            (">1.0", "1.0.1", true),
+            (">1.7.post2", "1.7.0.post3", true),
+            (">1.7.post2", "1.7.0", false),
+            (">1.0", "1!1.0.post1", true),
+            (">1!1.0", "1.0.post1", false),
+        ] {
+            let parsed = parse_requirement(requirement).unwrap();
+            assert_eq!(
+                parsed.contains(&Version::from_str(candidate).unwrap()),
+                expected,
+                "{requirement} with {candidate}"
             );
         }
     }

@@ -147,23 +147,14 @@ pub fn base_version_from_pseudo(pseudo: &str) -> Option<String> {
     Some(version_part.to_string())
 }
 
-/// Compares two Go versions using semantic versioning rules.
+/// Compares two Go versions by their release numbers, as a total order over any input.
 ///
-/// # Pseudo-version Handling
+/// Pre-release identifiers and the `+incompatible` suffix are ignored, and a pseudo-version is
+/// compared by its base version: `v1.2.4-0.20191109021931-xxx` counts as `v1.2.3`. A version
+/// that still does not parse sorts below every parsed one, and two such versions are ordered by
+/// their bytes, so sorting gives the same result for any input order.
 ///
-/// Pseudo-versions (e.g., `v0.0.0-20191109021931-daa7c04131f5`) are compared
-/// by their base version. For example, `v1.2.4-0.20191109021931-xxx` is treated
-/// as being based on `v1.2.3`.
-///
-/// # Incompatible Suffix
-///
-/// The `+incompatible` suffix is stripped before comparison.
-///
-/// # Returns
-///
-/// - `Ordering::Less` if v1 < v2
-/// - `Ordering::Equal` if v1 == v2
-/// - `Ordering::Greater` if v1 > v2
+/// Use [`try_compare_versions`] for SemVer precedence, pre-releases included.
 ///
 /// # Examples
 ///
@@ -173,27 +164,19 @@ pub fn base_version_from_pseudo(pseudo: &str) -> Option<String> {
 ///
 /// assert_eq!(compare_versions("v1.0.0", "v2.0.0"), Ordering::Less);
 /// assert_eq!(compare_versions("v2.0.0+incompatible", "v2.0.0"), Ordering::Equal);
+/// assert_eq!(compare_versions("v5x", "v0.0.1"), Ordering::Less);
 /// ```
 pub fn compare_versions(v1: &str, v2: &str) -> Ordering {
-    let clean1 = v1.trim_start_matches('v').replace("+incompatible", "");
-    let clean2 = v2.trim_start_matches('v').replace("+incompatible", "");
-
-    let cmp1 = if is_pseudo_version(v1) {
-        base_version_from_pseudo(v1).unwrap_or(clean1)
-    } else {
-        clean1
-    };
-
-    let cmp2 = if is_pseudo_version(v2) {
-        base_version_from_pseudo(v2).unwrap_or(clean2)
-    } else {
-        clean2
-    };
-
-    match (parse_semver(&cmp1), parse_semver(&cmp2)) {
-        (Ok(ver1), Ok(ver2)) => ver1.cmp(&ver2),
-        _ => v1.cmp(v2),
+    match (comparison_key(v1), comparison_key(v2)) {
+        (None, None) => v1.cmp(v2),
+        (key1, key2) => key1.cmp(&key2),
     }
+}
+
+fn comparison_key(version: &str) -> Option<semver::Version> {
+    let text = base_version_from_pseudo(version)
+        .unwrap_or_else(|| version.trim_start_matches('v').replace("+incompatible", ""));
+    parse_semver(&text).ok()
 }
 
 /// Orders two Go module versions by SemVer precedence, or `None` when either is not a
@@ -373,6 +356,16 @@ mod tests {
             compare_versions("v2.0.0+incompatible", "v2.1.0+incompatible"),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn test_compare_versions_is_a_total_order_with_unparsed_versions() {
+        let ascending = ["latest", "v15", "v5x", "v2.0.0", "v9.0.0", "v10.0.0"];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(compare_versions(a, b), i.cmp(&j), "{a} vs {b}");
+            }
+        }
     }
 
     #[test]

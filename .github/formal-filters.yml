@@ -15,6 +15,7 @@ formal:
   - 'crates/deps-core/src/lsp_helpers/git_ref.rs'
   - 'crates/deps-core/src/lsp_helpers/prerelease.rs'
   - 'crates/deps-composer/src/formatter.rs'
+  - 'crates/deps-composer/src/version.rs'
   - 'crates/deps-go/src/version.rs'
   - 'crates/deps-go/src/formatter.rs'
   - 'crates/deps-gradle/src/version.rs'

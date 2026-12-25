@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use deps_core::edit::FixCandidates;
 use deps_core::{
-    ConcreteVersion, PreparedSelection, Registry, SelectionContext, Version, VersionReq,
+    BuildVariant, ConcreteVersion, PreparedSelection, Registry, SelectionContext, Version,
+    VersionReq,
 };
 
 use crate::version::compare_versions;
@@ -49,6 +50,18 @@ impl Flavour {
             Self::Android => "-android",
         }
     }
+
+    const fn variant(self) -> BuildVariant {
+        match self {
+            Self::Jre => BuildVariant::new("jre"),
+            Self::Android => BuildVariant::new("android"),
+        }
+    }
+}
+
+/// The build a declared or published version names.
+pub(crate) fn build_variant(text: &str) -> Option<BuildVariant> {
+    Flavour::declared(text).map(Flavour::variant)
 }
 
 fn without_flavour(version: &str) -> &str {
@@ -58,8 +71,9 @@ fn without_flavour(version: &str) -> &str {
 /// Latest selection for a document whose in-use versions share one flavour (#2688): releases of
 /// the other flavour are skipped, unflavoured ones are not.
 ///
-/// The registry's own pick stands when the in-use versions name no flavour or disagree, or when
-/// the package lists no stable release of their flavour: an old pre-release would be "latest".
+/// The registry's own pick stands when an in-use version names no flavour or they disagree (each
+/// declaration then narrows it to its own build, #2721), or when the package lists no stable
+/// release of their flavour: an old pre-release would be "latest".
 /// Otherwise a range with no stable release to offer in that flavour yields no pick.
 pub(crate) struct FlavouredSelection<'a, R: ?Sized> {
     registry: &'a R,
@@ -73,10 +87,11 @@ impl<'a, R: Registry + ?Sized> FlavouredSelection<'a, R> {
         versions: &'a [Box<dyn Version>],
         in_use: &[ConcreteVersion],
     ) -> Self {
-        let mut flavours = in_use.iter().filter_map(|v| Flavour::declared(v.as_str()));
+        let mut flavours = in_use.iter().map(|v| Flavour::declared(v.as_str()));
         let wanted = flavours
             .next()
-            .filter(|first| flavours.all(|other| other == *first))
+            .flatten()
+            .filter(|first| flavours.all(|other| other == Some(*first)))
             .filter(|wanted| {
                 versions.iter().any(|v| {
                     !v.is_prerelease() && Flavour::of(v.version_string().as_str()) == Some(*wanted)
@@ -228,17 +243,27 @@ mod tests {
         }
     }
 
-    /// The list is selected per package name, so two declarations share one latest.
+    /// The list is selected per package name, so declarations that differ share the registry's
+    /// pick, and each narrows it to its own build (#2721).
     #[test]
     fn disagreeing_flavours_keep_the_registry_pick() {
-        assert_eq!(
-            latest_for(RELEASES, &["31.1-android", "31.1-jre"]),
-            Some("33.8.0-jre")
-        );
-        assert_eq!(
-            latest_for(RELEASES, &["31.1", "31.1-android"]),
-            Some("33.8.0-android")
-        );
+        for in_use in [["31.1-android", "31.1-jre"], ["31.1", "31.1-android"]] {
+            assert_eq!(
+                latest_for(RELEASES, &in_use),
+                Some("33.8.0-jre"),
+                "{in_use:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_version_names_its_build() {
+        for declared in ["31.1-android", "[31.1-android]", "31.1-android!!"] {
+            assert_eq!(build_variant(declared), Some(Flavour::Android.variant()));
+        }
+        assert_eq!(build_variant("31.1-jre"), Some(Flavour::Jre.variant()));
+        assert_eq!(build_variant("31.1"), None);
+        assert_eq!(build_variant("[31.0-android,)"), None);
     }
 
     #[test]

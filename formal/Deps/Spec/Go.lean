@@ -42,14 +42,17 @@ theorem goCompareAgreement_witness :
   ⟨['v', '1', '.', '2', '.', '1', '0'], 'v' :: '1' :: '.' :: '2' :: '.' :: '9' :: Go.incompatible,
     ⟨1, 2, 10, [], []⟩, ⟨1, 2, 9, [], []⟩, by decide⟩
 
-/-- VORD-007: elsewhere `compare_versions` is not transitive. `v10.0.0 ≤ v15 ≤ v2.0.0` by the
-byte-order fallback of the unparsed `v15`, but `v10.0.0 > v2.0.0` by precedence. -/
-def goCompareNotTransitive : Prop :=
-  let v10 : Str := ['v', '1', '0', '.', '0', '.', '0']
-  let v15 : Str := ['v', '1', '5']
-  let v2 : Str := ['v', '2', '.', '0', '.', '0']
-  Go.compareVersions v10 v15 = .lt ∧ Go.compareVersions v15 v2 = .lt ∧
-    Go.compareVersions v10 v2 = .gt
+/-- VORD-007: `compare_versions` is a total preorder on all strings, and a text it cannot read
+is below every text it can. -/
+def goCompareTotalPreorder : Prop :=
+  IsTotalPreorder Go.compareVersions ∧
+  ∀ a b : Str, Go.comparisonKey a = none → (Go.comparisonKey b).isSome = true →
+    Go.compareVersions a b = .lt
+
+/-- The premise of the second half of `goCompareTotalPreorder` holds for `v15` and `v2.0.0`. -/
+theorem goCompareTotalPreorder_witness :
+    ∃ a b : Str, Go.comparisonKey a = none ∧ (Go.comparisonKey b).isSome = true :=
+  ⟨['v', '1', '5'], ['v', '2', '.', '0', '.', '0'], by decide⟩
 
 /-- The premise of the denotation: recognised and within the length cap. -/
 def GoAccepted (r : Str) : Prop :=

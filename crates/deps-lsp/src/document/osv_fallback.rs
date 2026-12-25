@@ -3,7 +3,6 @@
 
 use super::state::ServerState;
 use deps_core::lsp_helpers::cooldown_fallback_view;
-use deps_core::native_cooldown::native_cooldowns_by_name;
 use deps_core::osv::{LatestStatusMap, VulnKeys};
 use deps_core::{
     CachedVersionsMap, GossipFindings, NormalizedName, ParsedManifest, PublishTime,
@@ -43,23 +42,17 @@ pub(super) async fn run_fallback_check(
         &inputs.cached_versions,
         &inputs.resolved_versions,
         &inputs.resolved_version_candidates,
-        &native_cooldowns_by_name(manifest),
+        manifest,
         gossip,
         state.freshness(),
         PublishTime::now(),
     );
-    let substituted = view.iter().any(|(name, versions)| {
-        inputs
-            .cached_versions
-            .get(name)
-            .is_none_or(|cached| cached.latest != versions.latest)
-    });
-    if !substituted {
+    if !view.is_substituted() {
         return None;
     }
 
     let candidate_tags = deps_engine::classify::osv::candidate_tag_sources(manifest, vuln_keys);
-    let (targets, mut status) = deps_engine::classify::osv::build_latest_check_targets(
+    let (targets, mut status) = deps_engine::classify::osv::build_fallback_check_targets(
         manifest,
         &view,
         vuln_keys,
@@ -228,5 +221,84 @@ mod tests {
         state.set_freshness(FreshnessSettings::Disabled);
 
         assert!(check(&state, &uri, &inputs).await.is_none());
+    }
+
+    /// #2721: under one held "latest", each declared build has its own substitute to verify.
+    #[cfg(feature = "maven")]
+    #[tokio::test]
+    async fn each_declared_build_has_its_own_substitute_checked() {
+        let mut server = mockito::Server::new_async().await;
+        let _batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body_from_request(|request| {
+                let body = request.body().map_or(&[][..], Vec::as_slice);
+                let queries = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|body| body["queries"].as_array().map(Vec::len))
+                    .unwrap_or_default();
+                serde_json::json!({ "results": vec![serde_json::json!({}); queries] })
+                    .to_string()
+                    .into_bytes()
+            })
+            .create_async()
+            .await;
+        let (state, uri, mut inputs) = held_serde(&server).await;
+        let url = deps_core::test_util::test_uri("/test/pom.xml");
+        let dependency = |version: &str| {
+            format!(
+                "<dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId>\
+                 <version>{version}</version></dependency>\n"
+            )
+        };
+        let pom = format!(
+            "<project><dependencies>\n{}{}</dependencies></project>\n",
+            dependency("31.1-android"),
+            dependency("31.1-jre"),
+        );
+        let ecosystem = state
+            .ecosystem_registry
+            .for_uri(&url)
+            .expect("Maven ecosystem");
+        inputs.manifest = Arc::from(ecosystem.parse_manifest(&pom, &url).await.expect("parses"));
+        let available = [
+            "33.8.0-jre",
+            "33.8.0-android",
+            "33.7.0-jre",
+            "33.7.0-android",
+        ];
+        let old = PublishTime::from_unix_secs(1_000);
+        let now = PublishTime::now();
+        let versions = PackageVersions::new(available[0].into(), available.map(Into::into).into())
+            .with_published_at(now)
+            .with_publish_times(Arc::from(vec![Some(now), Some(now), Some(old), Some(old)]))
+            .with_cooldown_candidates(deps_core::lsp_helpers::CooldownCandidates::new(
+                available[1..]
+                    .iter()
+                    .map(|version| {
+                        let published = if version.starts_with("33.8") {
+                            now
+                        } else {
+                            old
+                        };
+                        CooldownFallback::new((*version).into(), published)
+                    })
+                    .collect(),
+                deps_core::lsp_helpers::CandidatesEnd::Exhausted,
+            ));
+        inputs.cached_versions =
+            HashMap::from([(NormalizedName::for_test("com.google.guava:guava"), versions)]);
+        inputs.resolved_versions = HashMap::new();
+
+        let status = check(&state, &uri, &inputs).await.expect("held");
+
+        let mut checked: Vec<_> = status
+            .values()
+            .map(|status| match status {
+                UpgradeStatus::CandidateClean { version } => version.to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        checked.sort();
+        assert_eq!(checked, ["33.7.0-android", "33.7.0-jre"]);
     }
 }

@@ -135,7 +135,7 @@ def eco (input : Json) : Except String Eco := do
   | "dart" => pure (heuristicEco (some Dart.compareVersions)
       (none) Dart.recognised Dart.satisfies
       Dart.compiles Dart.compiledMatches (none)
-      hasPlaceholder Dart.upToDate)
+      Dart.isUnresolved Dart.upToDate)
   | "swift" => pure (heuristicEco (none)
       (some Swift.tryCompare) Swift.recognised Swift.satisfies
       Swift.compiles Swift.compiledMatches (none)

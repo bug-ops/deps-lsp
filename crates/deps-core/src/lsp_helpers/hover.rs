@@ -25,12 +25,12 @@ use super::diagnostics::{MAX_DIAGNOSTIC_PROSE_CHARS, MAX_VERSION_DIAGNOSTIC_CHAR
 use super::hover_markdown::{FieldKind, HoverMarkdown};
 use super::prerelease::PrereleasePolicy;
 use super::{
-    AuxiliaryLookup, CooldownBlocker, CooldownPrecedence, DependencyFormatter, DiagnosticMessages,
-    EcosystemFormatter, FetchContext, HOVER_RECENT_VERSIONS, HoverProvenance, InteractiveFetch,
-    InteractiveFetchRequest, LatestVerdict, LookupMiss, SiblingMatchNote, SuppressionKind,
-    VersionData, await_interactive_fetch, await_interactive_version_catalog, cooldown_precedence,
-    escape_markdown, in_use_version, latest_verdict, markdown_code_span, position_in_range,
-    resolve_in_use_version, resolve_scan_outcome,
+    AuxiliaryLookup, CooldownBlocker, CooldownPrecedence, DeclarationView, DependencyFormatter,
+    DiagnosticMessages, EcosystemFormatter, FetchContext, HOVER_RECENT_VERSIONS, HoverProvenance,
+    InteractiveFetch, InteractiveFetchRequest, LatestVerdict, LookupMiss, SiblingMatchNote,
+    SuppressionKind, VersionData, await_interactive_fetch, await_interactive_version_catalog,
+    cooldown_precedence, escape_markdown, in_use_version, latest_verdict, markdown_code_span,
+    position_in_range, resolve_in_use_version, resolve_scan_outcome,
 };
 use crate::VersionOverride;
 use crate::github::normalize_tag;
@@ -111,6 +111,10 @@ where
     // Hoisted so the fetch is spawned before awaiting the registry fetch below, letting the
     // two requests overlap instead of stacking (spec 037, plan.md §8 M6).
     let key = PackageKey::new(dep.name(), formatter);
+    let declared = DeclarationView::of(&versions, &key, dep.version_requirement(), formatter);
+    // `code_actions_offered` narrows the entry itself, after its vulnerability fix.
+    let package_wide = versions;
+    let versions = declared.apply(versions);
 
     let trust_handle = spawn_trust_signal_fetch(dep, &versions, formatter, &key);
     // Issue #1456, spec 072 FR-005: hover's only remaining *live* GOSSIP fetch (cooldown
@@ -276,7 +280,7 @@ where
     let code_actions = code_actions_state(
         parse_result,
         dep,
-        versions,
+        package_wide,
         fetched.as_ref(),
         freshness,
         registry,

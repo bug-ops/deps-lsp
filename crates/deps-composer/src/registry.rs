@@ -8,8 +8,8 @@
 //! is complete. Subsequent entries contain only changed fields and must be expanded
 //! by inheriting from the previous complete entry.
 
-use crate::formatter::compare_versions;
 use crate::types::{ComposerPackage, ComposerVersion};
+use crate::version::compare_versions;
 use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
 use deps_core::operator_routing::{IndexReporter, OperatorIndex};
 use deps_core::packagist::{Abandonment, ExpandedRelease, MinifiedEntry};
@@ -2212,7 +2212,7 @@ mod tests {
 
     /// #534: reproduces the real end-to-end regression (not just the isolated formatter unit
     /// test) — before the fix, an uppercase-`V`-prefixed version like `V3.1.0` sent
-    /// `compare_versions` down `split_composer_core_and_suffix`'s qualifier-suffix branch with
+    /// `compare_versions` down `split_core_and_suffix`'s qualifier-suffix branch with
     /// numeric core `0` (only a lowercase `v` was stripped), so `version_satisfies_requirement`
     /// silently never matched a concrete requirement, and `select_latest_matching` — the layer
     /// that actually drives Composer's "latest matching version" resolution — returned `None`

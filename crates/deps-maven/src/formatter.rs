@@ -12,7 +12,7 @@ use deps_core::lsp_helpers::{
     requirement_contains_template_placeholder,
 };
 use deps_core::{
-    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
+    BuildVariant, ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
     is_safe_maven_coordinate_segment,
 };
 
@@ -259,6 +259,10 @@ impl PackageRendering for MavenFormatter {
 }
 
 impl RequirementResolution for MavenFormatter {
+    fn build_variant(&self, text: &str) -> Option<BuildVariant> {
+        crate::flavour::build_variant(text)
+    }
+
     /// One named version, or an interval or union of intervals.
     fn recognises_bounded_requirement(&self, requirement: BoundedVersionReq<'_>) -> bool {
         let requirement = requirement.as_str().trim();

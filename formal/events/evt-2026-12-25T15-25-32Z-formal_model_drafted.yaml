@@ -1,0 +1,11 @@
+event: formal_model_drafted
+id: evt-2026-12-25T15-25-32Z-formal_model_drafted
+created: "2026-12-25T15:25:32Z"
+package: Deps
+commit: ab6b1888802384519315240b31b2e21bc4254497
+dirty: true
+produced_by: sdd-orchestrator
+requirements: [VORD-006]
+model_files: Deps/Model/Composer.lean
+oracle_ops: [compare, requirement, explicitly_excluded, latest_satisfying]
+statements_sha256: "2f9e9062fd25753cb80c34ce19e0e6991e2662ed15ed98258c1ee45cde24c784"

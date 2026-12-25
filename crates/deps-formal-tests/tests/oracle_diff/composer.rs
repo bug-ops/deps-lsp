@@ -171,10 +171,102 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "composer", "requirement": "0.*", "version": "dev-master"}"#,
     ),
+    // #2714: a comparator orders no named branch
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": ">=1.0", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<=2.0", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<2.0", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "!=2.0", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "1.x-dev", "version": "1.x-dev"}"#,
+    ),
+    // #2710: components of any width
+    (
+        "compare",
+        r#"{"ecosystem": "composer", "a": "18446744073709551616", "b": "18446744073709551615"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^1.0", "version": "1.99999999999999999999"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<18446744073709551616", "version": "18446744073709551615"}"#,
+    ),
+    // #2705: an exclusion needs an unsatisfied requirement
+    (
+        "explicitly_excluded",
+        r#"{"ecosystem": "composer", "requirement": "!=1.5.0 || >=1.0.0", "version": "1.5.0"}"#,
+    ),
+    (
+        "explicitly_excluded",
+        r#"{"ecosystem": "composer", "requirement": "<1.0 || >2.0", "version": "dev-master"}"#,
+    ),
+    // #2716: a flag behind a spaced operator is dropped
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": ">= 2.0@beta", "version": "2.0.0-beta"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "< 2.0@beta", "version": "2.0.0-alpha"}"#,
+    ),
+    // #2719: a spaced caret
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^ 1.5", "version": "1.6.0"}"#,
+    ),
+    // numeric branches, patch bounds and build metadata
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^2.0.x-dev", "version": "2.1.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<2.0", "version": "1.9999999.x-dev"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": ">=1.0", "version": "1.x-dev"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "<2.0@patch", "version": "2.0.0"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^1.2.3+b", "version": "1.2.3-beta"}"#,
+    ),
+    // #2715: numeric branches as operand and candidate
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "~2.0.x-dev", "version": "2.0.x-dev"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "~1.2.3-beta", "version": "1.2.x-dev"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "^1.2.3", "version": "1.2.x-dev"}"#,
+    ),
 ];
 
 /// Composer's `compare_versions` is private; `<=b` and `!=b` show it, after both sides lose one
-/// leading `v`. `>=b` cannot: it bounds at the `-dev` release of `b`.
+/// leading `v`. `>=b` cannot: it bounds at the `-dev` release of `b`. Neither orders a named
+/// branch, so both sides must be releases or numeric branches ([`ordered`]).
 pub(crate) fn compare(a: &str, b: &str) -> Value {
     let satisfies = |requirement: String| {
         Ecosystem::Composer
@@ -198,8 +290,13 @@ fn version() -> BoxedStrategy<String> {
     prop_oneof![
         12 => (select(&["", "", "", "v", "V"][..]), release(1..5), prop::option::weighted(0.3, select(SUFFIXES)))
             .prop_map(|(v, release, suffix)| format!("{v}{release}{}", suffix.unwrap_or_default())),
-        1 => select(&["dev-master", "1.x-dev", "dev-feature/x", "v", "", "1.0.0.0", "1..2"][..])
-            .prop_map(str::to_owned),
+        1 => select(
+            &[
+                "dev-master", "1.x-dev", "2.0.x-dev", "dev-feature/x", "v", "", "1.0.0.0", "1..2",
+                "1.99999999999999999999", "18446744073709551616.0",
+            ][..],
+        )
+        .prop_map(str::to_owned),
         1 => noise(0..10),
     ]
     .boxed()
@@ -214,6 +311,14 @@ fn pool() -> impl Strategy<Value = Vec<String>> {
     ]
     .boxed();
     version_pool(version(), extension)
+}
+
+/// Whether a comparator orders `version`: it starts with a digit after one `v`.
+fn ordered(version: &str) -> bool {
+    version
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(version)
+        .starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// A `b` that survives as one comparator operand in `>=b`.
@@ -292,7 +397,9 @@ fn composer_compare_agrees_with_the_model() {
     agree(
         "compare",
         (pool().prop_flat_map(|pool| (select(pool.clone()), select(pool))))
-            .prop_filter("b is one operand", |(_, b)| operand(b))
+            .prop_filter("comparable and b is one operand", |(a, b)| {
+                ordered(a) && ordered(b) && operand(b)
+            })
             .prop_map(|(a, b)| json!({ "ecosystem": "composer", "a": a, "b": b })),
     );
 }

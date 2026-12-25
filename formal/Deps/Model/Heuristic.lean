@@ -95,7 +95,7 @@ def isTokenSeparator (c : Char) : Bool :=
 /-- The replacement of one `^` token, or `none` when the token stays. -/
 def relaxToken (bound : CaretBound) : Str → Option Str
   | '^' :: body =>
-    let effective := truncateAtWildcard (caretComponents body)
+    let effective := truncateAtWildcard (caretComponents (body.dropWhile isSpace))
     if effective.isEmpty then none
     else
       (parseComponents effective).bind fun lower =>
@@ -105,13 +105,14 @@ def relaxToken (bound : CaretBound) : Str → Option Str
             '.' :: (toString upper.patch).toList
   | _ => none
 
-/-- The loop of `relax_caret_floors`; `token` is the pending token, reversed. -/
+/-- The loop of `relax_caret_floors`; `token` is the pending token, reversed. A `^` alone takes
+the spaces after it, so `^ 1.5` is the token `^1.5` (#2719). -/
 def relaxFrom (bound : CaretBound) (token : Str) : Str → Str × Bool
   | [] =>
     let text := token.reverse
     ((relaxToken bound text).getD text, (relaxToken bound text).isSome)
   | c :: cs =>
-    if isTokenSeparator c then
+    if isTokenSeparator c && !(isSpace c && token.dropWhile isSpace == ['^']) then
       let text := token.reverse
       let (rest, replaced) := relaxFrom bound [] cs
       ((relaxToken bound text).getD text ++ c :: rest, (relaxToken bound text).isSome || replaced)

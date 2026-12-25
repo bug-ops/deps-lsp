@@ -327,7 +327,8 @@ fn judge(
             }
             let key = PackageKey::new(dep.name(), formatter);
             let requirement = dep.version_requirement();
-            let versions = cached_package_versions(&analysis.cached_versions, dep, formatter);
+            let versions = cached_package_versions(&analysis.cached_versions, dep, formatter)
+                .map(|versions| versions.for_declaration(requirement, formatter));
             let latest_mode = mode == RunMode::Default;
             let reason = if !formatter.can_resolve_source(&dep.source()) {
                 Some(Unchecked::NonRegistrySource)
@@ -346,7 +347,7 @@ fn judge(
             } else if let Some(versions) = versions {
                 if latest_mode {
                     requirement.and_then(|requirement| {
-                        match bound.requirement_status_against(requirement, versions) {
+                        match bound.requirement_status_against(requirement, &versions) {
                             RequirementStatus::UpToDate => None,
                             RequirementStatus::Outdated => Some(Unchecked::NoUpdatePlanned),
                             RequirementStatus::Unresolved => Some(Unchecked::UnresolvedRequirement),

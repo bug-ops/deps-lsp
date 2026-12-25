@@ -9,7 +9,7 @@
 //! adapters — the extraction shape spec 064 already applied to [`crate::diagnostic::Diagnostic`]
 //! and spec 063 applied to [`crate::Dependency`]/[`crate::lockfile::LockFileCache`].
 
-use crate::lsp_helpers::CooldownFallback;
+use crate::lsp_helpers::{CooldownFallback, DeclarationView};
 use crate::lsp_helpers::{
     DependencyFormatter, DependencyGate, EcosystemFormatter, FallbackEditRejection,
     FallbackEditVerdict, FormattedDependency, GuardCandidate, LineOffsetTable, PackageVersions,
@@ -1141,6 +1141,8 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
         let version_range = dep.version_range()?;
 
         let key = PackageKey::new(dep.name(), formatter);
+        let declared = DeclarationView::of(&versions, &key, dep.version_requirement(), formatter);
+        let versions = declared.apply(versions);
         let cached = versions.cached_for(&key)?;
         let latest = &cached.latest;
 
@@ -1376,16 +1378,19 @@ impl<'a, F: DependencyFormatter> DocumentPlanner<'a, F> {
 
         let key = PackageKey::new(dep.name(), self.formatter);
         let package = versions.cached_for(&key)?;
-        let eligible = match disposition_of(dep, &key, &versions, self.freshness)? {
+        let declared =
+            DeclarationView::of(&versions, &key, dep.version_requirement(), self.formatter);
+        let read = declared.apply(versions);
+        let eligible = match disposition_of(dep, &key, &read, self.freshness)? {
             CooldownDisposition::Blocked { newest, .. }
             | CooldownDisposition::NativeHeld { newest, .. } => newest.candidate()?,
             CooldownDisposition::NotEvaluated | CooldownDisposition::Cleared => return None,
         };
         let view = crate::CachedVersionsMap::from([(
             key.normalized().clone(),
-            package.to_fallback(eligible),
+            read.cached_for(&key)?.to_fallback(eligible),
         )]);
-        let fallback = self.plan_dependency(dep, versions.for_fallback(&view));
+        let fallback = self.plan_dependency(dep, read.for_fallback(&view));
         HeldFallbackRequest::new(
             fallback.as_ref(),
             eligible,

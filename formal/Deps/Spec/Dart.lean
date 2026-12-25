@@ -33,10 +33,15 @@ def IsDartPreReleaseOf (v b : Str) : Prop :=
 def DartPreReleaseAt (a b : Str) : Prop :=
   (Dart.parse a).pre ≠ none ∧ padCmp compare 0 (Dart.parse a).core (Dart.parse b).core = .eq
 
+/-- Some clause that is not a lower bound puts the upper bound below `b`. -/
+def DartTighterMaximum (clauses : List Str) (b : Str) : Prop :=
+  ∃ clause ∈ clauses, clause.head? ≠ some '>' ∧
+    Dart.compareVersions (clause.dropWhile fun c => c == '<' || c == '=') b = .lt
+
 /-- Some clause that is not an upper bound puts the lower bound on a pre-release of `b`. -/
 def DartPreReleaseFloor (clauses : List Str) (b : Str) : Prop :=
   ∃ clause ∈ clauses, clause.head? ≠ some '<' ∧
-    DartPreReleaseAt (clause.dropWhile fun c => c == '>' || c == '=' || c == '^') b
+    DartPreReleaseAt (clause.dropWhile fun c => c == '>' || c == '=') b
 
 /-- The numbers of `v` are in the caret series of `floor`: the same major, or for major `0` the
 same minor. A side without any number is in no series. -/
@@ -47,7 +52,7 @@ def DartSameSeries : List Nat → List Nat → Prop
 
 /-- The set one clause of `clauses` denotes: `^`, `>=`, `>`, `<=`, `<`, else the version
 itself. `<a` also excludes the pre-releases of `a`, unless the lower bound of the conjunction is
-one of them. -/
+one of them or another clause puts the upper bound below `a`. -/
 def DartInClause (v : Str) (clauses : List Str) : Str → Prop
   | '^' :: floor => Dart.compareVersions v floor ≠ .lt ∧
       DartSameSeries (Dart.caretParts v) (Dart.caretParts floor)
@@ -55,7 +60,7 @@ def DartInClause (v : Str) (clauses : List Str) : Str → Prop
   | '>' :: a => Dart.compareVersions v a = .gt
   | '<' :: '=' :: a => Dart.compareVersions v a ≠ .gt
   | '<' :: a => Dart.compareVersions v a = .lt ∧
-      ¬(IsDartPreReleaseOf v a ∧ ¬DartPreReleaseFloor clauses a)
+      ¬(IsDartPreReleaseOf v a ∧ ¬DartPreReleaseFloor clauses a ∧ ¬DartTighterMaximum clauses a)
   | a => Dart.compareVersions v a = .eq
 
 /-- VORD-009: `any` admits every version, any other accepted text the intersection of its
@@ -68,6 +73,19 @@ def dartDenotation : Prop :=
           DartInClause v (dartClauses (Dart.normalize r)) clause) ∧
     Dart.compiledMatches v r = some (Dart.satisfies v r)
 
+/-- VORD-009: pub accepts `^` only as the whole constraint. Next to any other clause, spaced or
+not, the text is not recognised, admits no version and has no matcher. -/
+def dartCaretCombined : Prop :=
+  ∀ r v : Str, '^' ∈ Dart.normalize r → 2 ≤ (dartClauses (Dart.normalize r)).length →
+    Dart.recognised r = false ∧ Dart.satisfies v r = false ∧ Dart.compiledMatches v r = none
+
+/-- The premises of `dartCaretCombined` hold for `^1.0.0<2.0.0`. -/
+theorem dartCaretCombined_witness :
+    ∃ r : Str, '^' ∈ Dart.normalize r ∧ 2 ≤ (dartClauses (Dart.normalize r)).length :=
+  ⟨['^', '1', '.', '0', '.', '0', '<', '2', '.', '0', '.', '0'], by
+    unfold dartClauses
+    decide⟩
+
 /-- A version operand: a digit, then letters, digits, `.`, `-`, `_` and `+`. -/
 def IsDartOperand (a : Str) : Prop :=
   a.head?.any Char.isDigit = true ∧
@@ -79,7 +97,8 @@ def DartMeans (v requirement : Str) (meaning : Prop) : Prop :=
 
 /-- The comparators of pub version constraints, `>=a <b` and `any`. Stated on the
 text, without the model's requirement parser, for text that is recognised and bounded. `<b`
-excludes the pre-releases of a release `b`, unless the lower bound `a` is one of them. -/
+excludes the pre-releases of a release `b`, unless the lower bound `a` is one of them. The space
+between the two bounds is optional. -/
 def dartDocumentedComparators : Prop :=
   ∀ v a b : Str, IsDartOperand a → IsDartOperand b →
     let cmp := Dart.compareVersions v a
@@ -89,9 +108,10 @@ def dartDocumentedComparators : Prop :=
     DartMeans v (['<', '='] ++ a) (cmp ≠ .gt) ∧
     DartMeans v ['a', 'n', 'y'] True ∧
     DartMeans v (['<'] ++ a) (cmp = .lt ∧ ¬IsDartPreReleaseOf v a) ∧
-    DartMeans v (['>', '='] ++ a ++ [' ', '<'] ++ b)
-      (cmp ≠ .lt ∧ Dart.compareVersions v b = .lt ∧
-        ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b))
+    let range := cmp ≠ .lt ∧ Dart.compareVersions v b = .lt ∧
+      ¬(IsDartPreReleaseOf v b ∧ ¬DartPreReleaseAt a b)
+    DartMeans v (['>', '='] ++ a ++ [' ', '<'] ++ b) range ∧
+    DartMeans v (['>', '='] ++ a ++ ['<'] ++ b) range
 
 /-- `^a.b.c`, with or without a space after `^`: at least `a.b.c` and below the next breaking
 version, which is the next major, or the next minor when `a` is `0`. For a candidate `x.y.…` whose first two numbers, like
@@ -125,7 +145,8 @@ theorem dartDocumented_witness :
     ∃ v a b : Str, IsDartOperand a ∧ IsDartOperand b ∧ IsDartPreReleaseOf v b ∧
       DartAccepted a ∧ DartAccepted (['>'] ++ a) ∧ DartAccepted (['>', '='] ++ a) ∧
       DartAccepted (['<', '='] ++ a) ∧ DartAccepted ['a', 'n', 'y'] ∧ DartAccepted (['<'] ++ a) ∧
-      DartAccepted (['>', '='] ++ a ++ [' ', '<'] ++ b) :=
+      DartAccepted (['>', '='] ++ a ++ [' ', '<'] ++ b) ∧
+      DartAccepted (['>', '='] ++ a ++ ['<'] ++ b) :=
   ⟨['2', '.', '0', '.', '0', '-', 'a'], ['1', '.', '0', '.', '0'], ['2', '.', '0', '.', '0'],
     by unfold IsDartOperand IsDartPreReleaseOf DartAccepted; decide⟩
 

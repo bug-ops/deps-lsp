@@ -92,6 +92,25 @@ theorem local_longer (label : List LocalSegment) {more : List LocalSegment} (h :
     | cons x xs => rfl
   | cons x xs ih => simp [lexCmp, total_segment.refl, ih, Ordering.then]
 
+/-- `V.dev0` is below a final `V`. -/
+theorem dev0_lt {bound : Version} (final : anyPrerelease bound = false) :
+    cmpVersion { bound with dev := some 0 } bound = .lt := by
+  obtain ⟨epoch, release, pre, post, dev, label⟩ := bound
+  simp only [anyPrerelease, Bool.or_eq_false_iff, Option.isSome_eq_false_iff,
+    Option.isNone_iff_eq_none] at final
+  obtain ⟨rfl, rfl⟩ := final
+  have key : cmpSuffixKey (suffixKey ⟨epoch, release, none, post, some 0, label⟩)
+      (suffixKey ⟨epoch, release, none, post, none, label⟩) = .lt := by
+    cases post with
+    | none => simp [suffixKey, cmpSuffixKey, Ordering.then, Nat.compare_eq_lt]
+    | some n =>
+      simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat, Nat.compare_eq_lt]
+  simp [cmpVersion, key, total_release.refl, Ordering.then]
+
+theorem total_version_lt {a b c : Version} (h : cmpVersion a b = .lt)
+    (g : cmpVersion b c = .lt) : cmpVersion a c = .lt :=
+  lt_of_lt_of_le total_version h (by rw [g]; decide)
+
 /-! ## One specifier -/
 
 theorem agree_iff (a b : List Nat) : releasesAgree a b = true ↔ Pep440Agree a b := by
@@ -114,18 +133,6 @@ theorem contains_iff (x : Version) (spec : Specifier) :
   rw [same]
   generalize hc : (if bound.localLabel = [] then pep440Public x else x) = c
   obtain ⟨epoch, release, pre, post, any⟩ := fields c hc.symm
-  have above : greaterThan bound c = true → cmpVersion c bound = .gt := by
-    unfold greaterThan
-    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq]
-    rintro (h | ⟨_, h⟩)
-    · exact version_gt_of_epoch h
-    · exact h
-  have below : lessThan bound c = true → cmpVersion c bound = .lt := by
-    unfold lessThan
-    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq]
-    rintro (h | ⟨_, h⟩)
-    · exact version_lt_of_epoch h
-    · exact h
   cases op <;> dsimp only
   case equal => exact beq_iff_eq
   case equalStar => simp [releaseInSeries, Pep440InSeries, agree_iff, epoch, release]
@@ -136,55 +143,22 @@ theorem contains_iff (x : Version) (spec : Specifier) :
       agree_iff, epoch, Pep440InSeries]
     by_cases h : bound.epoch = x.epoch <;> simp [h]
   case tildeEqual => simp [agree_iff, epoch, release, and_assoc]
-  case greaterThanEqual =>
-    rw [Bool.or_eq_true, bne_iff_ne]
-    exact ⟨fun h => h.elim (fun h => by rw [above h]; decide) id, .inr⟩
-  case lessThanEqual =>
-    rw [Bool.or_eq_true, bne_iff_ne]
-    exact ⟨fun h => h.elim (fun h => by rw [below h]; decide) id, .inr⟩
+  case greaterThanEqual => exact bne_iff_ne
+  case lessThanEqual => exact bne_iff_ne
   case greaterThan =>
-    unfold Pep440SameRelease
-    rw [← epoch, ← release, ← post]
-    constructor
-    · intro h
-      refine ⟨above h, ?_⟩
-      unfold greaterThan at h
-      simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq,
-        Bool.not_eq_true'] at h
-      rcases h with h | ⟨h, _⟩
-      · exact .inl h
-      · refine .inr fun ⟨same, rest⟩ => ?_
-        simp only [same, BEq.rfl, Bool.true_and, Bool.or_eq_false_iff, Bool.and_eq_false_imp,
-          Option.isNone_iff_eq_none, Bool.not_eq_false', List.isEmpty_iff] at h
-        rcases rest with ⟨none, some⟩ | label
-        · exact some (by simpa using h.1 none)
-        · exact label h.2
-    · rintro ⟨gt, h | h⟩
-      · simp [greaterThan, h]
-      · unfold greaterThan
-        rw [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
-        refine .inr ⟨?_, gt⟩
-        rw [Bool.not_eq_true', ← Bool.not_eq_true]
-        intro bad
-        simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, Option.isNone_iff_eq_none,
-          Bool.not_eq_true', List.isEmpty_eq_false_iff] at bad
-        refine h ⟨bad.1, bad.2.imp (fun p => ⟨p.1, ?_⟩) id⟩
-        exact Option.isSome_iff_ne_none.mp p.2
+    have public_eq : ({ x with localLabel := [] } : Version) = pep440Public x := rfl
+    have post_eq : (pep440Public x).post = x.post := rfl
+    simp only [greaterThan, public_eq, Bool.and_eq_true, beq_iff_eq,
+      Bool.not_eq_true', ← Bool.not_eq_true, Option.isSome_iff_ne_none]
+    rfl
   case lessThan =>
-    unfold Pep440SameRelease
-    rw [← release, ← any, Bool.and_eq_true, Bool.not_eq_true', ← Bool.not_eq_true,
-      Bool.and_eq_true, beq_iff_eq]
-    constructor
-    · exact fun ⟨h, out⟩ => ⟨below h, out⟩
-    · rintro ⟨lt, out⟩
-      refine ⟨?_, out⟩
-      unfold lessThan
-      rw [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq]
-      refine .inr ⟨?_, lt⟩
-      rw [Bool.not_eq_true', ← Bool.not_eq_true]
-      intro bad
-      simp only [Bool.and_eq_true, beq_iff_eq] at bad
-      exact out ⟨bad.2, by simp [anyPrerelease, bad.1.2]⟩
+    have public_eq : ({ x with localLabel := [] } : Version) = pep440Public x := rfl
+    simp only [lessThan, public_eq, beq_iff_eq]
+    cases final : anyPrerelease bound with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ite_false, forall_const]
+      exact ⟨fun h => ⟨total_version_lt h (dev0_lt final), h⟩, fun h => h.2⟩
 
 /-! ## Requirements -/
 
@@ -1331,45 +1305,162 @@ theorem epoch_le_of_gt {a b : Version} (h : cmpVersion a b = .gt) : b.epoch ≤ 
   rw [version_lt_of_epoch bad] at h
   cases h
 
-/-- What `<bound` denotes, for a candidate of which no pre-release is left out. -/
-theorem below_iff {x bound : Version} (label : bound.localLabel = [])
-    (covered : ¬(anyPrerelease x = true ∧ Pep440SameRelease bound x ∧
-      (anyPrerelease bound = true ∨ x.epoch < bound.epoch))) :
+/-- Below a final `bound`, the candidates from `bound.dev0` on are its pre-releases. -/
+theorem preReleaseOf_iff {x bound : Version} (label : bound.localLabel = [])
+    (final : anyPrerelease bound = false) (lt : cmpVersion (pep440Public x) bound = .lt) :
+    cmpVersion (pep440Public x) { bound with dev := some 0 } = .lt ↔
+      ¬Pep440PreReleaseOf bound x := by
+  obtain ⟨epoch, release, pre, post, dev, localLabel⟩ := bound
+  obtain ⟨xe, xr, xpre, xpost, xdev, xl⟩ := x
+  simp only [anyPrerelease, Bool.or_eq_false_iff, Option.isSome_eq_false_iff,
+    Option.isNone_iff_eq_none] at final
+  obtain ⟨rfl, rfl⟩ := final
+  simp only at label
+  subst label
+  simp only [cmpVersion, pep440Public, Pep440PreReleaseOf, Pep440SameRelease] at lt ⊢
+  rcases Nat.lt_trichotomy xe epoch with e | rfl | e
+  · simp [Nat.compare_eq_lt.mpr e, Ordering.then, Nat.ne_of_lt e]
+  · simp only [Nat.compare_eq_eq.mpr, Ordering.eq_then, true_and] at lt ⊢
+    have swapped := total_release.swap release xr
+    cases order : cmpRelease xr release with
+    | lt => simp [swapped, order, Ordering.then, Ordering.swap]
+    | gt => simp [order, Ordering.then] at lt
+    | eq =>
+      have same : cmpRelease release xr = .eq := by rw [swapped, order]; rfl
+      simp only [order, Ordering.eq_then, same, true_and, lexCmp, Ordering.then_eq] at lt ⊢
+      cases post with
+      | none =>
+        cases xpre with
+        | some p =>
+          obtain ⟨kind, number⟩ := p
+          cases kind <;>
+            simp [suffixKey, preRank, cmpSuffixKey, Ordering.then, Nat.compare_eq_lt,
+              anyPrerelease]
+        | none =>
+          cases xpost with
+          | some n => simp [suffixKey, cmpSuffixKey, Ordering.then, Nat.compare_eq_lt] at lt
+          | none =>
+            cases xdev with
+            | none => simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat] at lt
+            | some n =>
+              cases n <;>
+                simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat, anyPrerelease,
+                  Nat.compare_eq_lt]
+      | some m =>
+        cases xpre with
+        | some p =>
+          obtain ⟨kind, number⟩ := p
+          cases kind <;>
+            simp [suffixKey, preRank, cmpSuffixKey, Ordering.then, Nat.compare_eq_lt]
+        | none =>
+          cases xpost with
+          | none =>
+            cases xdev <;> simp [suffixKey, cmpSuffixKey, Ordering.then, Nat.compare_eq_lt]
+          | some n =>
+            rcases Nat.lt_trichotomy n m with o | rfl | o
+            · simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat,
+                Nat.compare_eq_lt.mpr o, Nat.ne_of_lt o]
+            · cases xdev with
+              | none =>
+                simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat] at lt
+              | some d =>
+                cases d <;>
+                  simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat,
+                    Nat.compare_eq_lt]
+            · simp [suffixKey, cmpSuffixKey, Ordering.then, cmpOptionNat,
+                Nat.compare_eq_gt.mpr o] at lt
+  · simp [Nat.compare_eq_gt.mpr e, Ordering.then] at lt
+
+/-- What `<bound` denotes. -/
+theorem below_iff {x bound : Version} (label : bound.localLabel = []) :
     Pep440InSpecifier x ⟨.lessThan, bound⟩ ↔
       cmpVersion (pep440Public x) bound = .lt ∧
-        (anyPrerelease bound = false →
-          ¬(anyPrerelease x = true ∧ Pep440SameRelease bound x ∧ x.epoch = bound.epoch)) := by
-  simp only [Pep440InSpecifier, label, ite_true]
-  refine and_congr_right fun lt => ⟨fun h _ ⟨pre, same, _⟩ => h ⟨same, pre⟩,
-    fun h ⟨same, pre⟩ => ?_⟩
-  have final : anyPrerelease bound = false := by
-    cases e : anyPrerelease bound with
-    | false => rfl
-    | true => exact absurd ⟨pre, same, .inl e⟩ covered
-  have epochs : x.epoch = bound.epoch := by
-    have le : x.epoch ≤ bound.epoch := epoch_le_of_lt (a := pep440Public x) lt
-    exact Nat.le_antisymm le (Nat.le_of_not_lt fun l => covered ⟨pre, same, .inr l⟩)
-  exact h final ⟨pre, same, epochs⟩
+        (anyPrerelease bound = false → ¬Pep440PreReleaseOf bound x) := by
+  unfold Pep440InSpecifier
+  dsimp only
+  exact and_congr_right fun lt =>
+    ⟨fun h final => (preReleaseOf_iff label final lt).mp (h final),
+      fun h final => (preReleaseOf_iff label final lt).mpr (h final)⟩
 
-theorem above_iff {x bound : Version} (label : bound.localLabel = []) :
+/-- A version without its post and development segments equals `bound` exactly when the two share
+epoch, release and pre-release and `bound` has neither segment. -/
+theorem stripped_eq_iff {x bound : Version} (label : bound.localLabel = [])
+    (small : bound.dev ≠ some 18446744073709551615) :
+    cmpVersion { pep440Public x with post := none, dev := none } bound = .eq ↔
+      x.epoch = bound.epoch ∧ Pep440SameRelease bound x ∧ x.pre = bound.pre ∧
+        bound.post = none ∧ bound.dev = none := by
+  obtain ⟨epoch, release, pre, post, dev, localLabel⟩ := bound
+  obtain ⟨xe, xr, xpre, xpost, xdev, xl⟩ := x
+  simp only at label small
+  subst label
+  have same : cmpRelease release xr = .eq ↔ cmpRelease xr release = .eq := by
+    rw [total_release.swap release xr]
+    cases cmpRelease xr release <;> simp [Ordering.swap]
+  have key : cmpSuffixKey (suffixKey ⟨xe, xr, xpre, none, none, []⟩)
+      (suffixKey ⟨epoch, release, pre, post, dev, []⟩) = .eq ↔
+        xpre = pre ∧ post = none ∧ dev = none := by
+    cases xpre with
+    | none =>
+      cases pre with
+      | none =>
+        cases post <;> cases dev <;>
+          simp [suffixKey, cmpSuffixKey, cmpOptionNat, Ordering.then_eq_eq]
+      | some q =>
+        obtain ⟨kind, number⟩ := q
+        cases kind <;>
+          simp [suffixKey, preRank, cmpSuffixKey, Ordering.then_eq_eq]
+    | some p =>
+      obtain ⟨k, n⟩ := p
+      cases pre with
+      | none =>
+        cases k <;> cases post <;> cases dev <;>
+          simp [suffixKey, preRank, cmpSuffixKey, Ordering.then_eq_eq]
+      | some q =>
+        obtain ⟨kind, number⟩ := q
+        have maxed : ∀ d : Option Nat, d ≠ some 18446744073709551615 →
+            (18446744073709551615 = d.getD 18446744073709551615 ↔ d = none) := by
+          intro d h
+          cases d with
+          | none => simp
+          | some m =>
+            simp only [Option.getD_some, reduceCtorEq, iff_false]
+            exact fun e => h (e ▸ rfl)
+        cases k <;> cases kind <;> cases post <;>
+          simp [suffixKey, preRank, cmpSuffixKey, cmpOptionNat, Ordering.then_eq_eq,
+            maxed dev small]
+  simp only [cmpVersion, pep440Public, Pep440SameRelease, Ordering.then_eq_eq,
+    Nat.compare_eq_eq, lexCmp, and_true, same, key]
+
+/-- What `>bound` denotes. -/
+theorem above_iff {x bound : Version} (label : bound.localLabel = [])
+    (small : bound.dev ≠ some 18446744073709551615) :
     Pep440InSpecifier x ⟨.greaterThan, bound⟩ ↔
-      cmpVersion (pep440Public x) bound = .gt ∧
-        ¬(bound.post = none ∧ x.post ≠ none ∧ Pep440SameRelease bound x ∧
-          x.epoch = bound.epoch) := by
-  have public_label : (pep440Public x).localLabel = [] := rfl
-  simp only [Pep440InSpecifier, label, ite_true, public_label]
-  refine and_congr_right fun gt => ⟨?_, fun h => ?_⟩
-  · rintro (lt | h) ⟨p, q, same, e⟩
-    · omega
-    · exact h ⟨same, .inl ⟨p, q⟩⟩
-  · rcases Nat.lt_or_ge bound.epoch x.epoch with lt | ge
-    · exact .inl lt
-    · have e : x.epoch = bound.epoch :=
-        Nat.le_antisymm ge (epoch_le_of_gt (a := pep440Public x) gt)
-      refine .inr fun ⟨same, rest⟩ => ?_
-      rcases rest with ⟨p, q⟩ | bad
-      · exact h ⟨p, q, same, e⟩
-      · exact bad rfl
+      cmpVersion (pep440Public x) bound = .gt ∧ ¬Pep440PostReleaseOf bound x := by
+  unfold Pep440InSpecifier Pep440PostReleaseOf
+  dsimp only
+  rw [stripped_eq_iff label small]
+
+theorem above_weak {x bound : Version} (label : bound.localLabel = [])
+    (small : ¬(bound.dev = some 18446744073709551615 ∧ x.post ≠ none ∧
+      Pep440SameRelease bound x ∧ x.epoch = bound.epoch)) :
+    Pep440InSpecifier x ⟨.greaterThan, bound⟩ ↔
+      cmpVersion (pep440Public x) bound = .gt ∧ ¬Pep440PostReleaseOf bound x := by
+  by_cases d : bound.dev = some 18446744073709551615
+  · unfold Pep440InSpecifier Pep440PostReleaseOf
+    dsimp only
+    refine and_congr_right fun _ => ?_
+    refine iff_of_true ?_ (by simp [d])
+    rintro ⟨p, e⟩
+    apply small
+    refine ⟨d, p, ?_, ?_⟩
+    · simp only [cmpVersion, pep440Public, Ordering.then_eq_eq] at e
+      unfold Pep440SameRelease
+      rw [total_release.swap]
+      rw [e.2.1]
+      rfl
+    · simp only [cmpVersion, pep440Public, Ordering.then_eq_eq, Nat.compare_eq_eq] at e
+      exact e.1
+  · exact above_iff label d
 
 theorem zeros_of_not_below {s release : List Nat} (agree : Pep440Agree release s)
     (short : s.length ≤ release.length) (h : cmpRelease s release ≠ .lt) :
@@ -1503,11 +1594,14 @@ theorem within_of {v r : Str} {x : Version} {lower upper : List Nat}
   refine means_of version parsed ?_
   have label : ∀ l, (releaseOnly 0 l).localLabel = [] := fun _ => rfl
   simp only [Pep440InRequirement, exists_eq_left, List.mem_cons,
-    List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq, Pep440InSpecifier, label, ite_true]
-  refine and_congr_right fun _ => and_congr_right fun lt => not_congr ?_
-  have epoch : x.epoch = 0 := Nat.le_zero.mp (epoch_le_of_lt lt)
-  have release : (releaseOnly 0 upper).release = upper := rfl
-  simp [Pep440SameRelease, release, epoch, and_comm]
+    List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
+  refine and_congr (by simp [Pep440InSpecifier, label]) ?_
+  refine (below_iff (label upper)).trans (and_congr_right fun lt => ?_)
+  have final : anyPrerelease (releaseOnly 0 upper) = false := rfl
+  have epoch : x.epoch = 0 := Nat.le_zero.mp (epoch_le_of_lt (a := pep440Public x) lt)
+  simp only [final, forall_const]
+  refine not_congr ?_
+  simp [Pep440PreReleaseOf, Pep440SameRelease, releaseOnly, epoch, and_comm]
 
 /-- A clause of an operator that PEP 440 does not know, followed by release numbers. -/
 theorem requirement_poetry {op : Char} {t : Str} {term : Term} {specifiers : List Specifier}
@@ -1766,12 +1860,11 @@ theorem pep440DocumentedForms : Deps.Spec.pep440DocumentedForms := by
         (by simp [Pep440InSpecifier, la])
     · exact plain ['<', '='] .lessThanEqual (by decide) (by decide) (by decide) (by decide) _
         (by simp [Pep440InSpecifier, la])
-    · intro covered
-      exact plain ['<'] .lessThan (by decide) (by decide) (by decide) (by decide) _
-        (below_iff la covered)
-    · intro _
+    · exact plain ['<'] .lessThan (by decide) (by decide) (by decide) (by decide) _
+        (below_iff la)
+    · intro small
       exact plain ['>'] .greaterThan (by decide) (by decide) (by decide) (by decide) _
-        (above_iff la)
+        (above_weak la small)
     · intro accepted
       have long : 2 ≤ va.release.length := by
         refine Nat.le_of_not_lt fun short => ?_
@@ -1868,11 +1961,10 @@ theorem pep440DocumentedForms : Deps.Spec.pep440DocumentedForms := by
           (requirement_star (op := .notEqual) (star := .notEqualStar) ha p q d (by decide)
             (by decide) (by decide) (by decide) (by decide)) ((in_single _ _).trans ?_)
         exact not_congr prefixed
-    · intro covered
-      refine means_of version (requirement_range ha hb) ?_
+    · refine means_of version (requirement_range ha hb) ?_
       simp only [Pep440InRequirement, exists_eq_left, List.mem_cons,
         List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
-      refine and_congr ?_ (below_iff lb covered)
+      refine and_congr ?_ (below_iff lb)
       simp [Pep440InSpecifier, la]
     · refine means_of version (requirement_union ha hb) ?_
       simp [Pep440InRequirement, Pep440InSpecifier, la, lb]

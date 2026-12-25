@@ -132,6 +132,23 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "pep440", "requirement": "^0.0.3", "version": "0.0.9"}"#,
     ),
+    // #2696: exclusive comparators
+    (
+        "requirement",
+        r#"{"ecosystem": "pep440", "requirement": "<1.0rc1", "version": "1.0b1"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "pep440", "requirement": "<1!1.0", "version": "1.0a1"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "pep440", "requirement": ">1.0a1", "version": "1.0.post1"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "pep440", "requirement": "<1.0.post1", "version": "1.0rc1"}"#,
+    ),
 ];
 
 pub(crate) fn try_compare(a: &str, b: &str) -> Option<Ordering> {

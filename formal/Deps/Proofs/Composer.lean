@@ -732,9 +732,83 @@ theorem map_comma_join {sep : Char} (hs : sep = ' ' ∨ sep = ',') {ws : List St
       rw [join_cons, join_cons, List.map_append, List.map_cons, hw, hsep,
         ih fun x hx => h x (List.mem_cons_of_mem _ hx)]
 
+theorem dropSpacedTerm_false (t : Str) : dropSpacedTerm false t = t := by
+  unfold dropSpacedTerm
+  split <;> rfl
+
+theorem dropSpacedFrom_token {w : Str} (h : ∀ c ∈ w, isTermSeparator c = false)
+    (after : Bool) (token rest : Str) :
+    dropSpacedFrom after token (w ++ rest) = dropSpacedFrom after (w.reverse ++ token) rest := by
+  induction w generalizing token with
+  | nil => rfl
+  | cons c cs ih =>
+    have hc : isTermSeparator c = false := h c (List.mem_cons_self ..)
+    simp only [List.cons_append, dropSpacedFrom, hc, Bool.false_eq_true, ite_false,
+      ih (fun x hx => h x (List.mem_cons_of_mem _ hx)), List.reverse_cons, List.append_assoc,
+      List.nil_append]
+
+/-- A constraint is no bare operator, so no flag behind it is dropped. -/
+theorem word_not_operator {w : Str} (h : Word w) : spacedOperators.contains w = false := by
+  obtain ⟨op, pre, core, flag, rfl, -, -, ⟨⟨d, t, e, hd⟩, -⟩, -⟩ := h
+  have mem : d ∈ op ++ pre ++ core ++ flag := by simp [e]
+  have plain : isOperatorChar d = false := by
+    rcases hd with hd | rfl | rfl | rfl
+    · have r := digit_range hd
+      have ne : ∀ c : Char, c.toNat < 48 ∨ 57 < c.toNat → (d == c) = false := by
+        intro c hc
+        refine beq_false_of_ne (ne_of_toNat ?_)
+        omega
+      simp [isOperatorChar, ne '<' (by decide), ne '>' (by decide), ne '=' (by decide),
+        ne '~' (by decide), ne '^' (by decide), ne '!' (by decide)]
+    · decide
+    · decide
+    · decide
+  rw [Bool.eq_false_iff]
+  intro c
+  have all : ∀ o ∈ spacedOperators, ∀ x ∈ o, isOperatorChar x = true := by decide
+  rw [all _ (List.contains_iff_mem.mp c) d mem] at plain
+  cases plain
+
+theorem word_separator_free {w : Str} (h : Word w) : ∀ c ∈ w, isTermSeparator c = false := by
+  intro c hc
+  have plain := word_chars h c hc
+  simp [isTermSeparator, not_space_plain plain, beq_false_of_ne plain.2.2.1,
+    beq_false_of_ne plain.2.2.2.1]
+
+theorem dropSpaced_word {w : Str} (h : Word w) : dropSpacedFlags w = w := by
+  have := dropSpacedFrom_token (word_separator_free h) false [] []
+  rw [List.append_nil] at this
+  rw [dropSpacedFlags, this, List.append_nil, dropSpacedFrom, List.reverse_reverse,
+    dropSpacedTerm_false]
+
+/-- A word and one separator leave the scan where it started. -/
+theorem dropSpacedFrom_word {w : Str} (h : Word w) {c : Char} (hc : isTermSeparator c = true)
+    (rest : Str) :
+    dropSpacedFrom false [] (w ++ c :: rest) = w ++ c :: dropSpacedFrom false [] rest := by
+  have after : afterOperator false w = false := by
+    unfold afterOperator
+    split
+    · rfl
+    · exact word_not_operator h
+  rw [dropSpacedFrom_token (word_separator_free h), List.append_nil, dropSpacedFrom]
+  simp only [hc, ite_true, List.reverse_reverse, dropSpacedTerm_false, after]
+
+theorem dropSpaced_join {ws : List Str} (h : ∀ w ∈ ws, Word w) :
+    dropSpacedFlags (join ' ' ws) = join ' ' ws := by
+  induction ws with
+  | nil => rfl
+  | cons w ws ih =>
+    have hw : Word w := h w (List.mem_cons_self ..)
+    cases ws with
+    | nil => rw [join_one, dropSpaced_word hw]
+    | cons w' ws' =>
+      have tail := ih fun x hx => h x (List.mem_cons_of_mem _ hx)
+      rw [dropSpacedFlags] at tail
+      rw [join_cons, dropSpacedFlags, dropSpacedFrom_word hw (by decide), tail]
+
 theorem normalizeAnd_join {sep : Char} (hs : sep = ' ' ∨ sep = ',') {ws : List Str}
     (h : ∀ w ∈ ws, Word w) : normalizeAnd (join sep ws) = join ' ' ws := by
-  rw [normalizeAnd, map_comma_join hs h, normalizeOps_join h]
+  rw [normalizeAnd, map_comma_join hs h, glueOps, dropSpaced_join h, normalizeOps_join h]
 
 theorem words_join {ws : List Str} (h : ∀ w ∈ ws, Word w) : words (join ' ' ws) = ws := by
   induction ws with
@@ -1039,7 +1113,7 @@ theorem walkClauses_word (leaf : Leaf) (u : Str) {w : Str} (h : Word w) :
   have hsp : ∀ c ∈ w, isSpace c = false := fun c hm => not_space_plain (hc c hm)
   have hne : w.isEmpty = false := by simp [word_ne_nil h]
   have norm : normalizeAnd w = w := by
-    rw [normalizeAnd, map_comma_id fun c hm => (hc c hm).2.2.1]
+    rw [normalizeAnd, map_comma_id fun c hm => (hc c hm).2.2.1, glueOps, dropSpaced_word h]
     have := normalizeOps_nospace hsp false (by simp) []
     simpa [normalizeOps] using this
   have hw : words w = [w] := by
@@ -1339,21 +1413,34 @@ theorem walk_union (leaf : Leaf) (single : ∀ r, leaf.combineAnd [r] = r) {v : 
 
 /-! ## Releases -/
 
-/-- A digit string that fits `u64`. -/
-def Num (s : Str) : Prop := isNumeric s = true ∧ natOf s < 18446744073709551616
+/-- A digit string. -/
+def Num (s : Str) : Prop := isNumeric s = true
 
-theorem num_of_component {s : Str} (h : IsComponent s) : Num s :=
-  ⟨h.1, Nat.lt_of_succ_lt h.2⟩
+theorem num_of_component {s : Str} (h : IsComposerNumber s) : Num s :=
+  h
 
 theorem num_digits {s : Str} (h : Num s) : s ≠ [] ∧ ∀ c ∈ s, c.isDigit = true := by
-  have := h.1
+  have := h
+  unfold Num at this
   simp only [isNumeric, Bool.and_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true] at this
   refine ⟨fun e => ?_, List.all_eq_true.mp this.2⟩
   rw [e] at this
   exact absurd this.1 (by decide)
 
-theorem parse_num {s : Str} (h : Num s) : parseU64 s = some (natOf s) := by
-  simp [parseU64, h.1, h.2]
+theorem parse_num {s : Str} (h : Num s) : parseNumber s = some (natOf s) := by
+  unfold Num at h
+  simp [parseNumber, h]
+
+theorem not_wildcard_num {s : Str} (h : Num s) : Heuristic.isWildcard s = false := by
+  rw [Bool.eq_false_iff]
+  intro w
+  simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq] at w
+  have digits := (num_digits h).2
+  rcases w with (rfl | rfl) | rfl <;>
+    exact absurd (digits _ (List.mem_singleton_self _)) (by decide)
+
+/-- `~` on a release. -/
+
 
 theorem digit_ne_dot {c : Char} (h : c.isDigit = true) : (c == '.') = false :=
   beq_false_of_ne fun e => by
@@ -1479,95 +1566,140 @@ theorem splitCore_release_dev {cs : List Str} (h : Release cs) :
   rw [plus, core, rest]
   rfl
 
-theorem map_parse {cs : List Str} (h : ∀ c ∈ cs, Num c) :
-    cs.map (fun s => (parseU64 s).getD 0) = cs.map natOf :=
-  List.map_congr_left fun c hc => by rw [parse_num (h c hc)]; rfl
+/-- A digit leads, so the text is no named branch. -/
+theorem branch_digit {s : Str} (h : s.head?.any Char.isDigit = true) : branchName s = none := by
+  unfold branchName
+  simp [h]
+
+theorem branch_none_iff (s : Str) : branchName s = none ↔ s.head?.any Char.isDigit = true := by
+  unfold branchName
+  cases s.head?.any Char.isDigit <;> simp
+
+theorem branch_release {cs : List Str} (h : Release cs) (rest : Str) :
+    branchName (composerRelease cs ++ rest) = none := by
+  obtain ⟨d, t, e, hd⟩ := release_head h
+  exact branch_digit (by simp [e, hd])
+
+theorem stripDev_last {s : Str} {c : Char} (h : c.toLower ≠ 'v') : stripDev (s ++ [c]) = none := by
+  unfold stripDev
+  rw [List.reverse_append, List.reverse_singleton, List.singleton_append]
+  split
+  · next e =>
+    simp only [List.cons.injEq] at e
+    obtain ⟨rfl, -⟩ := e
+    simp [beq_false_of_ne h]
+  · rfl
+
+theorem digit_lower {c : Char} (h : c.isDigit = true) : c.toLower ≠ 'v' := by
+  have r := digit_range h
+  have same : c.toLower = c := by
+    unfold Char.toLower
+    rw [dite_eq_right]
+    intro u
+    have := u.1
+    simp only [UInt32.le_iff_toNat_le] at this
+    have : 65 ≤ c.toNat := by simpa using this
+    omega
+  rw [same]
+  intro e
+  rw [e] at h
+  exact absurd h (by decide)
+
+theorem release_last {cs : List Str} (h : Release cs) :
+    ∃ t d, composerRelease cs = t ++ [d] ∧ d.isDigit = true := by
+  obtain ⟨hne, hc⟩ := h
+  induction cs with
+  | nil => exact absurd rfl hne
+  | cons a l ih =>
+    cases l with
+    | nil =>
+      have ha := num_digits (hc a (List.mem_cons_self ..))
+      refine ⟨a.dropLast, a.getLast ha.1, ?_, ha.2 _ (List.getLast_mem ha.1)⟩
+      rw [release_one, List.dropLast_concat_getLast]
+    | cons b r =>
+      obtain ⟨t, d, e, hd⟩ := ih (by simp) fun y hy => hc y (List.mem_cons_of_mem _ hy)
+      exact ⟨a ++ '.' :: t, d, by rw [release_cons, e]; simp, hd⟩
+
+theorem strip_build_release {cs : List Str} (h : Release cs) {rest : Str}
+    (plus : ∀ c ∈ rest, (c != '+') = true) :
+    stripBuild (composerRelease cs ++ rest) = composerRelease cs ++ rest := by
+  refine takeWhile_all fun x hx => ?_
+  rcases List.mem_append.mp hx with hx | hx
+  · exact (release_coreChars h x hx).2
+  · exact plus x hx
+
+theorem series_release {cs : List Str} (h : Release cs) :
+    seriesKey (composerRelease cs) = none := by
+  unfold seriesKey
+  have b : stripBuild (composerRelease cs) = composerRelease cs := by
+    simpa using strip_build_release h (rest := []) (by simp)
+  obtain ⟨t, d, e, hd⟩ := release_last h
+  rw [b, e, stripDev_last (digit_lower hd)]
+  rfl
+
+theorem series_release_dev {cs : List Str} (h : Release cs) :
+    seriesKey (composerRelease cs ++ ['-', 'd', 'e', 'v']) = none := by
+  unfold seriesKey
+  have b := strip_build_release h (rest := ['-', 'd', 'e', 'v']) (by decide)
+  have dev : stripDev (composerRelease cs ++ ['-', 'd', 'e', 'v']) =
+      some (composerRelease cs) := by
+    unfold stripDev
+    rw [List.reverse_append, show ['-', 'd', 'e', 'v'].reverse = ['v', 'e', 'd', '-'] from rfl]
+    simp [show 'd'.toLower = 'd' from by decide, show 'e'.toLower = 'e' from by decide,
+      show 'v'.toLower = 'v' from by decide]
+  have plain : cs.any Heuristic.isWildcard = false := by
+    rw [List.any_eq_false]
+    intro c hc
+    simp [not_wildcard_num (h.2 c hc)]
+  rw [b, dev]
+  simp only [Option.bind_some, release_split h, plain, Bool.not_false, Bool.or_true, ite_true]
 
 theorem key_release {cs : List Str} (h : Release cs) :
-    versionKey (composerRelease cs) = ⟨cs.map natOf, .stable, false, []⟩ := by
-  unfold versionKey
-  rw [splitCore_release h]
-  simp only [Option.map_none, Option.getD_none, release_split h, map_parse h.2]
+    versionKey (composerRelease cs) = ⟨cs.map natOf, [.close]⟩ := by
+  unfold versionKey releaseKey
+  rw [series_release h, splitCore_release h]
+  simp only [Option.getD_none, Option.map_none, release_split h]
 
 theorem key_release_dev {cs : List Str} (h : Release cs) :
-    versionKey (composerRelease cs ++ ['-', 'd', 'e', 'v']) = ⟨cs.map natOf, .dev, false, []⟩ := by
-  unfold versionKey
-  rw [splitCore_release_dev h]
-  have q : qualifier ['d', 'e', 'v'] = (.dev, false, []) := by decide
-  simp only [Option.map_some, Option.getD_some, q, release_split h, map_parse h.2]
+    versionKey (composerRelease cs ++ ['-', 'd', 'e', 'v']) = ⟨cs.map natOf, [.dev, .close]⟩ := by
+  unfold versionKey releaseKey
+  rw [series_release_dev h, splitCore_release_dev h]
+  have q : qualifier ['d', 'e', 'v'] = [.dev, .close] := by decide
+  simp only [Option.getD_none, Option.map_some, Option.getD_some, q, release_split h]
 
-theorem num_toDigits {n : Nat} (h : n < 18446744073709551616) :
+theorem num_toDigits (n : Nat) :
     Num (Nat.toDigits 10 n) ∧ natOf (Nat.toDigits 10 n) = n := by
   have value : natOf (Nat.toDigits 10 n) = n := by
     have := Nat.ofDigitChars_ten_toDigits (n := n)
     rw [Nat.ofDigitChars_eq_foldl] at this
     exact this
-  refine ⟨⟨?_, value.symm ▸ h⟩, value⟩
+  refine ⟨?_, value⟩
+  unfold Num
   rw [isNumeric, Bool.and_eq_true]
   refine ⟨by simp [Nat.toDigits_ne_nil], List.all_eq_true.mpr fun c hc => ?_⟩
   exact Nat.isDigit_of_mem_toDigits (by omega) (by omega) hc
 
-theorem parse_plus {s : Str} (h : Num s) : Heuristic.parseU64Plus s = some (natOf s) := by
-  have d := (num_digits h).2
-  unfold Heuristic.parseU64Plus
-  split
-  · exact absurd (d '+' (List.mem_cons_self ..)) (by decide)
-  · exact parse_num h
-
-theorem parse_plus_lt {s : Str} {n : Nat} (h : Heuristic.parseU64Plus s = some n) :
-    n < 18446744073709551616 := by
-  have small : ∀ t : Str, parseU64 t = some n → n < 18446744073709551616 := by
-    intro t e
-    unfold parseU64 at e
-    split at e
-    · next c =>
-      cases e
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at c
-      exact c.2
-    · cases e
-  unfold Heuristic.parseU64Plus at h
-  split at h
-  · exact small _ h
-  · exact small _ h
-
-theorem mapM_plus_lt {l : List Str} {nums : List Nat}
-    (h : l.mapM Heuristic.parseU64Plus = some nums) : ∀ n ∈ nums, n < 18446744073709551616 := by
-  induction l generalizing nums with
-  | nil =>
-    cases h
-    simp
-  | cons a l ih =>
-    rw [List.mapM_cons] at h
-    cases ha : Heuristic.parseU64Plus a with
-    | none => simp [ha] at h
-    | some b =>
-      cases hl : l.mapM Heuristic.parseU64Plus with
-      | none => simp [ha, hl] at h
-      | some bs =>
-        simp [ha, hl] at h
-        subst h
-        intro n hn
-        rcases List.mem_cons.mp hn with rfl | hn
-        · exact parse_plus_lt ha
-        · exact ih hl n hn
-
 /-- The text of numeric segments is a release. -/
-theorem join_release {nums : List Nat} (ne : nums ≠ [])
-    (h : ∀ n ∈ nums, n < 18446744073709551616) :
+theorem join_release {nums : List Nat} (ne : nums ≠ []) :
     Release (nums.map (Nat.toDigits 10)) ∧ (nums.map (Nat.toDigits 10)).map natOf = nums ∧
       joinSegments nums = composerRelease (nums.map (Nat.toDigits 10)) := by
   refine ⟨⟨by simpa using ne, fun c hc => ?_⟩, ?_, rfl⟩
-  · obtain ⟨n, hn, rfl⟩ := List.mem_map.mp hc
-    exact (num_toDigits (h n hn)).1
+  · obtain ⟨n, -, rfl⟩ := List.mem_map.mp hc
+    exact (num_toDigits n).1
   · rw [List.map_map]
     conv => rhs; rw [← List.map_id nums]
-    exact List.map_congr_left fun n hn => (num_toDigits (h n hn)).2
+    exact List.map_congr_left fun n _ => (num_toDigits n).2
 
-theorem key_join_dev {nums : List Nat} (ne : nums ≠ [])
-    (h : ∀ n ∈ nums, n < 18446744073709551616) :
-    versionKey (joinSegments nums ++ ['-', 'd', 'e', 'v']) = ⟨nums, .dev, false, []⟩ := by
-  obtain ⟨r, back, e⟩ := join_release ne h
+theorem key_join_dev {nums : List Nat} (ne : nums ≠ []) :
+    versionKey (joinSegments nums ++ ['-', 'd', 'e', 'v']) = ⟨nums, [.dev, .close]⟩ := by
+  obtain ⟨r, back, e⟩ := join_release ne
   rw [e, key_release_dev r, back]
+
+theorem branch_join_dev {nums : List Nat} (ne : nums ≠ []) :
+    branchName (joinSegments nums ++ ['-', 'd', 'e', 'v']) = none := by
+  obtain ⟨r, -, e⟩ := join_release ne
+  rw [e]
+  exact branch_release r _
 
 /-- The suffix that `split_composer_core_and_suffix` returns. -/
 theorem suffix_facts {b core sfx : Str} (h : splitCore b = (core, some sfx)) :
@@ -1616,22 +1748,6 @@ theorem splitCore_release_suffix {cs : List Str} (h : Release cs) {sfx : Str} (n
   dsimp only
   rw [whole, core, rest, sep, nonempty]
   rfl
-
-/-- The lower edge of a `SegmentRange` reads as its numbers at the stability of the suffix. -/
-theorem key_lower {nums : List Nat} (ne : nums ≠ []) (h : ∀ n ∈ nums, n < 18446744073709551616)
-    {b core : Str} {suffix : Option Str} (split : splitCore b = (core, suffix)) :
-    versionKey (joinSegments nums ++ '-' :: suffix.getD ['d', 'e', 'v']) =
-      ⟨nums, ((suffix.map qualifier).getD (.dev, false, [])).1,
-        ((suffix.map qualifier).getD (.dev, false, [])).2.1,
-        ((suffix.map qualifier).getD (.dev, false, [])).2.2⟩ := by
-  cases suffix with
-  | none => exact key_join_dev ne h
-  | some sfx =>
-    obtain ⟨ne', plus, head⟩ := suffix_facts split
-    obtain ⟨r, back, e⟩ := join_release ne h
-    unfold versionKey
-    rw [e, Option.getD_some, splitCore_release_suffix r ne' plus head]
-    simp only [Option.map_some, Option.getD_some, release_split r, map_parse r.2, back]
 
 /-- `>=` and `<` compare with `composerDevBound`. -/
 theorem devForm_eq (a : Str) : devForm a = composerDevBound a := by
@@ -1741,8 +1857,8 @@ theorem padCmp_zeros (p a : List Nat) (n : Nat) :
       rw [padCmp_nil_left, padCmp_nil_left, List.cons_append, padLeft, this, padLeft]
     | cons x xs => rw [List.cons_append, padCmp, padCmp, ih]
 
-theorem cmpKey_zeros (k : Key) (a : List Nat) (n : Nat) (s : Stability) (p : Bool) (r : List Nat) :
-    cmpKey k ⟨a ++ List.replicate n 0, s, p, r⟩ = cmpKey k ⟨a, s, p, r⟩ := by
+theorem cmpKey_zeros (k : Key) (a : List Nat) (n : Nat) (q : List Part) :
+    cmpKey k ⟨a ++ List.replicate n 0, q⟩ = cmpKey k ⟨a, q⟩ := by
   simp only [cmpKey, padCmp_zeros]
 
 theorem caret_ceiling {nums : List Nat} (h : nums ≠ []) :
@@ -1766,47 +1882,209 @@ theorem caret_ceiling {nums : List Nat} (h : nums ≠ []) :
     · exact ⟨[], a, by simp [lockLength, ha], by simp [composerCaretCeiling, ha], by simp⟩
 
 theorem incrementLast_snoc (init : List Nat) (x : Nat) :
-    incrementLast (init ++ [x]) = (Heuristic.increment x).map fun n => init ++ [n] := by
+    incrementLast (init ++ [x]) = some (init ++ [x + 1]) := by
   simp [incrementLast]
+
+/-- `>=`, `<`, `<=` and `>` admit only an ordered pair, `=` and `!=` also read branch names. -/
+theorem admits_ge (r : Relation) : Op.ge.admits r = true ↔ ComposerOrdered r (· ≠ .lt) := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerOrdered]
+
+theorem admits_le (r : Relation) : Op.le.admits r = true ↔ ComposerOrdered r (· ≠ .gt) := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerOrdered]
+
+theorem admits_gt (r : Relation) : Op.gt.admits r = true ↔ ComposerOrdered r (· = .gt) := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerOrdered]
+
+theorem admits_lt (r : Relation) : Op.lt.admits r = true ↔ ComposerOrdered r (· = .lt) := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerOrdered]
+
+theorem admits_eq (r : Relation) : Op.eq.admits r = true ↔ ComposerSame r := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerSame]
+
+theorem admits_ne (r : Relation) : Op.ne.admits r = true ↔ ¬ComposerSame r := by
+  cases r <;> simp [Op.admits, Op.meets, ComposerSame]
+
+/-- The range a segment list and a lower edge open. -/
+theorem contains_iff {floor : Str} (hf : branchName floor = none) {ceiling : List Nat}
+    (ne : ceiling ≠ []) (x : Str) :
+    SegmentRange.contains ⟨floor, joinSegments ceiling ++ ['-', 'd', 'e', 'v']⟩ x = true ↔
+      x.head?.any Char.isDigit = true ∧ cmpKey (versionKey x) (versionKey floor) ≠ .lt ∧
+        cmpKey (versionKey x) ⟨ceiling, [.dev, .close]⟩ = .lt := by
+  unfold SegmentRange.contains relate
+  rw [hf, branch_join_dev ne, key_join_dev ne]
+  cases h : x.head?.any Char.isDigit with
+  | true =>
+    rw [branch_digit h]
+    simp [Op.admits, Op.meets]
+  | false =>
+    have : branchName x = some (stripDevPrefix x) := by simp [branchName, h]
+    rw [this]
+    simp [Op.admits]
+
+theorem lock_le {nums : List Nat} (h : nums ≠ []) : lockLength nums ≤ nums.length := by
+  match nums, h with
+  | [_], _ => simp [lockLength]
+  | [a, b], _ =>
+    unfold lockLength
+    repeat' split
+    all_goals simp_all
+  | a :: b :: c :: r, _ =>
+    unfold lockLength
+    repeat' split
+    all_goals simp
+
+theorem operand_eq (b : Str) :
+    rangeOperand b = (composerOperand b).map fun o => ⟨o.1, o.2.1, o.2.2⟩ := by
+  unfold rangeOperand composerOperand
+  cases branchSeries b with
+  | some series =>
+    change _ = ((numericSegments series).map _).map _
+    simp only [Option.map_map]
+    rfl
+  | none =>
+    dsimp only
+    generalize splitCore b = parts
+    obtain ⟨core, suffix⟩ := parts
+    change _ = ((numericSegments core).map _).map _
+    simp only [Option.map_map]
+    refine Option.map_congr fun nums _ => ?_
+    cases suffix with
+    | some _ => rfl
+    | none => simp [operandFloor]
+
+theorem numbers_head {s : Str} {nums : List Nat} (h : numericSegments s = some nums)
+    (rest : Str) : branchName (s ++ rest) = none := by
+  have first : s.head?.any Char.isDigit = true := by
+    unfold numericSegments at h
+    cases s with
+    | nil =>
+      have : [([] : Str)].mapM parseNumber = none := by decide
+      rw [show splitOnP (· == '.') ([] : Str) = [[]] from rfl, this] at h
+      cases h
+    | cons c cs =>
+      cases hc : c == '.' with
+      | true =>
+        rw [splitOnP_cons_sep (p := (· == '.')) hc, List.mapM_cons] at h
+        have : parseNumber [] = none := by decide
+        simp [this] at h
+      | false =>
+        obtain ⟨piece, more, e⟩ := List.exists_cons_of_ne_nil (splitOnP_ne_nil (· == '.') cs)
+        rw [splitOnP_cons_other (p := (· == '.')) hc e, List.mapM_cons] at h
+        cases hp : parseNumber (c :: piece) with
+        | none => simp [hp] at h
+        | some n =>
+          unfold parseNumber at hp
+          split at hp
+          · next numeric =>
+            simp only [isNumeric, Bool.and_eq_true, List.all_cons] at numeric
+            simpa using numeric.2.1
+          · cases hp
+  refine branch_digit ?_
+  cases s with
+  | nil => simp at first
+  | cons c cs => simpa using first
+
+theorem split_prefix (b : Str) : (splitCore b).1 <+: b := by
+  unfold splitCore
+  exact (List.takeWhile_prefix _).trans (List.takeWhile_prefix _)
+
+theorem stripDev_prefix {version head : Str} (h : stripDev version = some head) :
+    head <+: version := by
+  unfold stripDev at h
+  split at h
+  · next v e d rest hr =>
+    have back : version = rest.reverse ++ [d, e, v] := by
+      rw [← List.reverse_reverse version, hr]
+      simp
+    split at h
+    · split at h
+      · next c more =>
+        split at h <;> cases h
+        · exact ⟨c :: [d, e, v], by rw [back]; simp⟩
+        · exact ⟨[d, e, v], by rw [back]⟩
+      · cases h
+        exact List.nil_prefix
+    · cases h
+  · cases h
+
+/-- The lower edge of an operand is digit-led, and its segments cover its numbers. -/
+theorem operand_shape {b : Str} {nums : List Nat} {segments : Nat} {floor : Str}
+    (h : composerOperand b = some (nums, segments, floor)) :
+    nums ≠ [] ∧ nums.length ≤ segments ∧ segments ≤ nums.length + 1 ∧
+      branchName floor = none := by
+  unfold composerOperand at h
+  cases hb : branchSeries b with
+  | some series =>
+    rw [hb] at h
+    change (numericSegments series).map _ = some _ at h
+    obtain ⟨n, hn, e⟩ := Option.map_eq_some_iff.mp h
+    cases e
+    have ne := mapM_ne_nil hn (splitOnP_ne_nil _ _)
+    refine ⟨ne, by omega, by omega, ?_⟩
+    have pre : series <+: b := by
+      unfold branchSeries at hb
+      obtain ⟨head, hh, e⟩ := Option.bind_eq_some_iff.mp hb
+      have h1 : head <+: stripBuild b := stripDev_prefix hh
+      have h2 : series <+: head := by
+        split at e
+        · next x rest er =>
+          split at e
+          · cases e
+            have : head = rest.reverse ++ ['.', x] := by
+              rw [← List.reverse_reverse head, er]
+              simp
+            exact this ▸ List.prefix_append ..
+          · cases e
+        · cases e
+      exact h2.trans (h1.trans (List.takeWhile_prefix _))
+    obtain ⟨tail, e⟩ := pre
+    exact e ▸ numbers_head hn tail
+  | none =>
+    rw [hb] at h
+    dsimp only at h
+    have pre := split_prefix b
+    generalize splitCore b = parts at h pre
+    obtain ⟨core, suffix⟩ := parts
+    change (numericSegments core).map _ = some _ at h
+    obtain ⟨n, hn, e⟩ := Option.map_eq_some_iff.mp h
+    cases e
+    have ne := mapM_ne_nil hn (splitOnP_ne_nil _ _)
+    refine ⟨ne, Nat.le_refl _, by omega, ?_⟩
+    cases suffix with
+    | some sfx => exact numbers_head hn _
+    | none =>
+      dsimp only
+      split
+      · simpa using numbers_head hn []
+      · exact numbers_head hn _
+
+theorem in_range_iff {floor : Str} (hf : branchName floor = none) {nums : List Nat} {locked : Nat}
+    (some_ : 1 ≤ locked) (le : locked ≤ nums.length) {ceiling : List Nat} {init : List Nat}
+    {x : Nat} (taken : nums.take locked = init ++ [x]) (top : ceiling = init ++ [x + 1])
+    (v : Str) :
+    (segmentRange nums locked floor).any (fun range => range.contains (stripV v)) = true ↔
+      ComposerInRange v floor ceiling := by
+  have _ := some_
+  unfold segmentRange ComposerInRange ComposerStartsNumeric
+  rw [ite_eq_right (by omega), taken, incrementLast_snoc, ← top]
+  exact contains_iff hf (by simp [top]) _
 
 theorem caret_iff (v bound : Str) :
     satisfiesCaret (stripV v) bound = true ↔ ComposerInCaret v bound := by
-  have plus : ∀ s ∈ splitOnP (· == '.') (splitCore bound).1,
-      Heuristic.parseU64Plus s = parseU64 s := by
-    intro s hs
-    unfold Heuristic.parseU64Plus
-    split
-    · next digits =>
-      have h := mem_split hs '+' (List.mem_cons_self ..)
-      exact absurd (List.all_eq_true.mp (List.all_takeWhile (p := isCoreChar)) _ h) (by decide)
-    · rfl
-  unfold satisfiesCaret caretBounds ComposerInCaret composerSegments ComposerStartsNumeric
-  dsimp only
-  rw [mapM_congr plus]
-  cases hcore : (splitCore bound).1.isEmpty with
-  | true =>
-    rw [List.isEmpty_iff.mp hcore]
-    simp [splitOnP, parseU64, isNumeric]
-  | false =>
-    cases hm : (splitOnP (· == '.') (splitCore bound).1).mapM parseU64 with
-    | none => simp
-    | some nums =>
-      obtain ⟨init, x, ht, hc, hz⟩ := caret_ceiling (mapM_ne_nil hm (splitOnP_ne_nil _ _))
-      have fits : (∀ n ∈ init ++ [x + 1], n < 18446744073709551616) ↔
-          x + 1 < 18446744073709551616 := by
-        constructor
-        · exact fun h => h _ (by simp)
-        · intro h n hn
-          rcases List.mem_append.mp hn with hn | hn
-          · rw [hz n hn]
-            decide
-          · rw [List.mem_singleton] at hn
-            omega
-      simp only [Bool.false_eq_true, ite_false, Option.bind_some, ht, hc, fits,
-        incrementLast_snoc, Heuristic.increment]
-      by_cases hx : x + 1 < 18446744073709551616
-      · simp [hx, cmpKey_zeros, and_assoc]
-      · simp [hx]
+  unfold satisfiesCaret ComposerInCaret
+  rw [operand_eq]
+  cases h : composerOperand bound with
+  | none => simp
+  | some o =>
+    obtain ⟨nums, segments, floor⟩ := o
+    obtain ⟨ne, -, -, hf⟩ := operand_shape h
+    obtain ⟨init, x, ht, hc, -⟩ := caret_ceiling ne
+    have pos : 1 ≤ lockLength nums := by
+      rcases Nat.eq_zero_or_pos (lockLength nums) with z | z
+      · rw [z, List.take_zero] at ht
+        exact absurd ht.symm (by simp)
+      · exact z
+    exact in_range_iff hf pos (lock_le ne) ht hc v
 
 theorem length_dropWhile_reverse (p : Str → Bool) (l : List Str) :
     (l.reverse.dropWhile p).reverse.length < l.length ↔ l.getLast?.any p = true := by
@@ -1831,45 +2109,25 @@ theorem tildeOperand_eq (bound : Str) : tildeOperand bound = composerTildeText b
 
 theorem tilde_iff (v bound : Str) :
     satisfiesTilde (stripV v) bound = true ↔ ComposerInTilde v bound := by
-  unfold satisfiesTilde ComposerInTilde composerSegments numericSegments ComposerStartsNumeric
-  rw [tildeOperand_eq]
-  generalize hsplit : splitCore (composerTildeText bound) = parts
-  obtain ⟨core, suffix⟩ := parts
-  dsimp only
-  cases hm : (splitOnP (· == '.') core).mapM Heuristic.parseU64Plus with
+  unfold satisfiesTilde ComposerInTilde
+  rw [tildeOperand_eq, operand_eq]
+  cases h : composerOperand (composerTildeText bound) with
   | none => simp
-  | some nums =>
-    have ne : nums ≠ [] := mapM_ne_nil hm (splitOnP_ne_nil _ _)
-    have small := mapM_plus_lt hm
-    have taken : nums.take (max (nums.length - 1) 1) ≠ [] := by
+  | some o =>
+    obtain ⟨nums, segments, floor⟩ := o
+    obtain ⟨ne, low, high, hf⟩ := operand_shape h
+    have len : 1 ≤ nums.length := List.length_pos_iff.mpr ne
+    have le : max (segments - 1) 1 ≤ nums.length := by omega
+    have taken : nums.take (max (segments - 1) 1) ≠ [] := by
       intro e
       rcases List.take_eq_nil_iff.mp e with h | h
       · omega
       · exact ne h
-    obtain ⟨init, x, ht⟩ : ∃ init x, nums.take (max (nums.length - 1) 1) = init ++ [x] :=
+    obtain ⟨init, x, ht⟩ : ∃ init x, nums.take (max (segments - 1) 1) = init ++ [x] :=
       ⟨_, _, (List.dropLast_concat_getLast taken).symm⟩
-    have mem : ∀ n ∈ init ++ [x], n < 18446744073709551616 := fun n hn =>
-      small n ((List.take_sublist _ _).subset (ht ▸ hn))
-    have ceiling : composerTildeCeiling nums = init ++ [x + 1] := by
+    have ceiling : composerTildeCeiling nums segments = init ++ [x + 1] := by
       simp [composerTildeCeiling, ht]
-    have fits : (∀ n ∈ init ++ [x + 1], n < 18446744073709551616) ↔
-        x + 1 < 18446744073709551616 := by
-      constructor
-      · exact fun h => h _ (by simp)
-      · intro h n hn
-        rcases List.mem_append.mp hn with hn | hn
-        · exact mem n (List.mem_append_left _ hn)
-        · rw [List.mem_singleton] at hn
-          omega
-    simp only [Option.any_some, segmentRange, ht, incrementLast_snoc, Heuristic.increment,
-      ceiling, fits]
-    by_cases hx : x + 1 < 18446744073709551616
-    · have upper : versionKey (joinSegments (init ++ [x + 1]) ++ ['-', 'd', 'e', 'v']) =
-          ⟨init ++ [x + 1], .dev, false, []⟩ := key_join_dev (by simp) (fits.mpr hx)
-      simp only [ite_true, hx, Option.map_some, Option.any_some, true_and, SegmentRange.contains,
-        rawCompare, Bool.and_eq_true, bne_iff_ne, beq_iff_eq, key_lower ne small hsplit, upper,
-        and_assoc]
-    · simp [hx]
+    exact in_range_iff hf (by omega) le ht ceiling v
 
 theorem plain_iff (v s : Str) (h : wild s = false) :
     (match wildcardPrefix s with
@@ -1914,30 +2172,20 @@ theorem plain_iff (v s : Str) (h : wild s = false) :
     simp only [ite_true, kept]
     generalize List.intercalate ['.']
       (first :: (rest.reverse.dropWhile Heuristic.isWildcard).reverse) = p
-    unfold wildcardRange ComposerInWildcard composerSegments numericSegments ComposerStartsNumeric
-    cases hm : (splitOnP (· == '.') (stripV p)).mapM Heuristic.parseU64Plus with
+    unfold wildcardRange ComposerInWildcard composerNumbers composerSegments numericSegments
+      ComposerStartsNumeric
+    cases hm : (splitOnP (· == '.') (stripV p)).mapM parseNumber with
     | none => simp
     | some nums =>
       have ne : nums ≠ [] := mapM_ne_nil hm (splitOnP_ne_nil _ _)
-      have small := mapM_plus_lt hm
       obtain ⟨init, x, rfl⟩ : ∃ init x, nums = init ++ [x] :=
         ⟨_, _, (List.dropLast_concat_getLast ne).symm⟩
-      have fits : x + 1 < 18446744073709551616 →
-          ∀ n ∈ init ++ [x + 1], n < 18446744073709551616 := by
-        intro hx n hn
-        rcases List.mem_append.mp hn with hn | hn
-        · exact small n (List.mem_append_left _ hn)
-        · rw [List.mem_singleton] at hn
-          omega
-      simp only [Option.bind_some, segmentRange, List.take_length, incrementLast_snoc,
-        Heuristic.increment, List.getLast?_concat, Option.getD_some, List.dropLast_concat]
-      by_cases hx : x + 1 < 18446744073709551616
-      · have lower := key_join_dev ne small
-        have upper := key_join_dev (nums := init ++ [x + 1]) (by simp) (fits hx)
-        simp only [ite_true, hx, Option.map_some, Option.any_some, true_and,
-          SegmentRange.contains, rawCompare, Bool.and_eq_true, bne_iff_ne, beq_iff_eq,
-          Option.getD_none, lower, upper, and_assoc]
-      · simp [hx]
+      have len : (init ++ [x]).length ≠ 0 := by simp
+      simp only [Option.bind_some, segmentRange, Nat.lt_irrefl, ite_false, List.take_length,
+        incrementLast_snoc, Option.map_some, Option.any_some, List.getLast?_concat,
+        Option.getD_some, List.dropLast_concat]
+      have floor := branch_join_dev ne
+      rw [contains_iff floor (by simp), key_join_dev ne]
 
 theorem mem_stripFlag {a : Str} {c : Char} (h : c ∈ (stripFlag a).1) : c ∈ a := by
   obtain ⟨f, -, e⟩ := stripFlag_spec a
@@ -1973,15 +2221,20 @@ theorem bound_eq (op : Op) (hop : (op == .eq) = false) (a : Str) :
   | none => rfl
   | some word =>
     dsimp only
-    unfold stableCore
+    unfold stableBase
     generalize splitCore text = parts
     obtain ⟨core, suffix⟩ := parts
     cases core with
     | nil => simp
     | cons c cs =>
-      cases hs : suffix.all fun s => s.map Char.toLower == ['s', 't', 'a', 'b', 'l', 'e'] with
-      | true => simp [hs]
-      | false => simp [hs]
+      cases suffix with
+      | none => simp
+      | some sfx =>
+        cases hs : sfx.map Char.toLower == ['s', 't', 'a', 'b', 'l', 'e'] with
+        | true => simp [beq_iff_eq.mp hs]
+        | false =>
+          have ne : sfx.map Char.toLower ≠ ['s', 't', 'a', 'b', 'l', 'e'] := by simpa using hs
+          cases hp : isStablePatch sfx <;> simp [ne, hp]
 
 theorem bound_lower (op : Op) (h : op = .ge ∨ op = .lt) (a : Str) :
     comparatorBound op (stripV (stripFlag a).1) (stripFlag a).2 =
@@ -2027,7 +2280,7 @@ theorem split_eq {a : Str} (h : ∀ b, a = '=' :: b → False) :
 theorem admit_comparator (v : Str) {s a : Str} {op : Op} (h : splitComparator s = some (op, a))
     (sp : ∀ c ∈ a, isSpace c = false) :
     admitClause (stripV v) s =
-      op.admits (rawCompare (stripV v)
+      op.admits (relate (stripV v)
         (comparatorBound op (stripV (stripFlag a).1) (stripFlag a).2)) := by
   unfold admitClause
   split
@@ -2056,8 +2309,8 @@ theorem admit_iff (v s : Str) (hs : ∀ c ∈ s, isSpace c = false) (ne : s ≠ 
       simp only [bound_lower .ge (Or.inl rfl), bound_lower .lt (Or.inr rfl),
         bound_strict .le (Or.inl rfl), bound_strict .gt (Or.inr (Or.inl rfl)),
         bound_strict .ne (Or.inr (Or.inr rfl)), bound_equal]
-      simp [Op.admits, compareVersions, composerBoundOrder, composerStrictOrder,
-        composerEqualOrder]
+      simp only [admits_ge, admits_le, admits_gt, admits_lt, admits_eq, admits_ne,
+        composerBoundRel, composerStrictRel, composerEqualRel]
   next h₁ h₂ h₃ h₄ h₅ h₆ h₇ h₈ h₉ h₁₀ =>
   have none_ : parseComparator s = none := by
     rw [parseComparator, Option.map_eq_none_iff]
@@ -2408,14 +2661,14 @@ theorem clause_exclude {u c : Str} (h : excludeClause u c = true) : admitClause 
   | some p =>
     obtain ⟨op, bound, flag⟩ := p
     rw [hp] at h
-    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_eq_eq_not, Bool.not_true] at h
     obtain ⟨rfl, hc⟩ := h
     unfold admitClause
     split
     · simp [parseComparator, splitComparator] at hp
     · simp [parseComparator, splitComparator] at hp
     · rw [hp]
-      simp [Op.admits, hc]
+      exact hc
 
 theorem walkWord_exclude {u w : Str} (h : walkWord excludeLeaf u w = true) :
     walkWord admitLeaf u w = false := by
@@ -2909,6 +3162,43 @@ theorem normalizeOps_tokens {ws : List Str} (h : ∀ w ∈ ws, Token w ∧ w ≠
       simp only [normalizeOps, Bool.false_and, Bool.false_eq_true, ite_false]
       rw [show (' ' == '>' || ' ' == '<' || ' ' == '=') = false from rfl, tail]
 
+/-- A scan that meets no bare operator drops no flag. -/
+theorem dropSpacedFrom_id (text token : Str) (free : ∀ c ∈ token, isTermSeparator c = false)
+    (h : ∀ t ∈ splitOnP isTermSeparator (token.reverse ++ text),
+      spacedOperators.contains t = false) :
+    dropSpacedFrom false token text = token.reverse ++ text := by
+  induction text generalizing token with
+  | nil => rw [dropSpacedFrom, dropSpacedTerm_false, List.append_nil]
+  | cons c cs ih =>
+    have back : ∀ x ∈ token.reverse, isTermSeparator x = false := fun x hx =>
+      free x (List.mem_reverse.mp hx)
+    cases hc : isTermSeparator c with
+    | true =>
+      rw [splitOnP_first back hc] at h
+      have after : afterOperator false token.reverse = false := by
+        unfold afterOperator
+        split
+        · rfl
+        · exact h _ (List.mem_cons_self ..)
+      have tail := ih [] (by simp) fun t ht => h t (List.mem_cons_of_mem _ (by simpa using ht))
+      simp only [dropSpacedFrom, hc, ite_true, dropSpacedTerm_false, after, tail,
+        List.reverse_nil, List.nil_append]
+    | false =>
+      have e : (c :: token).reverse ++ cs = token.reverse ++ c :: cs := by simp
+      have tail := ih (c :: token) (by
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact hc
+        · exact free x hx) (by rwa [e])
+      simp only [dropSpacedFrom, hc, Bool.false_eq_true, ite_false, tail, e]
+
+theorem dropSpaced_terms {s : Str} (h : ∀ t ∈ terms s, spacedOperators.contains t = false) :
+    dropSpacedFlags s = s := by
+  refine dropSpacedFrom_id s [] (by simp) fun t ht => ?_
+  cases e : t.isEmpty with
+  | true => rw [List.isEmpty_iff.mp e]; decide
+  | false => exact h t (List.mem_filter.mpr ⟨ht, by simp [e]⟩)
+
 theorem normalizeAnd_union {sep : Char} (hs : sep = ' ' ∨ sep = ',') {gs : List (List Str)}
     (hne : gs ≠ []) (h : ∀ g ∈ gs, Group g) :
     normalizeAnd (union (gs.map (join sep))) = union (gs.map (join ' ')) := by
@@ -2958,7 +3248,12 @@ theorem normalizeAnd_union {sep : Char} (hs : sep = ' ' ∨ sep = ',') {gs : Lis
             rfl
           · exact ht w hw
   obtain ⟨ws, -, e, ht⟩ := tokens gs hne h
-  rw [normalizeAnd, comma, e, normalizeOps_tokens ht]
+  have kept : dropSpacedFlags (union (gs.map (join ' '))) = union (gs.map (join ' ')) := by
+    refine dropSpaced_terms fun t mem => ?_
+    rw [terms_union h] at mem
+    obtain ⟨g, hg, ht⟩ := List.mem_flatten.mp mem
+    exact word_not_operator ((h g hg).2 t ht)
+  rw [normalizeAnd, comma, glueOps, kept, e, normalizeOps_tokens ht]
 
 theorem constraintTerms_union {sep : Char} (hs : sep = ' ' ∨ sep = ',') {gs : List (List Str)}
     (hne : gs ≠ []) (h : ∀ g ∈ gs, Group g) :
@@ -3120,12 +3415,13 @@ theorem eval_exclude_iff (v : Str) {w : Str} (h : Word w) :
     show excludeClause (stripV v) (composerStem w) = true ↔ _
     generalize composerStem w = s at sp
     have bans : ∀ a : Str, (∀ c ∈ a, c ∈ s) → splitComparator s = some (.ne, a) →
-        (excludeClause (stripV v) s = true ↔ composerStrictOrder v a = .eq) := by
+        (excludeClause (stripV v) s = true ↔ ComposerSame (composerStrictRel v a)) := by
       intro a ha hsplit
       unfold excludeClause
       rw [parse_operand hsplit fun c hc => sp c (ha c hc)]
-      simp only [bound_strict .ne (Or.inr (Or.inr rfl))]
-      simp [composerStrictOrder]
+      simp only [bound_strict .ne (Or.inr (Or.inr rfl)), beq_self_eq_true, Bool.true_and,
+        Bool.not_eq_eq_eq_not, Bool.not_true, Bool.eq_false_iff, ne_eq, admits_ne,
+        Classical.not_not, composerStrictRel]
     split
     · exact bans _ (fun c hc => by simp [hc]) rfl
     · exact bans _ (fun c hc => by simp [hc]) rfl
@@ -3224,7 +3520,8 @@ theorem branchBound_word {w : Str} (h : Word w) (hw : wild (stem w) = false) :
   have sp : ∀ c ∈ w, isSpace c = false := fun c hc => not_space_plain (word_chars h c hc)
   have hne : w.isEmpty = false := by simp [word_ne_nil h]
   have norm : normalizeAnd w = w := by
-    rw [normalizeAnd, map_comma_id fun c hm => (word_chars h c hm).2.2.1]
+    rw [normalizeAnd, map_comma_id fun c hm => (word_chars h c hm).2.2.1, glueOps,
+      dropSpaced_word h]
     have := normalizeOps_nospace sp false (by simp) []
     simpa [normalizeOps] using this
   have hwords : words w = [w] := by
@@ -3238,13 +3535,35 @@ theorem branchBound_word {w : Str} (h : Word w) (hw : wild (stem w) = false) :
   simp only [Bool.false_eq_true, ite_false, Option.bind_some, trim_word h, norm, noRange, hwords,
     List.isEmpty_cons]
 
+theorem total_part : IsTotalPreorder cmpPart :=
+  total_then (total_comap total_nat Part.rank) (total_comap total_nat Part.value)
+
+theorem total_key : IsTotalPreorder cmpKey :=
+  total_then (total_comap (total_pad total_nat 0) fun k : Key => k.parts)
+    (total_comap (total_lex total_part) fun k : Key => k.qualifier)
+
 theorem rawCompare_refl (b : Str) : rawCompare b b = .eq := by
-  have key : IsTotalPreorder cmpKey :=
-    total_then (total_comap (total_pad total_nat 0) fun k : Key => k.parts)
-      (total_then (total_comap total_nat fun k : Key => k.stability.rank)
-        (total_then (total_comap total_nat fun k : Key => k.patch.toNat)
-          (total_comap (total_lex total_nat) fun k : Key => k.numeric)))
-  exact key.refl _
+  unfold rawCompare
+  cases branchName b with
+  | none => exact total_key.refl _
+  | some x => exact total_str.refl x
+
+/-- Only two releases are ordered, and then by `compare_versions`. -/
+theorem ordered_relate (x b : Str) (p : Ordering → Prop) :
+    ComposerOrdered (relate x b) p ↔
+      branchName x = none ∧ branchName b = none ∧ p (rawCompare x b) := by
+  unfold ComposerOrdered relate rawCompare
+  cases branchName x with
+  | none =>
+    cases branchName b with
+    | none => simp
+    | some y => simp
+  | some y =>
+    cases branchName b with
+    | none => simp
+    | some z =>
+      dsimp only
+      split <;> simp
 
 theorem stripAffixes_comparator {c : Char} {s : Str} (hc : isOperatorChar c = true)
     (h : ∀ x ∈ s, isSpace x = false ∧ x ≠ '@') : stripAffixes (c :: s) = some (c :: s) := by
@@ -3270,24 +3589,26 @@ theorem intersect_comparator {w s a : Str} {op : Op} (e : stripAffixes w = some 
     (h : splitComparator s = some (op, a)) (sp : ∀ c ∈ a, isSpace c = false) :
     let b := comparatorBound op (stripV (stripFlag a).1) (stripFlag a).2
     intersectBounds .open .open [w] =
-      match op with
-      | .ge => some (.interval (.incl b) .open)
-      | .le => some (.interval .open (.incl b))
-      | .gt => some (.interval (.excl b) .open)
-      | .lt => some (.interval .open (.excl b))
-      | .eq => some (.interval (.incl b) (.incl b))
-      | .ne => none := by
+      if (branchName b).isSome then none
+      else
+        match op with
+        | .ge => some (.interval (.incl b) .open)
+        | .le => some (.interval .open (.incl b))
+        | .gt => some (.interval (.excl b) .open)
+        | .lt => some (.interval .open (.excl b))
+        | .eq => some (.interval (.incl b) (.incl b))
+        | .ne => none := by
   intro b
   have parse := parse_operand h sp
-  cases op <;>
-    simp [intersectBounds, e, clauseBound, parse, b, rangeFromEdges, lowerEdge, upperEdge,
-      tighterLower, tighterUpper, rawCompare_refl]
+  cases hb : (branchName b).isSome <;> cases op <;>
+    simp [intersectBounds, e, clauseBound, parse, show comparatorBound _ _ _ = b from rfl, hb, b,
+      rangeFromEdges, lowerEdge, upperEdge, tighterLower, tighterUpper, rawCompare_refl]
 
 theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparator w) :
-    ((∃ r, branchBound w = some r ∧
+    ((branchName (stripV v) = none ∧ ∃ r, branchBound w = some r ∧
         (!admitsAtOrAbove rawCompare (stripV v) (upperEdge r)) = true) ↔
       ComposerPast v (composerStem w)) ∧
-    ((∃ r, branchBound w = some r ∧
+    ((branchName (stripV v) = none ∧ ∃ r, branchBound w = some r ∧
         (!admitsAtOrBelow rawCompare (stripV v) (lowerEdge r)) = true) ↔
       ComposerShort v (composerStem w)) := by
   have shape := comparator_shape h hc
@@ -3309,22 +3630,24 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
       fun c hm => sp c (by simp [hm])
     simp only [bound_lower .ge (Or.inl rfl)] at r
     rw [r]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, ComposerPast, ComposerShort,
-      composerBoundOrder]
+    simp only [ComposerPast, ComposerShort, ordered_relate, composerBoundRel]
+    rcases Option.eq_none_or_eq_some (branchName (composerQualifiedBound composerDevBound a)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
   · have r := intersect_comparator (op := .le) (a := a) affixes rfl
       fun c hm => sp c (by simp [hm])
     simp only [bound_strict .le (Or.inl rfl)] at r
     rw [r]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, ComposerPast, ComposerShort,
-      composerStrictOrder]
+    simp only [ComposerPast, ComposerShort, ordered_relate, composerStrictRel]
+    rcases Option.eq_none_or_eq_some (branchName (composerQualifiedBound id a)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
   · have r := intersect_comparator (op := .ne) (a := a) affixes rfl
       fun c hm => sp c (by simp [hm])
     rw [r]
-    simp [ComposerPast, ComposerShort]
+    simp [ComposerPast, ComposerShort, ite_self]
   · have r := intersect_comparator (op := .ne) (a := a) affixes rfl
       fun c hm => sp c (by simp [hm])
     rw [r]
-    simp [ComposerPast, ComposerShort]
+    simp [ComposerPast, ComposerShort, ite_self]
   · have split : splitComparator ('>' :: a) = some (.gt, a) := by
       cases a with
       | nil => rfl
@@ -3335,14 +3658,17 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
     simp only [bound_strict .gt (Or.inr (Or.inl rfl))] at r
     rw [r]
     have p : ComposerPast v ('>' :: a) = False := rfl
-    have q : ComposerShort v ('>' :: a) = (composerStrictOrder v a ≠ .gt) := by
+    have q : ComposerShort v ('>' :: a) =
+        ComposerOrdered (composerStrictRel v a) (· ≠ .gt) := by
       cases a with
       | nil => rfl
       | cons d t =>
         have : d ≠ '=' := fun e => h₁ (by rw [e]; rfl)
         simp [ComposerShort, this]
     rw [p, q]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, composerStrictOrder]
+    simp only [ordered_relate, composerStrictRel]
+    rcases Option.eq_none_or_eq_some (branchName (composerQualifiedBound id a)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
   · have split : splitComparator ('<' :: a) = some (.lt, a) := by
       cases a with
       | nil => rfl
@@ -3353,7 +3679,8 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
     have r := intersect_comparator affixes split fun c hm => sp c (by simp [hm])
     simp only [bound_lower .lt (Or.inr rfl)] at r
     rw [r]
-    have p : ComposerPast v ('<' :: a) = (composerBoundOrder v a ≠ .lt) := by
+    have p : ComposerPast v ('<' :: a) =
+        ComposerOrdered (composerBoundRel v a) (· ≠ .lt) := by
       cases a with
       | nil => rfl
       | cons d t =>
@@ -3362,13 +3689,16 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
         simp [ComposerPast, *]
     have q : ComposerShort v ('<' :: a) = False := rfl
     rw [p, q]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, composerBoundOrder]
+    simp only [ordered_relate, composerBoundRel]
+    rcases Option.eq_none_or_eq_some (branchName (composerQualifiedBound composerDevBound a)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
   · have r := intersect_comparator (op := .eq) (a := a) affixes rfl
       fun c hm => sp c (by simp [hm])
     simp only [bound_equal] at r
     rw [r]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, ComposerPast, ComposerShort,
-      composerEqualOrder, compareVersions]
+    simp only [ComposerPast, ComposerShort, ordered_relate, composerEqualRel]
+    rcases Option.eq_none_or_eq_some (branchName (stripV (stripFlag a).1)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
   · have split : splitComparator ('=' :: a) = some (.eq, a) := by
       cases a with
       | nil => rfl
@@ -3378,26 +3708,30 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
     have r := intersect_comparator affixes split fun c hm => sp c (by simp [hm])
     simp only [bound_equal] at r
     rw [r]
-    have p : ComposerPast v ('=' :: a) = (composerEqualOrder v a = .gt) := by
+    have p : ComposerPast v ('=' :: a) =
+        ComposerOrdered (composerEqualRel v a) (· = .gt) := by
       cases a with
       | nil => rfl
       | cons d t =>
         have : d ≠ '=' := fun e => h₁ (by rw [e]; rfl)
         simp [ComposerPast, this]
-    have q : ComposerShort v ('=' :: a) = (composerEqualOrder v a = .lt) := by
+    have q : ComposerShort v ('=' :: a) =
+        ComposerOrdered (composerEqualRel v a) (· = .lt) := by
       cases a with
       | nil => rfl
       | cons d t =>
         have : d ≠ '=' := fun e => h₁ (by rw [e]; rfl)
         simp [ComposerShort, this]
     rw [p, q]
-    simp [upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow, composerEqualOrder,
-      compareVersions]
+    simp only [ordered_relate, composerEqualRel]
+    rcases Option.eq_none_or_eq_some (branchName (stripV (stripFlag a).1)) with
+      hb | ⟨y, hb⟩ <;> simp [hb, upperEdge, lowerEdge, admitsAtOrAbove, admitsAtOrBelow]
 
 theorem not_past_short (v s : Str) (p : ComposerPast v s) (q : ComposerShort v s) : False := by
   unfold ComposerPast at p
   unfold ComposerShort at q
-  split at p <;> split at q <;> simp_all <;> subst_vars <;> simp_all
+  split at p <;> split at q <;> simp_all [ComposerOrdered] <;> subst_vars <;>
+    simp_all []
 
 theorem orGapBranches_branches {a b : Str} {r : List Str} (h : ∀ w ∈ a :: b :: r, Word w) :
     orGapBranches (union (a :: b :: r)) = some ((a :: b :: r).filterMap branchBound) := by
@@ -3440,16 +3774,20 @@ theorem any_filterMap_iff {α β : Type} (f : α → Option β) (p : β → Bool
 
 /-! ## The documented forms -/
 
-/-- A release read by `compare_versions`. -/
-theorem compare_release {cs : List Str} (h : Release cs) (v : Str) :
+/-- A release read by `compare_versions`, against a candidate that starts with a number. -/
+theorem compare_release {cs : List Str} (h : Release cs) {v : Str}
+    (hv : (stripV v).head?.any Char.isDigit = true) :
     compareVersions v (composerRelease cs) =
-      cmpKey (versionKey (stripV v)) ⟨cs.map natOf, .stable, false, []⟩ := by
-  rw [compareVersions, rawCompare, release_stripV' h, key_release h]
+      cmpKey (versionKey (stripV v)) ⟨cs.map natOf, [.close]⟩ := by
+  have other : branchName (composerRelease cs) = none := by simpa using branch_release h []
+  rw [compareVersions, rawCompare, release_stripV' h, branch_digit hv, other, key_release h]
 
-theorem compare_release_dev {cs : List Str} (h : Release cs) (v : Str) :
+theorem compare_release_dev {cs : List Str} (h : Release cs) {v : Str}
+    (hv : (stripV v).head?.any Char.isDigit = true) :
     compareVersions v (composerRelease cs ++ ['-', 'd', 'e', 'v']) =
-      cmpKey (versionKey (stripV v)) ⟨cs.map natOf, .dev, false, []⟩ := by
-  rw [compareVersions, rawCompare, release_stripV h, key_release_dev h]
+      cmpKey (versionKey (stripV v)) ⟨cs.map natOf, [.dev, .close]⟩ := by
+  rw [compareVersions, rawCompare, release_stripV h, branch_digit hv, branch_release h,
+    key_release_dev h]
 
 /-- A word without a `v` or a flag is its own `composerStem`. -/
 theorem composerStem_plain {op core : Str} (ho : IsOp op) (hc : IsCore core) :
@@ -3497,16 +3835,32 @@ theorem devBound_release {cs : List Str} (h : Release cs) :
   rw [composerDevBound, splitCore_release h]
   rw [ite_eq_left ⟨rfl, by rw [e]; exact List.cons_ne_nil _ _⟩]
 
-theorem boundOrder_release (v : Str) {cs : List Str} (h : Release cs) :
-    composerBoundOrder v (composerRelease cs) =
-      compareVersions v (composerRelease cs ++ ['-', 'd', 'e', 'v']) := by
-  rw [composerBoundOrder, qualified_release _ h, devBound_release h, compareVersions,
-    release_stripV h]
+theorem boundRel_release (v : Str) {cs : List Str} (h : Release cs) :
+    composerBoundRel v (composerRelease cs) =
+      relate (stripV v) (composerRelease cs ++ ['-', 'd', 'e', 'v']) := by
+  rw [composerBoundRel, qualified_release _ h, devBound_release h]
 
-theorem strictOrder_release (v : Str) {cs : List Str} (h : Release cs) :
-    composerStrictOrder v (composerRelease cs) = compareVersions v (composerRelease cs) := by
-  rw [composerStrictOrder, qualified_release _ h, compareVersions, release_stripV' h]
+theorem strictRel_release (v : Str) {cs : List Str} (h : Release cs) :
+    composerStrictRel v (composerRelease cs) = relate (stripV v) (composerRelease cs) := by
+  rw [composerStrictRel, qualified_release _ h]
   rfl
+
+/-- A named branch sorts below every release. -/
+theorem compare_named {v b : Str} (hv : branchName (stripV v) ≠ none)
+    (hb : branchName (stripV b) = none) : compareVersions v b = .lt := by
+  obtain ⟨x, hx⟩ := Option.ne_none_iff_exists'.mp hv
+  rw [compareVersions, rawCompare, hx, hb]
+
+theorem ordered_release (v : Str) {b : Str} (p : Ordering → Prop) (hs : stripV b = b)
+    (hb : branchName b = none) :
+    ComposerOrdered (relate (stripV v) b) p ↔
+      branchName (stripV v) = none ∧ p (compareVersions v b) := by
+  rw [ordered_relate]
+  simp only [hb, true_and, compareVersions, hs]
+
+theorem branch_plain {cs : List Str} (h : Release cs) :
+    branchName (composerRelease cs) = none := by
+  simpa using branch_release h []
 
 theorem satisfies_gt (v : Str) {cs : List Str} (h : Release cs) :
     satisfies v ('>' :: composerRelease cs) = true ↔
@@ -3516,38 +3870,62 @@ theorem satisfies_gt (v : Str) {cs : List Str} (h : Release cs) :
   have ne : d ≠ '=' := fun x => by
     rw [x] at hd
     exact absurd hd (by decide)
-  rw [← strictOrder_release v h]
-  rw [e] at this ⊢
-  simpa [ComposerInClause, ne] using this
+  have shape : ComposerInClause v (['>'] ++ composerRelease cs) ↔
+      ComposerOrdered (composerStrictRel v (composerRelease cs)) (· = .gt) := by
+    rw [e]
+    simp [ComposerInClause, ne]
+  refine this.trans (shape.trans ?_)
+  rw [strictRel_release v h, ordered_release v _ (release_stripV' h) (branch_plain h)]
+  refine ⟨fun x => x.2, fun x => ⟨Classical.byContradiction fun named => ?_, x⟩⟩
+  rw [compare_named named (by rw [release_stripV' h]; exact branch_plain h)] at x
+  cases x
 
-theorem satisfies_lt (v : Str) {cs : List Str} (h : Release cs) :
+theorem satisfies_lt {v : Str} (hv : (stripV v).head?.any Char.isDigit = true) {cs : List Str}
+    (h : Release cs) :
     satisfies v ('<' :: composerRelease cs) = true ↔
       compareVersions v (composerRelease cs ++ ['-', 'd', 'e', 'v']) = .lt := by
   have := satisfies_operator v (op := ['<']) (isOp_of (by decide)) h
   obtain ⟨d, t, e, hd⟩ := release_head h
   have ne : d ≠ '=' ∧ d ≠ '>' := by
     constructor <;> intro x <;> rw [x] at hd <;> exact absurd hd (by decide)
-  rw [← boundOrder_release v h]
-  rw [e] at this ⊢
-  simpa [ComposerInClause, ne.1, ne.2] using this
+  have shape : ComposerInClause v (['<'] ++ composerRelease cs) ↔
+      ComposerOrdered (composerBoundRel v (composerRelease cs)) (· = .lt) := by
+    rw [e]
+    simp [ComposerInClause, ne.1, ne.2]
+  refine this.trans (shape.trans ?_)
+  rw [boundRel_release v h, ordered_release v _ (release_stripV h _) (branch_release h _),
+    branch_digit hv]
+  exact and_iff_right rfl
 
 theorem satisfies_ge (v : Str) {cs : List Str} (h : Release cs) :
     satisfies v (['>', '='] ++ composerRelease cs) = true ↔
       compareVersions v (composerRelease cs ++ ['-', 'd', 'e', 'v']) ≠ .lt := by
-  rw [← boundOrder_release v h]
-  exact satisfies_operator v (op := ['>', '=']) (isOp_of (by decide)) h
+  refine (satisfies_operator v (op := ['>', '=']) (isOp_of (by decide)) h).trans ?_
+  change ComposerOrdered (composerBoundRel v (composerRelease cs)) (· ≠ .lt) ↔ _
+  rw [boundRel_release v h, ordered_release v _ (release_stripV h _) (branch_release h _)]
+  refine ⟨fun x => x.2, fun x => ⟨Classical.byContradiction fun named => ?_, x⟩⟩
+  exact x (compare_named named (by rw [release_stripV h]; exact branch_release h _))
 
-theorem satisfies_le (v : Str) {cs : List Str} (h : Release cs) :
+theorem satisfies_le {v : Str} (hv : (stripV v).head?.any Char.isDigit = true) {cs : List Str}
+    (h : Release cs) :
     satisfies v (['<', '='] ++ composerRelease cs) = true ↔
       compareVersions v (composerRelease cs) ≠ .gt := by
-  rw [← strictOrder_release v h]
-  exact satisfies_operator v (op := ['<', '=']) (isOp_of (by decide)) h
+  refine (satisfies_operator v (op := ['<', '=']) (isOp_of (by decide)) h).trans ?_
+  change ComposerOrdered (composerStrictRel v (composerRelease cs)) (· ≠ .gt) ↔ _
+  rw [strictRel_release v h, ordered_release v _ (release_stripV' h) (branch_plain h),
+    branch_digit hv]
+  exact and_iff_right rfl
 
 theorem satisfies_ne (v : Str) {cs : List Str} (h : Release cs) :
     satisfies v (['!', '='] ++ composerRelease cs) = true ↔
       compareVersions v (composerRelease cs) ≠ .eq := by
-  rw [← strictOrder_release v h]
-  exact satisfies_operator v (op := ['!', '=']) (isOp_of (by decide)) h
+  refine (satisfies_operator v (op := ['!', '=']) (isOp_of (by decide)) h).trans ?_
+  change ¬ComposerSame (composerStrictRel v (composerRelease cs)) ↔ _
+  rw [strictRel_release v h]
+  apply not_congr
+  unfold ComposerSame relate compareVersions rawCompare
+  rw [release_stripV' h, branch_plain h]
+  cases branchName (stripV v) <;> simp
 
 theorem stable_strip {v : Str} {version : List Str} (h : IsStableVersion v version) :
     stripV v = composerRelease version := by
@@ -3564,26 +3942,34 @@ theorem stable_numeric {v : Str} {version : List Str} (h : IsStableVersion v ver
   have r := release_of h.1
   obtain ⟨d, t, e, hd⟩ := release_head r
   unfold ComposerStartsNumeric
-  rw [stable_strip h, release_stripV' r, e]
+  rw [stable_strip h, e]
   simpa using hd
 
 theorem documented_strict : composerStrictComparators := by
   intro v bound hb
   have h := release_of hb
-  exact ⟨fun _ => satisfies_gt v h, fun _ => satisfies_le v h, fun _ => satisfies_ne v h⟩
+  exact ⟨fun _ => satisfies_gt v h, fun _ => by
+    by_cases hv : (stripV v).head?.any Char.isDigit = true
+    · simp only [hv, true_and]; exact satisfies_le hv h
+    · refine iff_of_false ?_ (fun q => hv q.1)
+      intro x
+      have y := (satisfies_operator v (op := ['<', '=']) (isOp_of (by decide)) h).mp x
+      change ComposerOrdered (composerStrictRel v (composerRelease bound)) (· ≠ .gt) at y
+      rw [strictRel_release v h, ordered_release v _ (release_stripV' h) (branch_plain h)] at y
+      have z := y.1
+      unfold branchName at z
+      simp [hv] at z, fun _ => satisfies_ne v h⟩
 
 theorem stable_key (V P : List Nat) :
-    cmpKey ⟨V, .stable, false, []⟩ ⟨P, .stable, false, []⟩ = padCmp compare 0 V P := by
-  have : (compare Stability.stable.rank Stability.stable.rank).then
-      ((compare false.toNat false.toNat).then (lexCmp compare ([] : List Nat) [])) = .eq := by decide
+    cmpKey ⟨V, [.close]⟩ ⟨P, [.close]⟩ = padCmp compare 0 V P := by
+  have : lexCmp cmpPart [.close] [.close] = .eq := by decide
   rw [cmpKey]
   dsimp only
   rw [this, Ordering.then_eq]
 
 theorem stable_dev_lt (V P : List Nat) :
-    cmpKey ⟨V, .stable, false, []⟩ ⟨P, .dev, false, []⟩ = .lt ↔ padCmp compare 0 V P = .lt := by
-  have : (compare Stability.stable.rank Stability.dev.rank).then
-      ((compare false.toNat false.toNat).then (lexCmp compare ([] : List Nat) [])) = .gt := by decide
+    cmpKey ⟨V, [.close]⟩ ⟨P, [.dev, .close]⟩ = .lt ↔ padCmp compare 0 V P = .lt := by
+  have : lexCmp cmpPart [.close] [.dev, .close] = .gt := by decide
   rw [cmpKey]
   dsimp only
   rw [this]
@@ -3594,8 +3980,8 @@ theorem stable_dev_form {v : Str} {version cs : List Str} (hv : IsStableVersion 
     (h : Release cs) :
     (compareVersions v (composerRelease cs ++ ['-', 'd', 'e', 'v']) = .lt ↔
       compareVersions v (composerRelease cs) = .lt) := by
-  rw [compare_release_dev h, compare_release h, stable_strip hv, key_release (release_of hv.1),
-    stable_dev_lt, stable_key]
+  rw [compare_release_dev h (stable_numeric hv), compare_release h (stable_numeric hv),
+    stable_strip hv, key_release (release_of hv.1), stable_dev_lt, stable_key]
 
 theorem satisfies_stable_ge {v : Str} {version cs : List Str} (hv : IsStableVersion v version)
     (h : Release cs) :
@@ -3607,12 +3993,29 @@ theorem satisfies_stable_lt {v : Str} {version cs : List Str} (hv : IsStableVers
     (h : Release cs) :
     satisfies v ('<' :: composerRelease cs) = true ↔
       compareVersions v (composerRelease cs) = .lt :=
-  (satisfies_lt v h).trans (stable_dev_form hv h)
+  (satisfies_lt (stable_numeric hv) h).trans (stable_dev_form hv h)
 
 theorem documented_dev_bound : composerDevBoundForm := by
-  intro v bound _ hb
+  intro v bound hb
   have h := release_of hb
-  exact ⟨fun _ => satisfies_ge v h, fun _ => satisfies_lt v h⟩
+  refine ⟨fun _ => satisfies_ge v h, fun _ => ?_⟩
+  by_cases hv : (stripV v).head?.any Char.isDigit = true
+  · simp only [hv, true_and]; exact satisfies_lt hv h
+  · refine iff_of_false ?_ (fun q => hv q.1)
+    intro x
+    have y := (satisfies_operator v (op := ['<']) (isOp_of (by decide)) h).mp x
+    obtain ⟨d, t, e, hd⟩ := release_head h
+    have ne : d ≠ '=' ∧ d ≠ '>' := by
+      constructor <;> intro x <;> rw [x] at hd <;> exact absurd hd (by decide)
+    have shape : ComposerInClause v (['<'] ++ composerRelease bound) ↔
+        ComposerOrdered (composerBoundRel v (composerRelease bound)) (· = .lt) := by
+      rw [e]
+      simp [ComposerInClause, ne.1, ne.2]
+    have y := shape.mp y
+    rw [boundRel_release v h, ordered_release v _ (release_stripV h _) (branch_release h _)] at y
+    have z := y.1
+    unfold branchName at z
+    simp [hv] at z
 
 theorem documented_stable : composerStableComparators := by
   intro v version low high other hv hl hh ho
@@ -3681,11 +4084,48 @@ theorem release2 {a b : Str} (ha : Num a) (hb : Num b) : Release [a, b] :=
 theorem release1 {a : Str} (ha : Num a) : Release [a] :=
   ⟨by simp, fun x hx => by rw [List.mem_singleton] at hx; exact hx ▸ ha⟩
 
-theorem num_next {a n : Str} (ha : IsComponent a) (hn : isNumeric n = true)
-    (e : natOf n = natOf a + 1) : Num n :=
-  ⟨hn, e ▸ ha.2⟩
+theorem num_next {a n : Str} (_ha : IsComposerNumber a) (hn : isNumeric n = true)
+    (_e : natOf n = natOf a + 1) : Num n :=
+  hn
 
-theorem num_zero : Num ['0'] := ⟨by decide, by decide⟩
+theorem num_zero : Num ['0'] := by
+  unfold Num
+  decide
+
+theorem map_number {cs : List Str} (h : ∀ c ∈ cs, Num c) :
+    cs.mapM parseNumber = some (cs.map natOf) := by
+  induction cs with
+  | nil => rfl
+  | cons a l ih =>
+    rw [List.mapM_cons, parse_num (h a (List.mem_cons_self ..)),
+      ih fun x hx => h x (List.mem_cons_of_mem _ hx)]
+    rfl
+
+theorem numbers_release {cs : List Str} (h : Release cs) :
+    composerNumbers (composerRelease cs) = some (cs.map natOf) := by
+  rw [composerNumbers, composerSegments, release_split h, map_number h.2]
+
+theorem series_operand_release {cs : List Str} (h : Release cs) :
+    branchSeries (composerRelease cs) = none := by
+  unfold branchSeries
+  have b : stripBuild (composerRelease cs) = composerRelease cs := by
+    simpa using strip_build_release h (rest := []) (by simp)
+  obtain ⟨t, d, e, hd⟩ := release_last h
+  rw [b, e, stripDev_last (digit_lower hd)]
+  rfl
+
+theorem operand_release {cs : List Str} (h : Release cs) :
+    composerOperand (composerRelease cs) = some (cs.map natOf, (cs.map natOf).length,
+      composerRelease cs ++ ['-', 'd', 'e', 'v']) := by
+  have plus : '+' ∉ composerRelease cs := fun m => by
+    have := (release_coreChars h _ m).2
+    exact absurd this (by decide)
+  unfold composerOperand
+  rw [series_operand_release h]
+  dsimp only
+  rw [splitCore_release h]
+  dsimp only
+  rw [numbers_release h, Option.map_some, ite_eq_right plus]
 
 theorem documented_caret : composerCaretForm := by
   intro v a b c n ha hb hc hn
@@ -3698,47 +4138,48 @@ theorem documented_caret : composerCaretForm := by
     rw [dotted_release]
     have := satisfies_operator v (op := ['^']) (isOp_of (by decide)) r
     simpa only [List.singleton_append, ComposerInClause, release_stripV' r] using this
-  have segs : (composerSegments (composerRelease [a, b, c])).mapM parseU64 =
-      some [natOf a, natOf b, natOf c] := by
-    rw [composerSegments, release_split r]
-    simp [List.mapM_cons, parse_num na, parse_num nb, parse_num nc]
-  have floor : compareVersions v (dotted a b c ++ ['-', 'd', 'e', 'v']) =
-      cmpKey (versionKey (stripV v)) ⟨[natOf a, natOf b, natOf c], .dev, false, []⟩ := by
-    rw [dotted_release, compare_release_dev r]
-    rfl
-  have ceil : ∀ x y z : Str, Num x → Num y → Num z →
+  have key : ∀ x y z : Str, Num x → Num y → Num z → ComposerStartsNumeric v →
       compareVersions v (dotted x y z ++ ['-', 'd', 'e', 'v']) =
-        cmpKey (versionKey (stripV v)) ⟨[natOf x, natOf y, natOf z], .dev, false, []⟩ := by
-    intro x y z hx hy hz
-    rw [dotted_release, compare_release_dev (release3 hx hy hz)]
+        cmpKey (versionKey (stripV v)) ⟨[natOf x, natOf y, natOf z], [.dev, .close]⟩ := by
+    intro x y z hx hy hz sn
+    rw [dotted_release, compare_release_dev (release3 hx hy hz) sn]
     rfl
   have inCaret : ∀ ceiling : List Nat,
       composerCaretCeiling [natOf a, natOf b, natOf c] = ceiling →
-      (∀ m ∈ ceiling, m < 18446744073709551616) →
       (ComposerInCaret v (composerRelease [a, b, c]) ↔
-        ComposerStartsNumeric v ∧ cmpKey (versionKey (stripV v)) ⟨[natOf a, natOf b, natOf c], .dev, false, []⟩ ≠ .lt ∧
-          cmpKey (versionKey (stripV v)) ⟨ceiling, .dev, false, []⟩ = .lt) := by
-    intro ceiling e fits
+        ComposerStartsNumeric v ∧
+          cmpKey (versionKey (stripV v)) ⟨[natOf a, natOf b, natOf c], [.dev, .close]⟩ ≠ .lt ∧
+          cmpKey (versionKey (stripV v)) ⟨ceiling, [.dev, .close]⟩ = .lt) := by
+    intro ceiling e
     unfold ComposerInCaret
-    dsimp only
-    rw [splitCore_release r]
-    simp only [segs, e, Option.map_none, Option.getD_none]
-    exact and_congr Iff.rfl (and_iff_right fits)
+    rw [operand_release r]
+    simp only [List.map_cons, List.map_nil, ComposerInRange, e, key_release_dev r]
   have zero : natOf ['0'] = 0 := by decide
+  have between : ∀ (x y z : Str) (ceiling : List Nat), Num x → Num y → Num z →
+      composerCaretCeiling [natOf a, natOf b, natOf c] = ceiling →
+      (∀ k, cmpKey k ⟨[natOf x, natOf y, natOf z], [.dev, .close]⟩ =
+        cmpKey k ⟨ceiling, [.dev, .close]⟩) →
+      (ComposerInCaret v (composerRelease [a, b, c]) ↔
+        ComposerStartsNumeric v ∧ ComposerBetween v (dotted a b c ++ ['-', 'd', 'e', 'v'])
+          (dotted x y z ++ ['-', 'd', 'e', 'v'])) := by
+    intro x y z ceiling hx hy hz e same
+    rw [inCaret ceiling e]
+    refine and_congr_right fun sn => ?_
+    rw [ComposerBetween, key a b c na nb nc sn, key x y z hx hy hz sn, same]
   dsimp only
   refine ⟨fun h₁ e => fun _ => ?_, fun h₁ h₂ e => fun _ => ?_, fun h₁ h₂ e => fun _ => ?_⟩
-  all_goals rw [sat, ComposerBetween, floor]
-  · rw [inCaret [natOf a + 1] (by simp [composerCaretCeiling, h₁])
-      (by simpa using ha.2), ceil _ _ _ (num_next ha hn e) num_zero num_zero, e, zero]
-    exact and_congr Iff.rfl (and_congr Iff.rfl (by
-      rw [show [natOf a + 1, 0, 0] = [natOf a + 1] ++ List.replicate 2 0 from rfl, cmpKey_zeros]))
-  · rw [inCaret [0, natOf b + 1] (by simp [composerCaretCeiling, h₁, h₂])
-      (by simpa using hb.2), ceil _ _ _ na (num_next hb hn e) num_zero, e, zero, h₁]
-    exact and_congr Iff.rfl (and_congr Iff.rfl (by
-      rw [show [0, natOf b + 1, 0] = [0, natOf b + 1] ++ List.replicate 1 0 from rfl,
-        cmpKey_zeros]))
-  · rw [inCaret [0, 0, natOf c + 1] (by simp [composerCaretCeiling, h₁, h₂])
-      (by simpa using hc.2), ceil _ _ _ na nb (num_next hc hn e), e, h₁, h₂]
+  all_goals rw [sat]
+  · refine between _ _ _ [natOf a + 1] (num_next ha hn e) num_zero num_zero
+      (by simp [composerCaretCeiling, h₁]) fun k => ?_
+    rw [e, zero, show [natOf a + 1, 0, 0] = [natOf a + 1] ++ List.replicate 2 0 from rfl,
+      cmpKey_zeros]
+  · refine between _ _ _ [0, natOf b + 1] na (num_next hb hn e) num_zero
+      (by simp [composerCaretCeiling, h₁, h₂]) fun k => ?_
+    rw [e, zero, h₁, show [0, natOf b + 1, 0] = [0, natOf b + 1] ++ List.replicate 1 0 from rfl,
+      cmpKey_zeros]
+  · refine between _ _ _ [0, 0, natOf c + 1] na nb (num_next hc hn e)
+      (by simp [composerCaretCeiling, h₁, h₂]) fun k => ?_
+    rw [e, h₁, h₂]
 
 /-! ### Padded comparison of releases -/
 
@@ -3779,8 +4220,8 @@ theorem stable_between {v : Str} {version lo hi : List Str} (hv : IsStableVersio
     ComposerBetween v (composerRelease lo) (composerRelease hi) ↔
       padCmp compare 0 (version.map natOf) (lo.map natOf) ≠ .lt ∧
         padCmp compare 0 (version.map natOf) (hi.map natOf) = .lt := by
-  rw [ComposerBetween, compare_release l, compare_release h, stable_strip hv,
-    key_release (release_of hv.1), stable_key, stable_key]
+  rw [ComposerBetween, compare_release l (stable_numeric hv), compare_release h (stable_numeric hv),
+    stable_strip hv, key_release (release_of hv.1), stable_key, stable_key]
 
 theorem digitChar_of_digit {c : Char} (h : c.isDigit = true) :
     Nat.digitChar (c.toNat - 48) = c := by
@@ -3864,30 +4305,12 @@ theorem satisfies_tilde (v : Str) {cs : List Str} (h : Release cs) :
   have := satisfies_operator v (op := ['~']) (isOp_of (by decide)) h
   simpa only [List.singleton_append, ComposerInClause, release_stripV' h] using this
 
-theorem map_plus {cs : List Str} (h : ∀ c ∈ cs, Num c) :
-    cs.mapM Heuristic.parseU64Plus = some (cs.map natOf) := by
-  induction cs with
-  | nil => rfl
-  | cons a l ih =>
-    rw [List.mapM_cons, parse_plus (h a (List.mem_cons_self ..)),
-      ih fun x hx => h x (List.mem_cons_of_mem _ hx)]
-    rfl
-
-theorem not_wildcard_num {s : Str} (h : Num s) : Heuristic.isWildcard s = false := by
-  rw [Bool.eq_false_iff]
-  intro w
-  simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq] at w
-  have digits := (num_digits h).2
-  rcases w with (rfl | rfl) | rfl <;>
-    exact absurd (digits _ (List.mem_singleton_self _)) (by decide)
-
-/-- `~` on a release. -/
 theorem inTilde_release {v : Str} (sn : ComposerStartsNumeric v) {cs : List Str}
     (h : Release cs) :
     ComposerInTilde v (composerRelease cs) ↔
-      (∀ n ∈ composerTildeCeiling (cs.map natOf), n < 18446744073709551616) ∧
-        cmpKey (versionKey (stripV v)) ⟨cs.map natOf, .dev, false, []⟩ ≠ .lt ∧
-        cmpKey (versionKey (stripV v)) ⟨composerTildeCeiling (cs.map natOf), .dev, false, []⟩ = .lt := by
+      cmpKey (versionKey (stripV v)) ⟨cs.map natOf, [.dev, .close]⟩ ≠ .lt ∧
+        cmpKey (versionKey (stripV v))
+          ⟨composerTildeCeiling (cs.map natOf) (cs.map natOf).length, [.dev, .close]⟩ = .lt := by
   have text : composerTildeText (composerRelease cs) = composerRelease cs := by
     obtain ⟨first, rest, e⟩ := List.exists_cons_of_ne_nil h.1
     have split := release_split h
@@ -3900,9 +4323,9 @@ theorem inTilde_release {v : Str} (sn : ComposerStartsNumeric v) {cs : List Str}
     unfold composerTildeText composerSegments
     rw [e, split]
     simp [none_]
-  unfold ComposerInTilde composerSegments
-  rw [text, splitCore_release h]
-  simp only [sn, true_and, release_split h, map_plus h.2, Option.map_none, Option.getD_none]
+  unfold ComposerInTilde
+  rw [text, operand_release h]
+  simp only [ComposerInRange, sn, true_and, key_release_dev h]
 
 theorem documented_tilde_minor : composerTildeMinorForm := by
   intro v version a b n hv ha hb hn e _
@@ -3912,12 +4335,12 @@ theorem documented_tilde_minor : composerTildeMinorForm := by
   have r := release2 na nb
   have rv := release_of hv.1
   have zero : natOf ['0'] = 0 := by decide
-  have ceiling : composerTildeCeiling ([a, b].map natOf) = [natOf a + 1] := rfl
+  have ceiling : composerTildeCeiling ([a, b].map natOf) ([a, b].map natOf).length =
+      [natOf a + 1] := rfl
   have pad : [natOf a + 1, 0] = [natOf a + 1] ++ List.replicate 1 0 := rfl
   rw [satisfies_tilde v r, stable_between hv r (release2 nn num_zero), inTilde_release (stable_numeric hv) r,
     ceiling, stable_strip hv, key_release rv]
-  have fits : ∀ m ∈ [natOf a + 1], m < 18446744073709551616 := by simpa using ha.2
-  rw [and_iff_right fits, ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
+  rw [ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
   simp only [List.map_cons, List.map_nil, e, zero]
   rw [pad, padCmp_zeros]
 
@@ -3930,18 +4353,13 @@ theorem documented_tilde_patch : composerTildePatchForm := by
   have r := release3 na nb nc
   have rv := release_of hv.1
   have zero : natOf ['0'] = 0 := by decide
-  have ceiling : composerTildeCeiling ([a, b, c].map natOf) = [natOf a, natOf b + 1] := rfl
+  have ceiling : composerTildeCeiling ([a, b, c].map natOf) ([a, b, c].map natOf).length =
+      [natOf a, natOf b + 1] := rfl
   have pad : [natOf a, natOf b + 1, 0] = [natOf a, natOf b + 1] ++ List.replicate 1 0 := rfl
   rw [dotted_release, dotted_release, satisfies_tilde v r,
     stable_between hv r (release3 na nn num_zero), inTilde_release (stable_numeric hv) r, ceiling,
     stable_strip hv, key_release rv]
-  have fits : ∀ m ∈ [natOf a, natOf b + 1], m < 18446744073709551616 := by
-    intro m hm
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
-    rcases hm with rfl | rfl
-    · exact na.2
-    · exact hb.2
-  rw [and_iff_right fits, ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
+  rw [ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
   simp only [List.map_cons, List.map_nil, e, zero]
   rw [pad, padCmp_zeros]
 
@@ -4051,19 +4469,17 @@ theorem documented_wildcard : composerWildcardForm := by
     unfold ComposerInPlain composerSegments
     rw [segs, last, kept]
     exact Iff.of_eq (ite_eq_left rfl)
-  have numbers : (composerSegments (stripV (composerRelease [a, b]))).mapM Heuristic.parseU64Plus =
-      some [natOf a, natOf b] := by
-    rw [composerSegments, release_stripV' r, release_split r, map_plus r.2]
+  have numbers : composerNumbers (stripV (composerRelease [a, b])) = some [natOf a, natOf b] := by
+    rw [release_stripV' r, numbers_release r]
     rfl
   have pad : [natOf a] ++ [natOf b + 1] = [natOf a, natOf b + 1] := rfl
   rw [satisfies_word_iff v word, stemmed, plain, stable_between hv r (release2 na nn)]
   unfold ComposerInWildcard
   rw [and_iff_right (stable_numeric hv), numbers, stable_strip hv, key_release rv]
-  have fits : [natOf a, natOf b].getLast?.getD 0 + 1 < 18446744073709551616 := hb.2
   have last' : [natOf a, natOf b].getLast?.getD 0 = natOf b := rfl
   have init : [natOf a, natOf b].dropLast = [natOf a] := rfl
   dsimp only
-  rw [and_iff_right fits, last', init, pad, ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
+  rw [last', init, pad, ne_eq, ne_eq, stable_dev_lt, stable_dev_lt]
   simp only [List.map_cons, List.map_nil, e]
 
 theorem valid_core {cs : List Str} (h : Release cs) : hasValidCore (composerRelease cs) = true := by
@@ -4072,9 +4488,7 @@ theorem valid_core {cs : List Str} (h : Release cs) : hasValidCore (composerRele
   unfold hasValidCore
   rw [release_stripV' h, splitCore_release h]
   dsimp only
-  rw [ne, release_split h, Bool.not_false, Bool.true_and, List.all_eq_true]
-  intro c hc
-  rw [parse_num (h.2 c hc)]
+  rw [ne, numericSegments, release_split h, map_number h.2]
   rfl
 
 theorem documented_exact : composerExactForm := by
@@ -4131,13 +4545,20 @@ theorem documented_exact : composerExactForm := by
   simp only [true_and]
   exact ⟨fun h => h.elim (fun h => h ▸ rawCompare_refl _) id, .inr⟩
 
+/-- Between releases an edge admits what the order says. -/
+theorem admitsEdge_ordered {x b : Str} (hx : branchName x = none) (hb : branchName b = none) :
+    admitsEdge x (.incl b) true = admitsAtOrBelow rawCompare x (.incl b) ∧
+      admitsEdge x (.incl b) false = admitsAtOrAbove rawCompare x (.incl b) ∧
+      admitsEdge x (.excl b) false = admitsAtOrAbove rawCompare x (.excl b) := by
+  simp [admitsEdge, admitsAtOrBelow, admitsAtOrAbove, relate, rawCompare, hx, hb, Op.admits,
+    Op.meets]
+
 /-- The walker on `low - high`. -/
 theorem satisfies_hyphen {v : Str} {lo hi : List Str} (l : Release lo) (h : Release hi)
     {lower upper : Edge}
     (bounds : hyphenBounds (composerRelease lo) (composerRelease hi) = some (lower, upper)) :
     satisfies v (composerRelease lo ++ [' ', '-', ' '] ++ composerRelease hi) =
-      (admitsAtOrBelow rawCompare (stripV v) lower &&
-        admitsAtOrAbove rawCompare (stripV v) upper) := by
+      (admitsEdge (stripV v) lower true && admitsEdge (stripV v) upper false) := by
   revert bounds
   generalize ea : composerRelease lo = a
   generalize eb : composerRelease hi = b
@@ -4207,8 +4628,28 @@ theorem satisfies_hyphen {v : Str} {lo hi : List Str} (l : Release lo) (h : Rele
   have joined : a ++ [' ', '-', ' '] ++ b = join ' ' [a, ['-'], b] := by
     rw [join_cons, join_cons, join_one]
     simp
+  have wa : Word a := by
+    have := (release_word (op := []) (Or.inl rfl) l).1
+    rwa [List.nil_append, ea] at this
+  have wb : Word b := by
+    have := (release_word (op := []) (Or.inl rfl) h).1
+    rwa [List.nil_append, eb] at this
+  have kept : dropSpacedFlags (join ' ' [a, ['-'], b]) = join ' ' [a, ['-'], b] := by
+    have e : join ' ' [a, ['-'], b] = a ++ ' ' :: (['-'] ++ ' ' :: b) := by
+      rw [← joined]
+      simp
+    have dash : ∀ c ∈ ['-'], isTermSeparator c = false := by decide
+    refine dropSpaced_terms fun t mem => ?_
+    rw [e, terms, splitOnP_first (word_separator_free wa) (by decide),
+      splitOnP_first dash (by decide), splitOnP_none (word_separator_free wb)] at mem
+    have := (List.mem_filter.mp mem).1
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at this
+    rcases this with rfl | rfl | rfl
+    · exact word_not_operator wa
+    · decide
+    · exact word_not_operator wb
   have norm : normalizeAnd (a ++ [' ', '-', ' '] ++ b) = a ++ [' ', '-', ' '] ++ b := by
-    rw [normalizeAnd, map_comma_id fun c hc => (chars c hc).2.2, joined]
+    rw [normalizeAnd, map_comma_id fun c hc => (chars c hc).2.2, joined, glueOps, kept]
     refine normalizeOps_tokens fun w hw => ?_
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
     rcases hw with rfl | rfl | rfl
@@ -4273,13 +4714,13 @@ theorem hyphen_partial {lo hi next : List Str} (l : Release lo) (h : Release hi)
     exact decide_eq_false len
   have segment : incrementLastSegment (composerRelease hi) = some (composerRelease next) := by
     unfold incrementLastSegment
-    rw [release_split h, map_plus h.2, Option.bind_some]
+    rw [numericSegments, release_split h, map_number h.2, Option.bind_some]
     cases hi' : incrementLast (hi.map natOf) with
     | none => rw [hi'] at inc; cases inc
     | some ns =>
       rw [hi'] at inc
       simp only [Option.map_some, Option.some.injEq] at inc ⊢
-      rw [inc]
+      rw [joinSegments, inc]
       rfl
   simp only [Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false, release_unflag h, release_stripV' h,
     devForm_release l, splitCore_release h, short, Option.isSome_none, Bool.or_false, segment,
@@ -4291,23 +4732,25 @@ theorem documented_hyphen : composerHyphenForm := by
   have rv := release_of hv.1
   have zero : ∀ cs, Release cs → compareVersions v (composerRelease cs) =
       padCmp compare 0 (version.map natOf) (cs.map natOf) := fun cs r => by
-    rw [compare_release r, stable_strip hv, key_release rv, stable_key]
-  have lower : admitsAtOrBelow rawCompare (stripV v)
-      (.incl (composerRelease low ++ ['-', 'd', 'e', 'v'])) = true ↔
+    rw [compare_release r (stable_numeric hv), stable_strip hv, key_release rv, stable_key]
+  have digit : branchName (stripV v) = none := branch_digit (stable_numeric hv)
+  have lower : admitsEdge (stripV v)
+      (.incl (composerRelease low ++ ['-', 'd', 'e', 'v'])) true = true ↔
       compareVersions v (composerRelease low) ≠ .lt := by
     have e : rawCompare (stripV v) (composerRelease low ++ ['-', 'd', 'e', 'v']) =
         compareVersions v (composerRelease low ++ ['-', 'd', 'e', 'v']) := by
       rw [compareVersions, release_stripV l]
-    rw [admitsAtOrBelow, e, bne_iff_ne]
+    rw [(admitsEdge_ordered digit (branch_release l _)).1, admitsAtOrBelow, e, bne_iff_ne]
     exact not_congr (stable_dev_form hv l)
   have excl : ∀ next, Release next →
-      (admitsAtOrAbove rawCompare (stripV v)
-          (.excl (composerRelease next ++ ['-', 'd', 'e', 'v'])) = true ↔
+      (admitsEdge (stripV v)
+          (.excl (composerRelease next ++ ['-', 'd', 'e', 'v'])) false = true ↔
         padCmp compare 0 (version.map natOf) (next.map natOf) = .lt) := fun next r => by
     have e : rawCompare (stripV v) (composerRelease next ++ ['-', 'd', 'e', 'v']) =
         compareVersions v (composerRelease next ++ ['-', 'd', 'e', 'v']) := by
       rw [compareVersions, release_stripV r]
-    rw [admitsAtOrAbove, e, compare_release_dev r, stable_strip hv, key_release rv, beq_iff_eq,
+    rw [(admitsEdge_ordered digit (branch_release r _)).2.2, admitsAtOrAbove, e,
+      compare_release_dev r (stable_numeric hv), stable_strip hv, key_release rv, beq_iff_eq,
       stable_dev_lt]
   have partial_ : ∀ high next bound : List Str, Release high → ¬3 ≤ high.length → Release next →
       (incrementLast (high.map natOf)).map (fun ns => ns.map (Nat.toDigits 10)) = some next →
@@ -4322,22 +4765,22 @@ theorem documented_hyphen : composerHyphenForm := by
   refine ⟨fun high hh len _ => ?_, fun x n hx hn e _ => ?_, fun x y n hx hy hn e _ => ?_⟩
   · have h := release_of hh
     rw [satisfies_hyphen l h (hyphen_full l h len), Bool.and_eq_true, lower,
-      admitsAtOrAbove]
+      (admitsEdge_ordered digit (branch_plain h)).2.1, admitsAtOrAbove]
     simp only [compareVersions, release_stripV' h, bne_iff_ne]
   · have nxv := num_of_component hx
-    have digits := num_toDigits hx.2
+    have digits := num_toDigits (natOf x + 1)
     refine partial_ [x] [Nat.toDigits 10 (natOf x + 1)] [n] (release1 nxv) (by simp)
       (release1 digits.1) ?_ (release1 (num_next hx hn e)) (by simp [digits.2, e]) |>.trans
       (by rw [release_one])
-    simp [incrementLast, Heuristic.increment, hx.2]
+    simp [incrementLast]
   · have nxv := num_of_component hx
     have nyv := num_of_component hy
-    have dy := num_toDigits hy.2
-    have dx := num_toDigits nxv.2
+    have dy := num_toDigits (natOf y + 1)
+    have dx := num_toDigits (natOf x)
     refine partial_ [x, y] [Nat.toDigits 10 (natOf x), Nat.toDigits 10 (natOf y + 1)] [x, n]
       (release2 nxv nyv) (by simp) (release2 dx.1 dy.1) ?_
       (release2 nxv (num_next hy hn e)) (by simp [dx.2, dy.2, e])
-    simp [incrementLast, Heuristic.increment, hy.2]
+    simp [incrementLast]
 
 theorem unflagTerm_none {t : Str} (h : '@' ∉ t) : unflagTerm t = t := by
   simp [unflagTerm, stripFlag_none h]
@@ -4406,12 +4849,40 @@ theorem stripFlagsFrom_split {token text rest : Str} {sep : Char}
     rw [ih fun x hx => h x (List.mem_cons_of_mem _ hx)]
     simp
 
+theorem dropSpacedFrom_noflag {token text : Str} (after : Bool) (ht : '@' ∉ token)
+    (hs : '@' ∉ text) : dropSpacedFrom after token text = token.reverse ++ text := by
+  have term : ∀ (after : Bool) (t : Str), '@' ∉ t → dropSpacedTerm after t.reverse = t.reverse := by
+    intro after t h
+    rw [dropSpacedTerm, stripFlag_none (by simpa using h)]
+  induction text generalizing after token with
+  | nil => rw [dropSpacedFrom, term after token ht, List.append_nil]
+  | cons c cs ih =>
+    have hc : '@' ≠ c := fun e => hs (e ▸ List.mem_cons_self ..)
+    have hcs : '@' ∉ cs := fun m => hs (List.mem_cons_of_mem _ m)
+    rw [dropSpacedFrom]
+    split
+    · rw [term after token ht, ih _ (token := []) (by simp) hcs]
+      rfl
+    · rw [ih after (by simp [ht, hc]) hcs]
+      simp
+
+theorem dropSpaced_noflag {s : Str} (h : '@' ∉ s) : dropSpacedFlags s = s := by
+  rw [dropSpacedFlags, dropSpacedFrom_noflag false (by simp) h]
+  rfl
+
+theorem dropSpaced_whole {s : Str} (h : ∀ c ∈ s, isTermSeparator c = false) :
+    dropSpacedFlags s = s := by
+  have := dropSpacedFrom_token h false [] []
+  rw [List.append_nil] at this
+  rw [dropSpacedFlags, this, List.append_nil, dropSpacedFrom, List.reverse_reverse,
+    dropSpacedTerm_false]
+
 /-- A `@flag` branch beside a caret admits every version. -/
 theorem flag_branch {a b c flag : Str} (v : Str) (ha : IsComponent a) (hb : IsComponent b)
     (hc : IsComponent c) (hf : (parseStability flag).isSome = true) :
     satisfies v ('^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag) = true ∧
       Composer.upToDate ('^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag) v = true := by
-  have rel := release3 (num_of_component ha) (num_of_component hb) (num_of_component hc)
+  have rel := release3 (ha.1) (hb.1) (hc.1)
   have caret : Word ('^' :: dotted a b c) := by
     rw [dotted_release]
     exact (release_word (op := ['^']) (isOp_of (by decide)) rel).1
@@ -4453,7 +4924,7 @@ theorem flag_branch {a b c flag : Str} (v : Str) (ha : IsComponent a) (hb : IsCo
       intro y hy
       have num : ∀ s : Str, IsComponent s → y ∈ s → y ≠ '>' ∧ y ≠ '<' ∧ y ≠ '=' := by
         intro s hs hm
-        have d := (num_digits (num_of_component hs)).2 y hm
+        have d := (num_digits (hs.1)).2 y hm
         refine ⟨?_, ?_, ?_⟩ <;> intro e <;> rw [e] at d <;> exact absurd d (by decide)
       simp only [dotted, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hy
       rcases hy with ((rfl | (h | h | h) | h | h) | h) | h
@@ -4545,7 +5016,24 @@ theorem flag_branch {a b c flag : Str} (v : Str) (ha : IsComponent a) (hb : IsCo
     have shape : '^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag =
         ('^' :: dotted a b c) ++ ' ' :: ([] ++ '|' :: ([] ++ '|' :: ([] ++ ' ' :: ('@' :: flag)))) := by
       simp
-    rw [stripVersionFlags, normalizeOps_unspaced fun x hx => (hash x hx).2]
+    have kept : dropSpacedFlags ('^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag) =
+        '^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag := by
+      refine dropSpaced_terms fun t mem => ?_
+      have e : '^' :: dotted a b c ++ [' ', '|', '|', ' ', '@'] ++ flag =
+          ('^' :: dotted a b c) ++ ' ' :: '|' :: '|' :: ' ' :: ('@' :: flag) := by simp
+      rw [e, terms, splitOnP_first (fun x hx => sep x (caretChars x hx)) (by decide),
+        splitOnP_cons_sep (by decide), splitOnP_cons_sep (by decide),
+        splitOnP_cons_sep (by decide),
+        splitOnP_none (fun x hx => sep x (flagPlain x hx))] at mem
+      have := (List.mem_filter.mp mem).1
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at this
+      have nonempty : dotted a b c ≠ [] := by
+        rw [dotted_release]
+        obtain ⟨d, t, e, -⟩ := release_head rel
+        rw [e]
+        simp
+      rcases this with rfl | rfl | rfl | rfl | rfl <;> simp [spacedOperators, nonempty]
+    rw [stripVersionFlags, glueOps, kept, normalizeOps_unspaced fun x hx => (hash x hx).2]
     conv => lhs; rw [shape]
     rw [stripFlagsFrom_split (fun x hx => sep x (caretChars x hx)) (by decide),
       stripFlagsFrom_split (by simp) (by decide), stripFlagsFrom_split (by simp) (by decide),
@@ -4576,7 +5064,8 @@ theorem upToDate_flag : Deps.Spec.composerUpToDate := by
   constructor
   · intro r latest h
     have same : stripVersionFlags r = normalizeOps false r := by
-      rw [stripVersionFlags, stripFlagsFrom_none (by simp) fun m => h (mem_normalizeOps m)]
+      rw [stripVersionFlags, glueOps, dropSpaced_noflag h,
+        stripFlagsFrom_none (by simp) fun m => h (mem_normalizeOps m)]
       rfl
     rw [Composer.upToDate, same]
   constructor
@@ -4598,7 +5087,8 @@ theorem upToDate_flag : Deps.Spec.composerUpToDate := by
       simp only [isTermSeparator, Bool.or_eq_false_iff] at h
       exact h.1.1
     have plain : stripVersionFlags ('^' :: operand) = '^' :: operand := by
-      rw [stripVersionFlags, normalizeOps_spaceless spaceless, stripFlagsFrom_none (by simp) noFlag]
+      rw [stripVersionFlags, glueOps, dropSpaced_noflag noFlag, normalizeOps_spaceless spaceless,
+        stripFlagsFrom_none (by simp) noFlag]
       rfl
     have flagged : stripVersionFlags ('^' :: operand ++ '@' :: flag) =
         '^' :: operand := by
@@ -4636,7 +5126,8 @@ theorem upToDate_flag : Deps.Spec.composerUpToDate := by
         have h := all x hx
         simp only [isTermSeparator, Bool.or_eq_false_iff] at h
         exact h.1.1
-      rw [stripVersionFlags, id_, stripFlagsFrom_term all, List.reverse_nil, List.nil_append,
+      rw [stripVersionFlags, glueOps, dropSpaced_whole all, id_, stripFlagsFrom_term all,
+        List.reverse_nil, List.nil_append,
         unflagTerm]
       have pair : stripFlag ('^' :: operand ++ '@' :: flag) =
           ('^' :: operand, some floor) := Prod.ext split found
@@ -4646,6 +5137,123 @@ theorem upToDate_flag : Deps.Spec.composerUpToDate := by
   · intro a b c flag v ha hb hc hf
     exact flag_branch v ha hb hc hf
 
+theorem split_dotted {l : List Str} (ne : l ≠ []) (free : ∀ s ∈ l, ∀ c ∈ s, (c == '.') = false) :
+    splitOnP (· == '.') (List.intercalate ['.'] l) = l := by
+  induction l with
+  | nil => exact absurd rfl ne
+  | cons a l ih =>
+    have ha := free a (List.mem_cons_self ..)
+    cases l with
+    | nil => rw [List.intercalate_singleton]; exact splitOnP_none ha
+    | cons b r =>
+      rw [List.intercalate_cons_cons, List.append_assoc, List.singleton_append,
+        splitOnP_first ha (by rfl),
+        ih (by simp) fun s hs => free s (List.mem_cons_of_mem _ hs)]
+
+theorem mem_dotted {c : Char} {l : List Str} (h : c ∈ List.intercalate ['.'] l) :
+    c = '.' ∨ ∃ s ∈ l, c ∈ s := by
+  induction l with
+  | nil => simp [List.intercalate_nil] at h
+  | cons a l ih =>
+    cases l with
+    | nil =>
+      rw [List.intercalate_singleton] at h
+      exact Or.inr ⟨a, List.mem_cons_self .., h⟩
+    | cons b r =>
+      rw [List.intercalate_cons_cons] at h
+      simp only [List.mem_append, List.mem_singleton] at h
+      rcases h with (h | h) | h
+      · exact Or.inr ⟨a, List.mem_cons_self .., h⟩
+      · exact Or.inl h
+      · rcases ih h with h | ⟨s, hs, m⟩
+        · exact Or.inl h
+        · exact Or.inr ⟨s, List.mem_cons_of_mem _ hs, m⟩
+
+theorem series_numbers {cs : List Str} (h : ∀ c ∈ cs, Num c) (k : Nat) :
+    (cs ++ List.replicate k ['x']).mapM seriesSegment =
+      some (cs.map natOf ++ List.replicate k seriesTop) := by
+  induction cs with
+  | nil =>
+    induction k with
+    | zero => rfl
+    | succ k ih =>
+      rw [List.nil_append] at ih ⊢
+      rw [List.replicate_succ, List.mapM_cons, ih]
+      rfl
+  | cons a l ih =>
+    have ha := h a (List.mem_cons_self ..)
+    have first : seriesSegment a = some (natOf a) := by
+      rw [seriesSegment, not_wildcard_num ha]
+      exact parse_num ha
+    rw [List.cons_append, List.mapM_cons, first,
+      ih fun x hx => h x (List.mem_cons_of_mem _ hx)]
+    rfl
+
+theorem branch_series_key {cs : List Str} (h : Release cs) {k : Nat} (one : 1 ≤ k)
+    (four : cs.length + k ≤ 4) :
+    seriesKey (List.intercalate ['.'] (cs ++ List.replicate k ['x']) ++ ['-', 'd', 'e', 'v']) =
+      some ⟨cs.map natOf ++ List.replicate (4 - cs.length) seriesTop, [.dev, .close]⟩ := by
+  have segment : ∀ s ∈ cs ++ List.replicate k ['x'], ∀ c ∈ s,
+      c.isDigit = true ∨ c = 'x' := by
+    intro s hs c hc
+    rcases List.mem_append.mp hs with hs | hs
+    · exact Or.inl ((num_digits (h.2 s hs)).2 c hc)
+    · rw [(List.mem_replicate.mp hs).2, List.mem_singleton] at hc
+      exact Or.inr hc
+  have build : stripBuild (List.intercalate ['.'] (cs ++ List.replicate k ['x']) ++
+      ['-', 'd', 'e', 'v']) =
+      List.intercalate ['.'] (cs ++ List.replicate k ['x']) ++ ['-', 'd', 'e', 'v'] := by
+    have whole : ∀ l : Str, (∀ c ∈ l, (c != '+') = true) → stripBuild l = l := by
+      intro l hl
+      induction l with
+      | nil => rfl
+      | cons c cs ih =>
+        unfold stripBuild at ih ⊢
+        rw [List.takeWhile_cons, hl c (List.mem_cons_self ..), ite_eq_left rfl,
+          ih fun x hx => hl x (List.mem_cons_of_mem _ hx)]
+    refine whole _ fun c hc => ?_
+    rcases List.mem_append.mp hc with hc | hc
+    · rcases mem_dotted hc with rfl | ⟨s, hs, m⟩
+      · decide
+      · rcases segment s hs c m with d | rfl
+        · rw [bne_iff_ne]
+          intro e
+          rw [e] at d
+          exact absurd d (by decide)
+        · decide
+    · exact (show ∀ x ∈ ['-', 'd', 'e', 'v'], (x != '+') = true by decide) c hc
+  have dev : stripDev (List.intercalate ['.'] (cs ++ List.replicate k ['x']) ++
+      ['-', 'd', 'e', 'v']) = some (List.intercalate ['.'] (cs ++ List.replicate k ['x'])) := by
+    unfold stripDev
+    rw [List.reverse_append, show ['-', 'd', 'e', 'v'].reverse = ['v', 'e', 'd', '-'] from rfl]
+    simp [show 'd'.toLower = 'd' from by decide, show 'e'.toLower = 'e' from by decide,
+      show 'v'.toLower = 'v' from by decide]
+  have split : splitOnP (· == '.') (List.intercalate ['.'] (cs ++ List.replicate k ['x'])) =
+      cs ++ List.replicate k ['x'] := by
+    refine split_dotted (by simp [h.1]) fun s hs c hc => ?_
+    rcases segment s hs c hc with d | rfl
+    · exact digit_ne_dot d
+    · decide
+  unfold seriesKey
+  rw [build, dev]
+  dsimp only [Option.bind_some]
+  rw [split, series_numbers h.2]
+  have short : ¬4 < (cs ++ List.replicate k ['x']).length := by
+    rw [List.length_append, List.length_replicate]
+    omega
+  have head : (cs ++ List.replicate k ['x']).head?.all Heuristic.isWildcard = false := by
+    obtain ⟨a, l, e⟩ := List.exists_cons_of_ne_nil h.1
+    rw [e, List.cons_append, List.head?_cons, Option.all_some]
+    exact not_wildcard_num (h.2 a (e ▸ List.mem_cons_self ..))
+  have wildcard : (cs ++ List.replicate k ['x']).any Heuristic.isWildcard = true :=
+    List.any_eq_true.mpr ⟨['x'],
+      List.mem_append_right _ (List.mem_replicate.mpr ⟨by omega, rfl⟩), by decide⟩
+  rw [decide_eq_false short, head, wildcard]
+  simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ite_false, Option.map_some,
+    List.append_assoc, List.length_append, List.length_replicate, List.length_map,
+    List.replicate_append_replicate]
+  rw [show k + (4 - (cs.length + k)) = 4 - cs.length by omega]
+
 end ComposerAux
 
 open ComposerAux
@@ -4653,12 +5261,79 @@ open ComposerAux
 theorem composerUpToDate : Deps.Spec.composerUpToDate := ComposerAux.upToDate_flag
 
 theorem composerTotalPreorder : Deps.Spec.composerTotalPreorder := by
-  have key : IsTotalPreorder Composer.cmpKey :=
-    total_then (total_comap (total_pad total_nat 0) fun k : Composer.Key => k.parts)
-      (total_then (total_comap total_nat fun k : Composer.Key => k.stability.rank)
-        (total_then (total_comap total_nat fun k : Composer.Key => k.patch.toNat)
-          (total_comap (total_lex total_nat) fun k : Composer.Key => k.numeric)))
-  exact total_comap key fun v => Composer.versionKey (Composer.stripV v)
+  let classify : Str → Str ⊕ Composer.Key := fun v =>
+    match Composer.branchName v with
+    | some name => .inl name
+    | none => .inr (Composer.versionKey v)
+  have key : IsTotalPreorder Composer.rawCompare := by
+    have h : Composer.rawCompare =
+        fun a b => sumCmp cmpStr Composer.cmpKey (classify a) (classify b) := by
+      funext a b
+      dsimp only [classify, Composer.rawCompare]
+      cases Composer.branchName a <;> cases Composer.branchName b <;> rfl
+    rw [h]
+    exact total_comap (total_sum total_str total_key) classify
+  exact total_comap key Composer.stripV
+
+theorem composerNumericBranch : Deps.Spec.composerNumericBranch := by
+  intro cs k ne digits one four
+  have h : Release cs := ⟨ne, digits⟩
+  have padded : Release (cs ++ List.replicate (4 - cs.length)
+      ['9', '9', '9', '9', '9', '9', '9']) := by
+    refine ⟨by simp [ne], fun c hc => ?_⟩
+    rcases List.mem_append.mp hc with hc | hc
+    · exact digits c hc
+    · rw [(List.mem_replicate.mp hc).2]
+      unfold Num
+      decide
+  have numbers : (cs ++ List.replicate (4 - cs.length)
+      ['9', '9', '9', '9', '9', '9', '9']).map natOf =
+      cs.map natOf ++ List.replicate (4 - cs.length) Composer.seriesTop := by
+    have top : natOf ['9', '9', '9', '9', '9', '9', '9'] = Composer.seriesTop := by decide
+    rw [List.map_append, List.map_replicate, top]
+  have digit : ∀ rest : List Str, ∀ tail : Str,
+      (List.intercalate ['.'] (cs ++ rest) ++ tail).head?.any Char.isDigit = true := by
+    intro rest tail
+    obtain ⟨a, l, e⟩ := List.exists_cons_of_ne_nil ne
+    have d := num_digits (digits a (e ▸ List.mem_cons_self ..))
+    obtain ⟨x, xs, ea⟩ := List.exists_cons_of_ne_nil d.1
+    have x_digit : x.isDigit = true := d.2 x (ea ▸ List.mem_cons_self ..)
+    rw [e, List.cons_append]
+    cases l ++ rest with
+    | nil => rw [List.intercalate_singleton, ea]; simpa using x_digit
+    | cons b r => rw [List.intercalate_cons_cons, ea]; simpa using x_digit
+  have plain : ∀ t : Str, t.head?.any Char.isDigit = true → Composer.stripV t = t := by
+    intro t ht
+    cases t with
+    | nil => rfl
+    | cons c r =>
+      have no : (c == 'v' || c == 'V') = false := by
+        rw [Bool.or_eq_false_iff]
+        constructor <;> refine beq_false_of_ne fun e => ?_ <;>
+          have d : Char.isDigit c = true := by simpa using ht
+        all_goals rw [e] at d; exact absurd d (by decide)
+      simp [Composer.stripV, no]
+  have left := digit (List.replicate k ['x']) ['-', 'd', 'e', 'v']
+  have right := digit (List.replicate (4 - cs.length) ['9', '9', '9', '9', '9', '9', '9'])
+    ['-', 'd', 'e', 'v']
+  rw [Composer.compareVersions, plain _ left, plain _ right, Composer.rawCompare,
+    branch_digit ((plain _ left).symm ▸ left), branch_digit ((plain _ right).symm ▸ right)]
+  dsimp only
+  have key := key_release_dev padded
+  rw [composerRelease, numbers] at key
+  rw [key, Composer.versionKey, branch_series_key h one four, Option.getD_some]
+  exact total_key.refl _
+
+theorem composerNamedBranchOrder : Deps.Spec.composerNamedBranchOrder := by
+  constructor
+  · intro v w hv hw
+    refine compare_named ?_ (branch_digit hw)
+    simp [Composer.branchName, hv]
+  · intro x y
+    have dev : ∀ t : Str, Composer.stripV (['d', 'e', 'v', '-'] ++ t) =
+        ['d', 'e', 'v', '-'] ++ t := fun t => rfl
+    have name : ∀ t : Str, Composer.branchName (['d', 'e', 'v', '-'] ++ t) = some t := fun t => rfl
+    rw [Composer.compareVersions, dev, dev, Composer.rawCompare, name, name]
 
 theorem composerDenotation : Deps.Spec.composerDenotation := by
   intro and_ v groups hand hv hne hgroups _
@@ -4691,15 +5366,11 @@ theorem composerMatcher : Deps.Spec.composerMatcher := by
     rfl
 
 theorem composerExclusion : Deps.Spec.composerExclusion := by
-  constructor
-  · intro r v _ hp h
-    have hp' : '|' ∉ trim r := fun hm => hp (mem_trim hm)
-    simp only [Composer.explicitlyExcluded, orGapBranches_no_pipe hp', Option.any_none,
-      Bool.or_false, Bool.and_eq_true, walk_trim] at h
-    exact walk_exclude v hp h.2
-  · exact ⟨['!', '=', '1', '.', '5', '.', '0', ' ', '|', '|', ' ',
-      '>', '=', '1', '.', '0', '.', '0'],
-      ['1', '.', '5', '.', '0'], by unfold ComposerAccepted; decide⟩
+  intro r v _ h
+  simp only [Composer.explicitlyExcluded, Bool.and_eq_true, Bool.not_eq_eq_eq_not,
+    Bool.not_true] at h
+  have same : Composer.satisfies v (trim r) = Composer.satisfies v r := walk_trim ..
+  exact same ▸ h.1.2
 
 theorem composerExclusionWhen : Deps.Spec.composerExclusionWhen := by
   have some_eval : ∀ (v : Str) (l : List Str), (∀ c ∈ l, Word c) →
@@ -4738,8 +5409,12 @@ theorem composerExclusionWhen : Deps.Spec.composerExclusionWhen := by
       exact this hdev
     simp only [Composer.explicitlyExcluded, trim_framed framed, compiled, Bool.true_and, walked,
       orGapBranches_no_pipe (fun hm => join_no_pipe hand g.2 _ hm rfl), Option.any_none,
-      Bool.or_false]
-    exact some_eval v group g.2
+      Bool.or_false, Bool.and_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true]
+    refine (and_iff_right_of_imp fun h => ?_).trans (some_eval v group g.2)
+    have banned := h
+    rw [← walked] at banned
+    have out := walk_exclude v (fun hm => join_no_pipe hand g.2 _ hm rfl) banned
+    exact out
   · intro v branches hv hne hcl
     dsimp only
     intro hb hdev
@@ -4777,24 +5452,29 @@ theorem composerExclusionWhen : Deps.Spec.composerExclusionWhen := by
       rw [trim_framed framed] at this
       exact this hdev
     simp only [Composer.explicitlyExcluded, trim_framed framed, compiled, Bool.true_and,
-      Bool.or_eq_true, walked, some_eval v branches words]
-    refine or_congr Iff.rfl ?_
-    match branches, hne, hcl, words, admitted with
-    | [c], _, hcl, words, _ =>
+      Bool.and_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true, Bool.or_eq_true, walked,
+      some_eval v branches words, admitted]
+    refine and_congr_right fun _ => or_congr Iff.rfl ?_
+    match branches, hne, hcl, words with
+    | [c], _, hcl, words =>
       have w := words c (List.mem_singleton_self _)
       rw [union_one, orGapBranches_no_pipe fun hm => (word_chars w _ hm).2.2.2.1 rfl]
-      refine iff_of_false (by simp) fun ⟨_, ⟨x, hx, p⟩, ⟨y, hy, q⟩⟩ => ?_
+      refine iff_of_false (by simp) fun ⟨⟨x, hx, p⟩, ⟨y, hy, q⟩⟩ => ?_
       rw [List.mem_singleton] at hx hy
       subst hx hy
       exact not_past_short v _ p q
-    | a :: b :: r, _, hcl, words, admitted =>
+    | a :: b :: r, _, hcl, words =>
       rw [orGapBranches_branches words, Option.any_some, Composer.orGapExcludes]
-      simp only [Bool.and_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true, admitted,
-        any_filterMap_iff]
+      simp only [Bool.and_eq_true, any_filterMap_iff, Option.isNone_iff_eq_none]
       have gap := fun c hc => comparator_gap v (words c hc) (hcl c hc).2
-      refine and_congr Iff.rfl (and_congr ?_ ?_)
-      · exact exists_congr fun c => and_congr_right fun hc => by simpa using (gap c hc).1
-      · exact exists_congr fun c => and_congr_right fun hc => by simpa using (gap c hc).2
+      constructor
+      · rintro ⟨⟨named, c, hc, x, hx, above⟩, d, hd, y, hy, below⟩
+        exact ⟨⟨c, hc, (gap c hc).1.mp ⟨named, x, hx, above⟩⟩,
+          ⟨d, hd, (gap d hd).2.mp ⟨named, y, hy, below⟩⟩⟩
+      · rintro ⟨⟨c, hc, past⟩, d, hd, short⟩
+        obtain ⟨named, x, hx, above⟩ := (gap c hc).1.mpr past
+        obtain ⟨-, y, hy, below⟩ := (gap d hd).2.mpr short
+        exact ⟨⟨named, c, hc, x, hx, above⟩, d, hd, y, hy, below⟩
 
 theorem composerDocumentedForms : Deps.Spec.composerDocumentedForms :=
   ⟨documented_strict, documented_stable, documented_caret, documented_tilde_minor,

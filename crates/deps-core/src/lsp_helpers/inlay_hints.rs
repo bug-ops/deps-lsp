@@ -11,10 +11,11 @@ use super::diagnostics::{MAX_VERSION_DIAGNOSTIC_CHARS, flagged_detail, in_use_ve
 use super::exemption::ExemptionCheck;
 use super::formatter::pinned_ahead_of_latest;
 use super::{
-    CooldownBlocker, CooldownDisposition, DependencyFormatter, DependencyGate, EcosystemFormatter,
-    HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding, PackageSuppression,
-    RequirementStatus, SiblingMatchNote, VersionData, cooldown_disposition, in_use_version,
-    judge_held_latest, latest_verdict, resolve_scan_outcome, sanitize_and_truncate_for_diagnostic,
+    CooldownBlocker, CooldownDisposition, DeclarationView, DependencyFormatter, DependencyGate,
+    EcosystemFormatter, HeldOutcome, LatestVerdict, LookupMiss, NewerVersionFinding,
+    PackageSuppression, RequirementStatus, SiblingMatchNote, VersionData, cooldown_disposition,
+    in_use_version, judge_held_latest, latest_verdict, resolve_scan_outcome,
+    sanitize_and_truncate_for_diagnostic,
 };
 
 /// Sanitizes and caps a version-shaped string (`latest` or `resolved_version`) for
@@ -153,16 +154,18 @@ where
     // Issue #1517: shared per-occurrence OSV lookup keys, mirroring every other renderer's
     // identical pattern — needed so `latest_verdict` can tell one duplicated-name occurrence's
     // latest-check result apart from another's.
+    let vuln_keys = super::hover::vuln_keys_for(parse_result, &versions, formatter);
+    let suppression = versions
+        .suppression
+        .map_or_default(|set| set.resolve(formatter));
     let ctx = HintContext {
         versions,
         freshness,
         loading_state,
         config,
         formatter,
-        vuln_keys: super::hover::vuln_keys_for(parse_result, &versions, formatter),
-        suppression: versions
-            .suppression
-            .map_or_default(|set| set.resolve(formatter)),
+        vuln_keys: vuln_keys.as_ref(),
+        suppression: &suppression,
         // ASSUMPTION: no caller supplies the clock to this entry point, so exemption expiry is
         // evaluated at request time; one instant is shared by every hint of the call.
         exemptions: ExemptionCheck::new(versions.advisory_exemptions, PublishTime::now()),
@@ -179,8 +182,8 @@ struct HintContext<'a, F> {
     loading_state: crate::LoadingState,
     config: &'a EcosystemConfig,
     formatter: &'a F,
-    vuln_keys: Option<crate::osv::VulnKeys>,
-    suppression: super::ResolvedSuppression,
+    vuln_keys: Option<&'a crate::osv::VulnKeys>,
+    suppression: &'a super::ResolvedSuppression,
     exemptions: Option<ExemptionCheck<'a>>,
 }
 
@@ -195,7 +198,7 @@ impl<F: DependencyFormatter> HintContext<'_, F> {
         let verdict = latest_verdict(
             self.versions.latest_status,
             dep,
-            self.vuln_keys.as_ref(),
+            self.vuln_keys,
             key,
             latest,
             self.formatter,
@@ -239,7 +242,7 @@ impl<F: DependencyFormatter> HintContext<'_, F> {
         let Some(ScanOutcome::Vulnerable(dv)) = self
             .versions
             .vulnerabilities
-            .and_then(|m| resolve_scan_outcome(m, dep, self.vuln_keys.as_ref(), key))
+            .and_then(|m| resolve_scan_outcome(m, dep, self.vuln_keys, key))
         else {
             return Vec::new();
         };
@@ -287,7 +290,7 @@ fn in_use_advisory_state<F: DependencyFormatter>(
         return InUseAdvisoryState::Clean;
     };
     let Some(ScanOutcome::Vulnerable(dv)) =
-        resolve_scan_outcome(vulnerabilities, dep, ctx.vuln_keys.as_ref(), key)
+        resolve_scan_outcome(vulnerabilities, dep, ctx.vuln_keys, key)
     else {
         return InUseAdvisoryState::Clean;
     };
@@ -322,6 +325,17 @@ fn inlay_hint_for<F: DependencyFormatter>(
         return None;
     }
     let key = PackageKey::new(dep.name(), ctx.formatter);
+    let declared = DeclarationView::of(
+        &ctx.versions,
+        &key,
+        dep.version_requirement(),
+        ctx.formatter,
+    );
+    // Every read below sees the entry as this declaration does.
+    let ctx = &HintContext {
+        versions: declared.apply(ctx.versions),
+        ..*ctx
+    };
     let suppression = ctx.suppression.for_package(key.normalized());
     let advisory_state = in_use_advisory_state(dep, &key, ctx);
     // A flagged latest is not a suppressible kind (#1526): suppression only drops the plain
@@ -616,7 +630,7 @@ fn held_hint<F: DependencyFormatter>(
         key,
         versions,
         ctx.formatter,
-        ctx.vuln_keys.as_ref(),
+        ctx.vuln_keys,
         cached,
         newest,
     ) {

@@ -1376,7 +1376,12 @@ fn to_finding(
     if classify(diagnostic.kind()) == Category::Outdated
         && let Some(dep) = dep
         && deps_core::lsp_helpers::cached_package_versions(cached_versions, dep, formatter)
-            .is_some_and(|v| v.gossip_excluded_version.is_some())
+            .is_some_and(|versions| {
+                versions
+                    .for_declaration(dep.version_requirement(), formatter)
+                    .gossip_excluded_version
+                    .is_some()
+            })
     {
         message.push_str(
             " (a newer version was excluded from this pick by an active GOSSIP cooldown finding)",
@@ -1936,6 +1941,38 @@ mod tests {
         );
         assert_eq!(finding.category(), Category::Outdated);
         assert!(!finding.message.contains("GOSSIP"));
+    }
+
+    /// #2721: a version GOSSIP excluded belongs to one build, so only a declaration of that
+    /// build is told about it.
+    #[cfg(feature = "maven")]
+    #[test]
+    fn test_to_finding_attributes_gossip_only_to_the_excluded_build() {
+        let cached_versions = HashMap::from([(
+            NormalizedName::for_test("com.google.guava:guava"),
+            deps_core::lsp_helpers::PackageVersions::new(
+                "33.8.0-jre".into(),
+                ["33.8.0-jre", "33.8.0-android"]
+                    .map(deps_core::ConcreteVersion::new)
+                    .into(),
+            )
+            .with_gossip_excluded_version(deps_core::ConcreteVersion::new("33.9.0-jre")),
+        )]);
+        for (declared, attributed) in [("31.1-jre", true), ("31.1-android", false)] {
+            let parse_result =
+                dep_index_with_named_dependency_and_requirement("com.google.guava:guava", declared);
+            let finding = to_finding(
+                EcosystemId::Maven,
+                Path::new("pom.xml"),
+                &DependencyIndex::build(parse_result.as_ref()),
+                &deps_engine::setup::MavenFormatter,
+                diagnostic_with(DiagnosticKind::Outdated, "Newer version available"),
+                &HashMap::new(),
+                &VulnKeys::default(),
+                &cached_versions,
+            );
+            assert_eq!(finding.message.contains("GOSSIP"), attributed, "{declared}");
+        }
     }
 
     #[test]

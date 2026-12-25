@@ -3404,6 +3404,14 @@ where
                             signature.push_str(" +");
                             signature.push_str(alternative.as_str());
                         }
+                        // Builds sharing a resolved version have separate "latest" checks (#2721).
+                        if let Some(build) = dep
+                            .version_requirement()
+                            .and_then(|declared| formatter.build_variant(declared.as_str()))
+                        {
+                            signature.push_str(" build:");
+                            signature.push_str(&build.to_string());
+                        }
                         match v.alternative_coverage() {
                             AlternativeCoverage::Complete => {}
                             AlternativeCoverage::Truncated => signature.push_str(" alt-truncated"),

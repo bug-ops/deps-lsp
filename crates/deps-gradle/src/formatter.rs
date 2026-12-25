@@ -10,7 +10,7 @@ use deps_core::lsp_helpers::{
     requirement_contains_template_placeholder,
 };
 use deps_core::{
-    ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
+    BuildVariant, ConcreteVersion, EcosystemId, InvalidPackageName, PackageName, VersionReq,
     is_safe_maven_coordinate_segment,
 };
 
@@ -316,6 +316,11 @@ impl PackageRendering for GradleFormatter {
 }
 
 impl RequirementResolution for GradleFormatter {
+    /// Gradle resolves Maven artifacts, so it names their builds as Maven does.
+    fn build_variant(&self, text: &str) -> Option<BuildVariant> {
+        deps_maven::MavenFormatter.build_variant(text)
+    }
+
     /// As Maven, with reversed brackets and exactly the status markers `latest.integration`,
     /// `latest.milestone` and `latest.release`; in the `{strictly}!!{prefer}` shorthand each
     /// written part is judged on its own.

@@ -18,14 +18,14 @@ use super::prerelease::PrereleasePolicy;
 #[cfg(test)]
 use super::prerelease::opt_in_comparator_versions;
 use super::{
-    BoundedVersionReq, CooldownDisposition, DEPRECATED_DIAGNOSTIC_CODE, DependencyFormatter,
-    EcosystemFormatter, FetchContext, FixTargetAge, InteractiveFetch, InteractiveFetchRequest,
-    LatestVerdict, LineOffsetTable, NoLiveList, NormalizeName, ProbeReport, ProbeTarget,
-    ProbeTargets, RecognisedRequirement, UNSATISFIABLE_DIAGNOSTIC_CODE, VersionData,
-    await_interactive_versions, candidate_verdict, cooldown_disposition, fix_target_age,
-    freshness_blocker, is_safe_version_string, latest_verdict, literal_span_matches,
-    requirement_is_unsatisfiable, resolve_latest_status, resolve_scan_outcome, single_file_edit,
-    slice_for_range, strip_whitespace, warn_rejected_value,
+    BoundedVersionReq, CooldownDisposition, DEPRECATED_DIAGNOSTIC_CODE, DeclarationView,
+    DependencyFormatter, EcosystemFormatter, FetchContext, FixTargetAge, InteractiveFetch,
+    InteractiveFetchRequest, LatestVerdict, LineOffsetTable, NoLiveList, NormalizeName,
+    ProbeReport, ProbeTarget, ProbeTargets, RecognisedRequirement, UNSATISFIABLE_DIAGNOSTIC_CODE,
+    VersionData, await_interactive_versions, candidate_verdict, cooldown_disposition,
+    fix_target_age, freshness_blocker, is_safe_version_string, latest_verdict,
+    literal_span_matches, requirement_is_unsatisfiable, resolve_latest_status,
+    resolve_scan_outcome, single_file_edit, slice_for_range, strip_whitespace, warn_rejected_value,
 };
 
 /// How long a code action request waits for the versions it offers to be checked.
@@ -516,6 +516,9 @@ where
         formatter,
     )
     .filter(|f| !fetched.rules_out(&f.version_native));
+    let key = PackageKey::new(dep.name(), formatter);
+    let declared = DeclarationView::of(&versions, &key, dep.version_requirement(), formatter);
+    let versions = declared.apply(versions);
     let unsatisfiable_fix = build_unsatisfiable_fix_action(
         dep,
         uri,
@@ -741,6 +744,10 @@ where
         version_req.as_str(),
         formatter,
     );
+    // Only the fix above keeps the package-wide entry: it picks the declared build itself.
+    let key = PackageKey::new(dep.name(), formatter);
+    let declared = DeclarationView::of(&versions, &key, dep.version_requirement(), formatter);
+    let versions = declared.apply(versions);
     let unsat_fix = build_unsatisfiable_fix_action(
         dep,
         uri,
