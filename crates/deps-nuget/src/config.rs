@@ -6,11 +6,15 @@
 //! A repository's `NuGet.Config` is attacker-controlled the moment a hostile repository is
 //! cloned and opened — this LSP parses on file open, before any build ever runs.
 //!
-//! - **No credential is ever parsed.** `<packageSourceCredentials>` is walked for *child
-//!   element names only* (each names a source key) into a set — no `Username`/
-//!   `ClearTextPassword`/`Password` value is ever deserialized into a field, so no code path
-//!   in this module can hold a credential (NFR-001 is then structurally provable). A source
-//!   named there becomes [`NuGetFeedUrlError::HasCredentials`] and is dropped, fail-closed.
+//! - **Only user-profile credentials are ever used; this module does hold secrets.** The raw
+//!   parse is tier-blind: `Username`/`ClearTextPassword` under `<packageSourceCredentials>` are
+//!   read from every file, including a repository's, into redacted fields of the memoized
+//!   parse result (still unexpanded; a DPAPI `<Password>` is only noted as present). The tier
+//!   gate is what protects them: of a repository file only the element names affect resolution, and
+//!   a source named there becomes [`NuGetFeedUrlError::HasCredentials`] and is dropped,
+//!   fail-closed. A user-profile credential becomes a [`NuGetAuth`], with `%ENV_VAR%` expanded,
+//!   only for a source whose URL equals the one the user-profile file declares under that key
+//!   (see [`resolve_with_context`], "Credential binding").
 //! - **Trust is a function of the URL alone** (spec 084, shared with Go, npm and Swift). A source
 //!   URL equal to one the user-profile `NuGet.Config` declares (and has neither removed nor
 //!   disabled) is [`RegistryTrust::Trusted`] whichever tier declared it in this workspace: it

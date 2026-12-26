@@ -533,6 +533,23 @@ pub trait Registry: Send + Sync + RegistryAny {
         self.prepare_selection(versions)
     }
 
+    /// The build `version` names where one release ships as several, such as the `-android`
+    /// build of Guava.
+    ///
+    /// Callers that bound a search by the version in use keep one bound per build, so that one
+    /// build's pin does not cut off another's releases. `version` is a listed version or an
+    /// `in_use` entry as in [`prepare_selection_for`](Self::prepare_selection_for), so an
+    /// implementor must accept text it cannot read as a version.
+    ///
+    /// Implementors overriding this should override
+    /// [`prepare_selection_for`](Self::prepare_selection_for) too: the selection for the
+    /// `in_use` entries of one build must be able to reach that build's releases.
+    ///
+    /// Default: `None`, a release is one build.
+    fn build_variant(&self, _version: &ConcreteVersion) -> Option<crate::BuildVariant> {
+        None
+    }
+
     /// Whether `used`, a version the project has, names the release listed as `listed`.
     ///
     /// Callers that look an in-use version up in [`get_versions`](Self::get_versions) results

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: `SemverMatcher`, `Pep440Matcher`, `VersionRequirementMatcher`, `normalize_and_parse_version` and `extract_pypi_min_version` are removed (#2701) (#2739)
 - **deps-core, deps-cli**: `cooldown_fallback_view` takes `&dyn ParsedManifest` and returns `FallbackView`, and the type of `ManifestAnalysis::cooldown_fallback_view` changes with it (#2721) (#2731)
 - **deps-dart**: a caret combined with another clause (`^1.0.0 <2.0.0`) is now unrecognised and unresolved, as pub rejects it (#2718) (#2731)
 - **deps-core**: `CoverageGap` gains `InvalidAdvisoryRecord`, and `CoverageGap::ALL` has seven elements (#2658) (#2723)
@@ -50,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: a weekly workflow regenerates the list of Go module spellings missing from the OSV index (#2629, #2661)
 
 ### Changed
+- **tests**: two library-docs timing tests in deps-core check growth instead of wall-clock limits (#2691) (#2739)
+- **docs**: the NuGet config security model and the version-order spec match the code (#2690, #2706) (#2739)
 - **deps-core**: an `XDG_CONFIG_HOME` or `APPDATA` path inside the repository is no longer treated as operator configuration (#2641, #2682)
 - **deps-cargo, deps-lsp**: an unsaved (`untitled:`) `Cargo.toml` is now analyzed, matching `package.json` (#2578)
 - **deps-cli**: `update --security-only` exits 2 and writes nothing when an OSV query fails, and names other unchecked dependencies on stderr (#2564, #2591)
@@ -64,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
+- **deps-core**: with the default matcher, a space after `^`, `~` or `=` no longer makes a single-clause requirement admit nothing (#2726) (#2739)
+- **all ecosystems**: clauses written without whitespace opt in to pre-releases like spaced ones (#2727) (#2739)
+- **deps-composer**: `v*`, `*.*`, `x.x` and `x.*` no longer admit named branches (#2725) (#2739)
+- **deps-engine, deps-maven**: release-cooldown fallback candidates are computed per build flavour (#2729) (#2739)
+- **deps-core**: OSV advisory ids are listed in a stable order (#2730) (#2739)
+- **deps-core**: the advisory record cap no longer cuts `MAL-` advisories (#2730) (#2739)
+- **CI**: scheduled failures of `changes` or `fuzz-tool` file a tracking issue, and the report jobs share one script (#2728, #2703) (#2739)
 - **deps-composer**: verdicts follow composer/semver for branch names, numeric branches, huge components, build metadata, `@stability` flags and `||` exclusions (#2710, #2714, #2715, #2716, #2705) (#2731)
 - **deps-dart**: constraint clauses written without whitespace are split (#2717) (#2731)
 - **deps-dart**: a pre-release upper bound beside an exclusive bound of the same release admits its pre-releases (#2720) (#2731)

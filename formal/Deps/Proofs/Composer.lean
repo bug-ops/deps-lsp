@@ -410,8 +410,16 @@ theorem trim_word {w : Str} (h : Word w) : trim w = w :=
 /-- Whether every dot segment is a wildcard. -/
 def wild (s : Str) : Bool := (splitOnP (· == '.') s).all Heuristic.isWildcard
 
+theorem wild_of_isWildcard {s : Str} (h : Heuristic.isWildcard s = true) : wild s = true := by
+  simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq] at h
+  rcases h with (rfl | rfl) | rfl <;> decide
+
+/-- A word that matches everything: a bare `*`, `x` or `X`, with or without a flag. -/
+def matchAll (w : Str) : Bool := stripV w == w && Heuristic.isWildcard (stem w)
+
 theorem composerStem_eq (w : Str) : composerStem w =
-    if (splitComparator (stripV w)).isSome then stripV w else stem w := by
+    if (splitComparator (stripV w)).isSome then stripV w
+    else if stripV w ≠ w ∧ wild (stem w) = true then 'v' :: stem w else stem w := by
   unfold composerStem stem unflag
   split
   iterate 4
@@ -468,7 +476,8 @@ theorem word_comparator {w : Str} (h : Word w) (hc : (splitComparator (stripV w)
     simp [Heuristic.isWildcard, ne.2.1, ne.2.2.1, ne.2.2.2]
 
 theorem stripAffixes_word {w : Str} (h : Word w) :
-    stripAffixes w = if wild (stem w) then none else some (composerStem w) := by
+    stripAffixes w = if matchAll w then none
+      else if wild (stem w) then some anyNumericVersion else some (composerStem w) := by
   have hne : (stripV w).isEmpty = false := by
     simp [word_ne_nil (stripV_word h)]
   have hstem : trim (stripFlag (stripV w)).1 = stem w :=
@@ -479,29 +488,43 @@ theorem stripAffixes_word {w : Str} (h : Word w) :
   rw [composerStem_eq]
   cases hc : (splitComparator (stripV w)).isSome with
   | true =>
-    simp only [ite_true]
-    rw [word_comparator h hc]
-    rfl
-  | false => rfl
+    have nw := word_comparator h hc
+    have nm : matchAll w = false := by
+      rw [matchAll, Bool.and_eq_false_iff]
+      refine Or.inr (Bool.eq_false_iff.mpr fun hw => ?_)
+      rw [wild_of_isWildcard hw] at nw
+      cases nw
+    simp only [ite_true, nm, nw, Bool.false_eq_true, ite_false]
+  | false =>
+    simp only [Bool.false_eq_true, ite_false]
+    show (if matchAll w then none
+      else if wild (stem w) then some anyNumericVersion else some (stem w)) = _
+    cases hw : wild (stem w) <;> simp
 
 theorem stem_no_space {w : Str} (h : Word w) : ∀ c ∈ composerStem w, isSpace c = false := by
   intro c hc
   rw [composerStem_eq] at hc
   split at hc
   · exact not_space_plain (word_chars (stripV_word h) c hc)
+  split at hc
+  · rcases List.mem_cons.mp hc with rfl | hc
+    · decide
+    exact not_space_plain (stem_chars h c hc)
   · exact not_space_plain (stem_chars h c hc)
 
 theorem stem_nonempty {w : Str} (h : Word w) : composerStem w ≠ [] := by
   rw [composerStem_eq]
   split
   · exact word_ne_nil (stripV_word h)
+  split
+  · simp
   · exact stem_ne_nil h
 
-theorem wild_composerStem {w : Str} (h : Word w) : wild (composerStem w) = wild (stem w) := by
+theorem wild_composerStem {w : Str} (h : Word w) (hw : wild (stem w) = false) :
+    wild (composerStem w) = false := by
   rw [composerStem_eq]
   split
   · next hc =>
-    rw [word_comparator h hc]
     obtain ⟨op, pre, core, flag, rfl, ho, hp, hcore, hf⟩ := h
     rw [stripV_parts ho hp hcore] at hc ⊢
     cases op with
@@ -526,7 +549,22 @@ theorem wild_composerStem {w : Str} (h : Word w) : wild (composerStem w) = wild 
         (splitOnP_ne_nil (· == '.') (os ++ (if o :: os = [] then [] else pre) ++ core ++ flag))
       rw [wild, splitOnP_cons_other (p := (· == '.')) (beq_false_of_ne ne.1) e]
       simp [Heuristic.isWildcard, ne.2.1, ne.2.2.1, ne.2.2.2]
-  · rfl
+  · rw [ite_eq_right (show ¬(stripV w ≠ w ∧ wild (stem w) = true) by simp [hw])]
+    exact hw
+
+/-- A clause with more than wildcards has no `v` left. -/
+theorem stripV_composerStem {w : Str} (h : Word w) (hw : wild (stem w) = false) :
+    stripV (composerStem w) = composerStem w := by
+  rw [composerStem_eq]
+  split
+  · exact stripV_stripV h
+  rw [ite_eq_right (show ¬(stripV w ≠ w ∧ wild (stem w) = true) by simp [hw])]
+  obtain ⟨op, pre, core, flag, rfl, ho, hp, hc, hf⟩ := h
+  rw [stem_parts ho hp hc hf]
+  have := stripV_parts (rest := []) ho (pre_if (op := op) hp) hc
+  rw [List.append_nil] at this
+  rw [this]
+  cases op <;> simp
 
 /-! ## A clause is a word -/
 
@@ -1024,8 +1062,13 @@ theorem stripAffixes_joined {s t : Str} (hs : Framed s) (ht : Framed t) (hv : st
   have h₂ : (stripFlag (stripV s)).1 = t := hu
   have h₃ : t.isEmpty = false := by simp [ne]
   have h₄ : (splitOnP (· == '.') t).all Heuristic.isWildcard = false := wild_false_of_sep hc hsep
+  have h₅ : Heuristic.isWildcard t = false :=
+    Bool.eq_false_iff.mpr fun hw => by
+      have := wild_of_isWildcard hw
+      rw [wild, h₄] at this
+      cases this
   simp only [stripAffixes, trim_framed hs, h₁, Bool.false_eq_true, ite_false, h₂, trim_framed ht,
-    h₃, h₄, Bool.or_self]
+    h₃, h₄, h₅, Bool.and_false, Bool.or_self]
   split <;> rfl
 
 /-- The words of a requirement, as `strip_branch_affixes` leaves them. -/
@@ -2289,7 +2332,7 @@ theorem admit_comparator (v : Str) {s a : Str} {op : Op} (h : splitComparator s 
   · rw [parse_operand h sp]
 
 theorem admit_iff (v s : Str) (hs : ∀ c ∈ s, isSpace c = false) (ne : s ≠ [])
-    (hw : wild s = false) :
+    (hw : wild s = false) (hv : wild (stripV s) = false) :
     admitClause (stripV v) s = true ↔ ComposerInClause v s := by
   have part : ∀ (a : Str), (∀ c ∈ a, c ∈ s) → ∀ c ∈ a, isSpace c = false :=
     fun a ha c hc => hs c (ha c hc)
@@ -2325,13 +2368,16 @@ theorem admit_iff (v s : Str) (hs : ∀ c ∈ s, isSpace c = false) (ne : s ≠ 
     · exact absurd rfl (h₉ _)
     · exact absurd rfl (h₁₀ _)
     · rfl
-  have no : ¬(s = [] ∨ (composerSegments s).all Heuristic.isWildcard = true) := by
+  have single : ¬(s = [] ∨ Heuristic.isWildcard s = true) := by
     rintro (h | h)
     · exact ne h
-    · rw [composerSegments] at h
-      rw [wild, h] at hw
+    · rw [wild_of_isWildcard h] at hw
       cases hw
-  rw [ite_eq_right no, ← plain_iff v s hw]
+  have segments : ¬(composerSegments (stripV s)).all Heuristic.isWildcard = true := fun h => by
+    rw [composerSegments] at h
+    rw [wild, h] at hv
+    cases hv
+  rw [ite_eq_right single, ite_eq_right segments, ← plain_iff v s hw]
   unfold admitClause
   split
   · exact absurd rfl (h₁ _)
@@ -2339,40 +2385,118 @@ theorem admit_iff (v s : Str) (hs : ∀ c ∈ s, isSpace c = false) (ne : s ≠ 
   · rw [none_]
     exact Iff.rfl
 
-/-- A wildcard clause starts with a wildcard, so no operator reads it. -/
-theorem in_clause_wild (v s : Str) (hw : wild s = true) : ComposerInClause v s := by
-  have head : ∃ c cs, s = c :: cs ∧ (c = 'x' ∨ c = 'X' ∨ c = '*') := by
-    cases s with
-    | nil => exact absurd hw (by decide)
-    | cons c cs =>
-      refine ⟨c, cs, rfl, ?_⟩
-      cases hc : c == '.' with
-      | true =>
-        rw [wild, splitOnP_cons_sep (p := (· == '.')) hc] at hw
-        simp [Heuristic.isWildcard] at hw
-      | false =>
-        obtain ⟨piece, rest, e⟩ := List.exists_cons_of_ne_nil (splitOnP_ne_nil (· == '.') cs)
-        rw [wild, splitOnP_cons_other (p := (· == '.')) hc e, List.all_cons,
-          Bool.and_eq_true] at hw
-        have := hw.1
-        simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq, List.cons.injEq] at this
-        rcases this with (⟨rfl, -⟩ | ⟨rfl, -⟩) | ⟨rfl, -⟩
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inr (Or.inr rfl)
-  obtain ⟨c, cs, rfl, hc⟩ := head
-  have all : (composerSegments (c :: cs)).all Heuristic.isWildcard = true := hw
-  rcases hc with rfl | rfl | rfl <;> simp [ComposerInClause, all]
+theorem wild_head {s : Str} (hw : wild s = true) :
+    ∃ c cs, s = c :: cs ∧ (c = 'x' ∨ c = 'X' ∨ c = '*') := by
+  cases s with
+  | nil => exact absurd hw (by decide)
+  | cons c cs =>
+    refine ⟨c, cs, rfl, ?_⟩
+    cases hc : c == '.' with
+    | true =>
+      rw [wild, splitOnP_cons_sep (p := (· == '.')) hc] at hw
+      simp [Heuristic.isWildcard] at hw
+    | false =>
+      obtain ⟨piece, rest, e⟩ := List.exists_cons_of_ne_nil (splitOnP_ne_nil (· == '.') cs)
+      rw [wild, splitOnP_cons_other (p := (· == '.')) hc e, List.all_cons, Bool.and_eq_true] at hw
+      have := hw.1
+      simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq, List.cons.injEq] at this
+      rcases this with (⟨rfl, -⟩ | ⟨rfl, -⟩) | ⟨rfl, -⟩
+      · exact Or.inl rfl
+      · exact Or.inr (Or.inl rfl)
+      · exact Or.inr (Or.inr rfl)
+
+/-- A clause of wildcards alone starts with its `v` or a wildcard, so no operator reads it. -/
+theorem stem_head_wild {w : Str} (h : Word w) (hw : wild (stem w) = true) :
+    ∃ c cs, composerStem w = c :: cs ∧ (c = 'v' ∨ c = 'x' ∨ c = 'X' ∨ c = '*') := by
+  have nc : (splitComparator (stripV w)).isSome = false :=
+    Bool.eq_false_iff.mpr fun hc => by
+      rw [word_comparator h hc] at hw
+      cases hw
+  rw [composerStem_eq, nc]
+  simp only [Bool.false_eq_true, ite_false]
+  split
+  · exact ⟨'v', _, rfl, Or.inl rfl⟩
+  · obtain ⟨c, cs, hs, hc⟩ := wild_head hw
+    exact ⟨c, cs, hs, Or.inr hc⟩
+
+/-- `*`, `x` and `X` admit every version; any other clause of wildcards alone admits what
+`>=0.0.0.0-dev` does. -/
+theorem eval_wild (v : Str) {w : Str} (h : Word w) (hw : wild (stem w) = true) :
+    evalWord admitLeaf (stripV v) w = true ↔ ComposerInClause v (composerStem w) := by
+  have nc : (splitComparator (stripV w)).isSome = false :=
+    Bool.eq_false_iff.mpr fun hc => by
+      rw [word_comparator h hc] at hw
+      cases hw
+  obtain ⟨c, cs, hs, hc⟩ := stem_head_wild h hw
+  have shape : ComposerInClause v (composerStem w) ↔
+      if composerStem w = [] ∨ Heuristic.isWildcard (composerStem w) = true then True
+      else if (composerSegments (stripV (composerStem w))).all Heuristic.isWildcard = true then
+        ComposerOrdered (composerBoundRel v ['0', '.', '0', '.', '0', '.', '0']) (· ≠ .lt)
+      else ComposerInPlain v (composerStem w) := by
+    rw [hs]
+    rcases hc with rfl | rfl | rfl | rfl <;> exact Iff.rfl
+  have segments : (composerSegments (stripV (composerStem w))).all Heuristic.isWildcard = true := by
+    rw [composerStem_eq, nc]
+    simp only [Bool.false_eq_true, ite_false]
+    split
+    · exact hw
+    · obtain ⟨d, ds, e, hd⟩ := wild_head hw
+      have : stripV (stem w) = stem w := by
+        rw [e]
+        exact stripV_cons_other (by rcases hd with rfl | rfl | rfl <;> decide)
+      rw [this]
+      exact hw
+  have whole : (composerStem w = [] ∨ Heuristic.isWildcard (composerStem w) = true) ↔
+      matchAll w = true := by
+    rw [composerStem_eq, nc, matchAll]
+    simp only [Bool.false_eq_true, ite_false, Bool.and_eq_true, beq_iff_eq]
+    split
+    · next hv =>
+      refine iff_of_false ?_ fun hm => hv.1 hm.1
+      rintro (he | he)
+      · cases he
+      · simp [Heuristic.isWildcard] at he
+    · next hv =>
+      have same : stripV w = w := Classical.not_not.mp fun ne => hv ⟨ne, hw⟩
+      simp [same, stem_ne_nil h]
+  rw [shape]
+  unfold evalWord
+  rw [stripAffixes_word h]
+  cases hm : matchAll w with
+  | true =>
+    rw [ite_eq_left (whole.mpr hm)]
+    simp [admitLeaf]
+  | false =>
+    have partly : ¬(composerStem w = [] ∨ Heuristic.isWildcard (composerStem w) = true) :=
+      fun x => by
+        have := whole.mp x
+        rw [hm] at this
+        cases this
+    rw [ite_eq_right partly, ite_eq_left segments]
+    simp only [hw, Bool.false_eq_true, ite_false, ite_true]
+    show admitClause (stripV v) anyNumericVersion = true ↔ _
+    rw [admit_iff v anyNumericVersion (by decide) (by decide) (by decide) (by decide)]
+    have bound : composerQualifiedBound composerDevBound
+          ['0', '.', '0', '.', '0', '.', '0', '-', 'd', 'e', 'v'] =
+        composerQualifiedBound composerDevBound ['0', '.', '0', '.', '0', '.', '0'] := by decide
+    show ComposerOrdered (composerBoundRel v _) _ ↔ _
+    unfold composerBoundRel
+    rw [bound]
 
 theorem eval_admit_iff (v : Str) {w : Str} (h : Word w) :
     evalWord admitLeaf (stripV v) w = true ↔ ComposerInClause v (composerStem w) := by
-  unfold evalWord
-  rw [stripAffixes_word h]
   cases hw : wild (stem w) with
-  | true =>
-    simpa [admitLeaf] using in_clause_wild v _ ((wild_composerStem h).trans hw)
+  | true => exact eval_wild v h hw
   | false =>
-    exact admit_iff v _ (stem_no_space h) (stem_nonempty h) ((wild_composerStem h).trans hw)
+    have nm : matchAll w = false := by
+      rw [matchAll, Bool.and_eq_false_iff]
+      refine Or.inr (Bool.eq_false_iff.mpr fun x => ?_)
+      rw [wild_of_isWildcard x] at hw
+      cases hw
+    unfold evalWord
+    rw [stripAffixes_word h, nm, hw]
+    exact admit_iff v _ (stem_no_space h) (stem_nonempty h) (wild_composerStem h hw)
+      (by rw [stripV_composerStem h hw]; exact wild_composerStem h hw)
 
 theorem satisfies_word (v : Str) {w : Str} (h : Word w) :
     satisfies v w = evalWord admitLeaf (stripV v) w :=
@@ -2612,11 +2736,14 @@ theorem mem_dropReferences {s : Str} {b : Bool} {c : Char} (h : c ∈ dropRefere
       · exact List.mem_cons_self ..
       · exact List.mem_cons_of_mem _ (ih h)
 
-theorem mem_stripAffixes {s y : Str} (h : stripAffixes s = some y) : ∀ c ∈ y, c ∈ s := by
+theorem mem_stripAffixes {s y : Str} (h : stripAffixes s = some y) :
+    ∀ c ∈ y, c ∈ s ∨ c ∈ anyNumericVersion := by
   let branch := if (stripV (trim s)).isEmpty then trim s else stripV (trim s)
   have shape : stripAffixes s = if (parseComparator branch).isSome then some branch
       else if (trim (stripFlag branch).1).isEmpty ||
-        (splitOnP (· == '.') (trim (stripFlag branch).1)).all Heuristic.isWildcard then none
+        (branch == trim s && Heuristic.isWildcard (trim (stripFlag branch).1)) then none
+      else if (splitOnP (· == '.') (trim (stripFlag branch).1)).all Heuristic.isWildcard then
+        some anyNumericVersion
       else some (trim (stripFlag branch).1) := rfl
   have whole : ∀ c ∈ branch, c ∈ s := by
     intro c flag
@@ -2628,12 +2755,15 @@ theorem mem_stripAffixes {s y : Str} (h : stripAffixes s = some y) : ∀ c ∈ y
   rw [shape] at h
   split at h
   · rw [← Option.some.inj h]
-    exact whole
+    exact fun c hc => Or.inl (whole c hc)
   split at h
   · cases h
+  split at h
+  · rw [← Option.some.inj h]
+    exact fun c hc => Or.inr hc
   rw [← Option.some.inj h]
   intro c hc
-  apply whole
+  refine Or.inl (whole c ?_)
   obtain ⟨f, -, e⟩ := stripFlag_spec branch
   rw [e]
   exact List.mem_append_left _ (mem_trim hc)
@@ -2642,7 +2772,9 @@ theorem no_pipe_affixes {r y : Str} (h : '|' ∉ r)
     (e : stripAffixes (stripReferences r) = some y) : y.contains '|' = false := by
   rw [Bool.eq_false_iff]
   intro hc
-  exact h (mem_dropReferences (mem_stripAffixes e _ (List.contains_iff_mem.mp hc)))
+  rcases mem_stripAffixes e _ (List.contains_iff_mem.mp hc) with hm | hm
+  · exact h (mem_dropReferences hm)
+  · exact absurd hm (by decide)
 
 theorem no_pipe_references {r : Str} (h : '|' ∉ r) : (stripReferences r).contains '|' = false := by
   rw [Bool.eq_false_iff]
@@ -3372,26 +3504,6 @@ theorem compiles_iff {r : Str} (hb : isBounded r = true) (hu : isUnresolved (tri
 
 /-! ## Exclusion and OR gaps -/
 
-theorem wild_head {s : Str} (hw : wild s = true) :
-    ∃ c cs, s = c :: cs ∧ (c = 'x' ∨ c = 'X' ∨ c = '*') := by
-  cases s with
-  | nil => exact absurd hw (by decide)
-  | cons c cs =>
-    refine ⟨c, cs, rfl, ?_⟩
-    cases hc : c == '.' with
-    | true =>
-      rw [wild, splitOnP_cons_sep (p := (· == '.')) hc] at hw
-      simp [Heuristic.isWildcard] at hw
-    | false =>
-      obtain ⟨piece, rest, e⟩ := List.exists_cons_of_ne_nil (splitOnP_ne_nil (· == '.') cs)
-      rw [wild, splitOnP_cons_other (p := (· == '.')) hc e, List.all_cons, Bool.and_eq_true] at hw
-      have := hw.1
-      simp only [Heuristic.isWildcard, Bool.or_eq_true, beq_iff_eq, List.cons.injEq] at this
-      rcases this with (⟨rfl, -⟩ | ⟨rfl, -⟩) | ⟨rfl, -⟩
-      · exact Or.inl rfl
-      · exact Or.inr (Or.inl rfl)
-      · exact Or.inr (Or.inr rfl)
-
 theorem splitComparator_ne {s a : Str} (h : splitComparator s = some (.ne, a)) :
     s = '!' :: '=' :: a ∨ s = '<' :: '>' :: a := by
   unfold splitComparator at h
@@ -3402,16 +3514,26 @@ theorem splitComparator_ne {s a : Str} (h : splitComparator s = some (.ne, a)) :
 
 theorem eval_exclude_iff (v : Str) {w : Str} (h : Word w) :
     evalWord excludeLeaf (stripV v) w = true ↔ ComposerBans v w := by
+  have nm : wild (stem w) = false → matchAll w = false := fun hw => by
+    rw [matchAll, Bool.and_eq_false_iff]
+    refine Or.inr (Bool.eq_false_iff.mpr fun x => ?_)
+    rw [wild_of_isWildcard x] at hw
+    cases hw
   unfold evalWord ComposerBans
   rw [stripAffixes_word h]
   have sp := stem_no_space h
   cases hw : wild (stem w) with
   | true =>
-    obtain ⟨c, cs, hs, hc⟩ := wild_head ((wild_composerStem h).trans hw)
+    obtain ⟨c, cs, hs, hc⟩ := stem_head_wild h hw
+    have no : excludeClause (stripV v) anyNumericVersion = false := by
+      unfold excludeClause
+      rw [show parseComparator anyNumericVersion =
+        some (.ge, ['0', '.', '0', '.', '0', '.', '0', '-', 'd', 'e', 'v'], none) by decide]
+      rfl
     rw [hs]
-    rcases hc with rfl | rfl | rfl <;> simp [excludeLeaf]
+    cases matchAll w <;> rcases hc with rfl | rfl | rfl | rfl <;> simp [excludeLeaf, no]
   | false =>
-    simp only [Bool.false_eq_true, ite_false]
+    simp only [nm hw, Bool.false_eq_true, ite_false]
     show excludeClause (stripV v) (composerStem w) = true ↔ _
     generalize composerStem w = s at sp
     have bans : ∀ a : Str, (∀ c ∈ a, c ∈ s) → splitComparator s = some (.ne, a) →
@@ -3459,6 +3581,8 @@ theorem comparator_shape {w : Str} (h : Word w) (hc : IsComposerComparator w) :
         by_cases hd : d = '='
         · exact ⟨t, by rw [hd]⟩
         · simp [splitComparator, hd] at some_
+    split at ha
+    · cases ha
     · obtain ⟨op, pre, core, flag, rfl, ho, hp, hcore, hf⟩ := h
       rw [stem_parts ho hp hcore hf] at ha
       have known : knownOperators.all (fun o => o.head? != some '!' || o == ['!', '=']) = true := by
@@ -3531,7 +3655,12 @@ theorem branchBound_word {w : Str} (h : Word w) (hw : wild (stem w) = false) :
     unfold hyphenRange
     rw [hwords]
   unfold branchBound
-  rw [stripAffixes_word h, hw]
+  have nm : matchAll w = false := by
+    rw [matchAll, Bool.and_eq_false_iff]
+    refine Or.inr (Bool.eq_false_iff.mpr fun x => ?_)
+    rw [wild_of_isWildcard x] at hw
+    cases hw
+  rw [stripAffixes_word h, hw, nm]
   simp only [Bool.false_eq_true, ite_false, Option.bind_some, trim_word h, norm, noRange, hwords,
     List.isEmpty_cons]
 
@@ -3581,8 +3710,11 @@ theorem stripAffixes_comparator {c : Char} {s : Str} (hc : isOperatorChar c = tr
     obtain ⟨piece, rest, e⟩ := List.exists_cons_of_ne_nil (splitOnP_ne_nil (· == '.') s)
     rw [splitOnP_cons_other (p := (· == '.')) (beq_false_of_ne dot) e]
     simp [Heuristic.isWildcard, x, x', star]
+  have partly : Heuristic.isWildcard (c :: s) = false := by
+    simp [Heuristic.isWildcard, x, x', star]
   simp only [stripAffixes, trim_of_no_space solid, strip, ite_self, stripFlag_none noFlag,
-    notWild, List.isEmpty_cons, Bool.or_false, Bool.false_eq_true, ite_false]
+    notWild, partly, List.isEmpty_cons, Bool.and_false, Bool.or_false, Bool.false_eq_true,
+    ite_false]
 
 /-- The bounds of each comparator. -/
 theorem intersect_comparator {w s a : Str} {op : Op} (e : stripAffixes w = some s)
@@ -3613,14 +3745,19 @@ theorem comparator_gap (v : Str) {w : Str} (h : Word w) (hc : IsComposerComparat
       ComposerShort v (composerStem w)) := by
   have shape := comparator_shape h hc
   have notWild : wild (stem w) = false := by
-    rw [← wild_composerStem h, Bool.eq_false_iff]
+    rw [Bool.eq_false_iff]
     intro hw
-    obtain ⟨c, cs, hs, hc'⟩ := wild_head hw
+    obtain ⟨c, cs, hs, hc'⟩ := stem_head_wild h hw
     rw [IsComposerComparator, hs] at hc
-    rcases hc' with rfl | rfl | rfl <;> exact absurd hc (by simp)
+    rcases hc' with rfl | rfl | rfl | rfl <;> exact absurd hc (by simp)
   have sp := stem_no_space h
   have affixes : stripAffixes w = some (composerStem w) := by
-    rw [stripAffixes_word h, notWild]
+    have nm : matchAll w = false := by
+      rw [matchAll, Bool.and_eq_false_iff]
+      refine Or.inr (Bool.eq_false_iff.mpr fun x => ?_)
+      rw [wild_of_isWildcard x] at notWild
+      cases notWild
+    rw [stripAffixes_word h, notWild, nm]
     rfl
   rw [branchBound_word h notWild]
   generalize composerStem w = s at sp shape affixes
@@ -3801,7 +3938,8 @@ theorem composerStem_plain {op core : Str} (ho : IsOp op) (hc : IsCore core) :
     conv => lhs; rw [e]
     rw [stem_parts ho (Or.inl rfl) hc (Or.inl rfl)]
     simp
-  rw [composerStem_eq, v, flag, ite_self]
+  rw [composerStem_eq, v, flag, ite_eq_right (show ¬(op ++ core ≠ op ++ core ∧ _) from fun h => h.1 rfl),
+    ite_self]
 
 theorem release_word {op : Str} (ho : IsOp op) {cs : List Str} (h : Release cs) :
     Word (op ++ composerRelease cs) ∧
@@ -4456,7 +4594,9 @@ theorem documented_wildcard : composerWildcardForm := by
         cases h
     have general : ∀ s : Str, s.head? = some d →
         (ComposerInClause v s ↔
-          if s = [] ∨ (composerSegments s).all Heuristic.isWildcard = true then True
+          if s = [] ∨ Heuristic.isWildcard s = true then True
+          else if (composerSegments (stripV s)).all Heuristic.isWildcard = true then
+            ComposerOrdered (composerBoundRel v ['0', '.', '0', '.', '0', '.', '0']) (· ≠ .lt)
           else ComposerInPlain v s) := by
       intro s hs
       cases s with
@@ -4465,7 +4605,20 @@ theorem documented_wildcard : composerWildcardForm := by
         cases hs
         unfold ComposerInClause
         split <;> simp_all
-    rw [general _ (by rw [start]; rfl), ite_eq_right not_all]
+    have single : ¬(composerRelease [a, b, ['*']] = [] ∨
+        Heuristic.isWildcard (composerRelease [a, b, ['*']]) = true) :=
+      fun h => h.elim (fun e => not_all (Or.inl e)) fun x =>
+        not_all (Or.inr (wild_of_isWildcard x))
+    have bare : stripV (composerRelease [a, b, ['*']]) = composerRelease [a, b, ['*']] := by
+      rw [start]
+      have other : d ≠ 'v' ∧ d ≠ 'V' := by
+        refine ⟨?_, ?_⟩ <;> intro e <;> rw [e] at hd <;> exact absurd hd (by decide)
+      exact stripV_cons_other other
+    have segments : ¬(composerSegments (stripV (composerRelease [a, b, ['*']]))).all
+        Heuristic.isWildcard = true := fun x => by
+      rw [bare] at x
+      exact not_all (Or.inr x)
+    rw [general _ (by rw [start]; rfl), ite_eq_right single, ite_eq_right segments]
     unfold ComposerInPlain composerSegments
     rw [segs, last, kept]
     exact Iff.of_eq (ite_eq_left rfl)
@@ -4516,7 +4669,9 @@ theorem documented_exact : composerExactForm := by
         cases notWild
     have general : ∀ s : Str, s.head? = some d →
         (ComposerInClause v s ↔
-          if s = [] ∨ (composerSegments s).all Heuristic.isWildcard = true then True
+          if s = [] ∨ Heuristic.isWildcard s = true then True
+          else if (composerSegments (stripV s)).all Heuristic.isWildcard = true then
+            ComposerOrdered (composerBoundRel v ['0', '.', '0', '.', '0', '.', '0']) (· ≠ .lt)
           else ComposerInPlain v s) := by
       intro s hs
       have ne : d ≠ '^' ∧ d ≠ '~' ∧ d ≠ '>' ∧ d ≠ '<' ∧ d ≠ '!' ∧ d ≠ '=' := by
@@ -4528,7 +4683,15 @@ theorem documented_exact : composerExactForm := by
         cases hs
         unfold ComposerInClause
         split <;> simp_all
-    rw [general _ (by rw [e]; rfl), ite_eq_right not_all]
+    have single : ¬(composerRelease bound = [] ∨
+        Heuristic.isWildcard (composerRelease bound) = true) :=
+      fun h => h.elim (fun x => not_all (Or.inl x)) fun x =>
+        not_all (Or.inr (wild_of_isWildcard x))
+    have segments : ¬(composerSegments (stripV (composerRelease bound))).all
+        Heuristic.isWildcard = true := fun x => by
+      rw [release_stripV' r] at x
+      exact not_all (Or.inr x)
+    rw [general _ (by rw [e]; rfl), ite_eq_right single, ite_eq_right segments]
   have last : (composerSegments (composerRelease bound)).getLast?.any Heuristic.isWildcard
       = false := by
     rw [composerSegments, release_split r]
@@ -4955,8 +5118,12 @@ theorem flag_branch {a b c flag : Str} (v : Str) (ha : IsComponent a) (hb : IsCo
     have step : stripAffixes ('@' :: flag) =
         if (parseComparator ('@' :: flag)).isSome then some ('@' :: flag)
         else if (trim (stripFlag ('@' :: flag)).1).isEmpty ||
-            (splitOnP (· == '.') (trim (stripFlag ('@' :: flag)).1)).all Heuristic.isWildcard then
+            ('@' :: flag == '@' :: flag &&
+              Heuristic.isWildcard (trim (stripFlag ('@' :: flag)).1)) then
           none
+        else if (splitOnP (· == '.') (trim (stripFlag ('@' :: flag)).1)).all
+            Heuristic.isWildcard then
+          some anyNumericVersion
         else some (trim (stripFlag ('@' :: flag)).1) := by
       unfold stripAffixes
       rw [t]

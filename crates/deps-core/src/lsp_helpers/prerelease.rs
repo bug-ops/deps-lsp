@@ -70,18 +70,43 @@ impl PrereleasePolicy {
     }
 }
 
+const OPERATOR_CHARS: &[char] = &['<', '>', '=', '~', '^', '!'];
+
+/// Cuts `token` before every operator written against the preceding operand, as pub reads
+/// `>=1.0.0<2.0.0` (#2727).
+fn joined_clauses(mut token: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if token.is_empty() {
+            return None;
+        }
+        let operand = token.trim_start_matches(OPERATOR_CHARS);
+        // A lone `!` is a PEP 440 epoch or Gradle's `!!`, not an operator.
+        let operand_len = operand
+            .char_indices()
+            .find(|&(at, c)| match c {
+                '<' | '>' | '=' | '~' | '^' => true,
+                '!' => operand.split_at(at).1.starts_with("!="),
+                _ => false,
+            })
+            .map_or(operand.len(), |(at, _)| at);
+        let (clause, rest) = token.split_at(token.len() - operand.len() + operand_len);
+        token = rest;
+        Some(clause)
+    })
+}
+
 /// Version texts of the comparators in `requirement` that can opt a dependency in to
 /// pre-releases: exact, lower-bound, caret and tilde comparators. `<`, `<=` and `!=` bounds
 /// (and the upper end of a hyphen range) are skipped, since they never admit a pre-release.
+/// Comparators need no whitespace between them.
 pub(super) fn opt_in_comparator_versions(requirement: &str) -> Vec<&str> {
-    const OPERATOR_CHARS: &[char] = &['<', '>', '=', '~', '^', '!'];
     let mut versions = Vec::new();
     let mut pending_operator = "";
     let mut skip_next = false;
-    for token in requirement.split(|c: char| c.is_whitespace() || c == ',' || c == '|') {
-        if token.is_empty() {
-            continue;
-        }
+    let tokens = requirement
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '|')
+        .flat_map(joined_clauses);
+    for token in tokens {
         if token == "-" {
             skip_next = true;
             continue;

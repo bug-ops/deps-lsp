@@ -27,14 +27,18 @@ def ComposerClause (c : Str) : Prop :=
     ∀ x ∈ c, isSpace x = false ∧ x ≠ ',' ∧ x ≠ '|'
 
 /-- A clause without a leading `v` and, unless it is a comparator, without its `@stability`
-flag: the flag of a comparator moves its bound. -/
+flag: the flag of a comparator moves its bound. A clause of wildcards alone keeps the `v`, as
+`v*` is not the bare `*`. -/
 def composerStem (clause : Str) : Str :=
   match Composer.stripV clause with
   | '>' :: rest => '>' :: rest
   | '<' :: rest => '<' :: rest
   | '=' :: rest => '=' :: rest
   | '!' :: '=' :: rest => '!' :: '=' :: rest
-  | other => (Composer.stripFlag other).1
+  | other =>
+    let stem := (Composer.stripFlag other).1
+    if other ≠ clause ∧ (splitOnP (· == '.') stem).all Heuristic.isWildcard = true then 'v' :: stem
+    else stem
 
 /-- The candidate starts with a number after its `v`, so it is a release or a numeric branch:
 `^`, `~` and wildcard ranges admit no named branch, such as `dev-master`. -/
@@ -188,7 +192,8 @@ def ComposerSame (relation : Composer.Relation) : Prop :=
   relation = .ordered .eq ∨ relation = .sameBranch
 
 /-- The set one clause denotes, read on its `composerStem`. A named branch meets only `=` of its
-own name and `!=` of anything else. -/
+own name, `!=` of anything else and a bare `*`, `x` or `X`; any other spelling made of wildcards
+alone, such as `v*` or `*.*`, is `>=0.0.0.0-dev` (#2725). -/
 def ComposerInClause (v : Str) : Str → Prop
   | '^' :: bound => ComposerInCaret v (Composer.stripV bound)
   | '~' :: bound => ComposerInTilde v (Composer.stripV bound)
@@ -201,7 +206,9 @@ def ComposerInClause (v : Str) : Str → Prop
   | '=' :: '=' :: a => ComposerSame (composerEqualRel v a)
   | '=' :: a => ComposerSame (composerEqualRel v a)
   | stem =>
-    if stem = [] ∨ (composerSegments stem).all Heuristic.isWildcard = true then True
+    if stem = [] ∨ Heuristic.isWildcard stem = true then True
+    else if (composerSegments (Composer.stripV stem)).all Heuristic.isWildcard = true then
+      ComposerOrdered (composerBoundRel v ['0', '.', '0', '.', '0', '.', '0']) (· ≠ .lt)
     else ComposerInPlain v stem
 
 /-- VORD-006: what every single constraint means, so that with `composerDenotation` every
@@ -512,6 +519,17 @@ theorem composerExclusion_witness :
     ∃ r v : Str, ComposerAccepted r ∧ '|' ∈ r ∧ Composer.explicitlyExcluded v r = true :=
   ⟨['<', '1', '.', '0', ' ', '|', '|', ' ', '>', '=', '2', '.', '0'], ['1', '.', '5'],
     by unfold ComposerAccepted; decide⟩
+
+/-- `v*` and `*.*` satisfy the premise of `composerClauseDenotation`, admit a release and reject
+`dev-master`, which the bare `*` admits (#2725). -/
+theorem composerWildcard_witness :
+    (∀ clause ∈ ([['v', '*'], ['*', '.', '*']] : List Str),
+      ComposerClause clause ∧ isBounded clause = true ∧
+        Composer.satisfies ['1'] clause = true ∧
+        Composer.satisfies ['d', 'e', 'v', '-', 'm', 'a', 's', 't', 'e', 'r'] clause = false) ∧
+    Composer.satisfies ['d', 'e', 'v', '-', 'm', 'a', 's', 't', 'e', 'r'] ['*'] = true := by
+  unfold ComposerClause
+  decide
 
 /-- The clause forms outside the documented ones satisfy the premise of
 `composerClauseDenotation`, and each admits a version. -/

@@ -522,8 +522,8 @@ fn classify_vulnerable_dependency(
         // requirement does not resolve to the fix: either it excludes it (`Some(false)`) or the
         // ecosystem resolves below it (NuGet bounded ranges resolve to their lower bound,
         // #2101), so a lock-only update cannot help. An indeterminate matcher (`None`, e.g.
-        // `Pep440Matcher` on an unparseable comparison) or no matcher keeps the legacy "assume
-        // already fixed" reading.
+        // on a version it cannot parse) or no matcher keeps the legacy "assume already fixed"
+        // reading.
         Err(VulnFixSkip::NoOpRewrite) => {
             let fix_concrete = deps_core::ConcreteVersion::new(version_native.as_str());
             let decisive_verdict = formatter
@@ -1259,8 +1259,8 @@ mod tests {
         type Dep = MockDep;
     }
 
-    /// A matcher that cannot decide — mirrors `Pep440Matcher::matches` returning `None` when
-    /// the compared version fails to parse, rather than a confirmed `Some(false)`.
+    /// A matcher that cannot decide — `None` when the compared version fails to parse, rather
+    /// than a confirmed `Some(false)`.
     struct IndeterminateMatcher;
     impl RequirementMatcher for IndeterminateMatcher {
         fn matches(&self, _version: &deps_core::ConcreteVersion) -> Option<bool> {
@@ -1784,10 +1784,10 @@ mod tests {
         );
     }
 
-    /// Code review regression (S1 fix): a matcher that cannot decide (`None`, like
-    /// `Pep440Matcher::matches` on an unparseable comparison) must not be treated as a
-    /// confirmed exclusion — falls back to `RequiresLockfileUpdate`, the legacy "assume already
-    /// fixed" reading, rather than a false `Unfixable(UnsupportedRequirementShape)`.
+    /// Code review regression (S1 fix): a matcher that cannot decide (`None`, as on a version it
+    /// cannot parse) must not be treated as a confirmed exclusion — falls back to
+    /// `RequiresLockfileUpdate`, the legacy "assume already fixed" reading, rather than a false
+    /// `Unfixable(UnsupportedRequirementShape)`.
     #[test]
     fn test_classify_indeterminate_matcher_is_requires_lockfile_update_not_unfixable() {
         let dep = dep("foo", "1.5.2");

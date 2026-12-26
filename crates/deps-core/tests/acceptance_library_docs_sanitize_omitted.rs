@@ -138,17 +138,20 @@ fn render_markdown_block_constructs_keep_hidden_text_removed() {
 }
 
 /// Regression guard for the stated linear-time contract.
+#[cfg(feature = "test-util")]
 #[test]
 fn render_many_form_end_tags_over_many_names_stays_linear() {
-    let time = |count: usize| {
-        let names = (0..count).fold(String::new(), |names, n| names + &format!("<x{n} hidden>"));
-        let raw = format!("<form>{names}{}rest", "</form>".repeat(count));
-        let started = std::time::Instant::now();
-        let _ = content(&raw, DocFormat::Html);
-        started.elapsed()
-    };
-    assert!(
-        time(8_000) < std::time::Duration::from_secs(4),
-        "8000 names and end tags took too long"
+    use deps_core::test_util::scaling::{ExpectedGrowth, assert_scaling};
+
+    assert_scaling(
+        "form end tags over many names",
+        ExpectedGrowth::Linearithmic,
+        8_000,
+        |count| {
+            let names =
+                (0..count).fold(String::new(), |names, n| names + &format!("<x{n} hidden>"));
+            format!("<form>{names}{}rest", "</form>".repeat(count))
+        },
+        |raw| content(raw, DocFormat::Html),
     );
 }

@@ -143,7 +143,8 @@ pub const ADVISORY_DISPLAY_CAP: usize = 5;
 /// vulnerability open. Still a cap, not "fetch everything": a dependency with more than this
 /// many advisories is the accepted, documented under-report case
 /// ([`DependencyVulnerabilities::recommended_fix`]'s "Limitations" section), traded off against
-/// bounding this client's per-scan fan-out cost.
+/// bounding this client's per-scan fan-out cost. Confirmed malware (`MAL-`) is ranked ahead of
+/// the cap.
 pub const MAX_ADVISORY_RECORDS: usize = 50;
 
 /// Bound on lock-file alternatives scanned per dependency occurrence (#1981).
@@ -1164,8 +1165,10 @@ impl OsvClient {
         &self,
         osv_eco: OsvEcosystem,
         target: &ScanTarget,
-        records: Vec<OsvVulnRecord>,
+        mut records: Vec<OsvVulnRecord>,
     ) -> ScanOutcome {
+        // Stable, so the cap below keeps the server's order behind confirmed malware.
+        records.sort_by_key(|r| !severity::is_confirmed_malware(&r.id, &r.aliases));
         let total = records.len();
         let mut advisories = Vec::with_capacity(total.min(MAX_ADVISORY_RECORDS));
         let mut stubs = BatchStubs::default();
@@ -1185,6 +1188,9 @@ impl OsvClient {
                 advisories.push(advisory);
             }
         }
+
+        // Sorted only after the cap: local matches arrive in completion order (#2730).
+        advisories.sort_unstable_by(|a, b| a.id().cmp(b.id()));
 
         // An affected-only subset must never stand in for an unversioned package's full stub list.
         match osv_eco.version_matching() {
@@ -1238,7 +1244,8 @@ impl OsvClient {
     /// first and bounding fetch concurrency (§8 invariant 3). A record that
     /// fails to fetch, parse, or validate (malformed id, or no matching
     /// `affected[].package` — critique S3/M1) is dropped, not substituted
-    /// with a half-populated placeholder.
+    /// with a half-populated placeholder. The result is ordered by advisory id, not by
+    /// completion.
     async fn fetch_records(
         &self,
         osv_eco: OsvEcosystem,
@@ -1248,7 +1255,7 @@ impl OsvClient {
     ) -> Vec<Arc<Advisory>> {
         use futures::stream::{self, StreamExt};
 
-        stream::iter(stubs.iter().cloned())
+        let mut advisories: Vec<Arc<Advisory>> = stream::iter(stubs.iter().cloned())
             .map(|VulnStub { id, modified }| async move {
                 let key = RecordCacheKey::new(&id, osv_eco, osv_name);
                 let cached = self.record_cache.get(&key).and_then(|entry| {
@@ -1268,7 +1275,9 @@ impl OsvClient {
             .await
             .into_iter()
             .flatten()
-            .collect()
+            .collect();
+        advisories.sort_unstable_by(|a, b| a.id().cmp(b.id()));
+        advisories
     }
 
     /// Returns the raw record for `id`, from `raw_record_cache` when its `modified` matches the
@@ -3808,6 +3817,116 @@ mod tests {
                     && advisory_ids.items() == [crate::test_util::osv_id("ADV-1")]
                     && advisory_ids.total() == 1
         );
+    }
+
+    /// #2730: advisory ids keep one order however the record fetches complete, for both the
+    /// server-side and the locally matched ecosystems.
+    #[tokio::test]
+    async fn advisories_are_listed_by_id_whatever_order_the_records_arrive_in() {
+        for ecosystem in [EcosystemId::Npm, EcosystemId::GithubActions] {
+            let (mut server, client) = mock_client().await;
+            let _batch = server
+                .mock("POST", "/v1/querybatch")
+                .with_status(200)
+                .with_body(
+                    r#"{"results":[{"vulns":[{"id":"ADV-2","modified":"2025-01-01T00:00:00Z"},{"id":"ADV-1","modified":"2025-01-01T00:00:00Z"}]}]}"#,
+                )
+                .create_async()
+                .await;
+            let record = |id: &str| match ecosystem {
+                EcosystemId::GithubActions => gha_record(id, r#"[{"introduced":"0"}]"#),
+                _ => format!(r#"{{"id":"{id}","modified":"2025-01-01T00:00:00Z"}}"#),
+            };
+            let slow_record = record("ADV-1");
+            let _slow = server
+                .mock("GET", "/v1/vulns/ADV-1")
+                .with_status(200)
+                .with_chunked_body(move |writer| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    writer.write_all(slow_record.as_bytes())
+                })
+                .create_async()
+                .await;
+            let _fast = server
+                .mock("GET", "/v1/vulns/ADV-2")
+                .with_status(200)
+                .with_body(record("ADV-2"))
+                .create_async()
+                .await;
+
+            let candidates = vec![target("actions/download-artifact", "4.1.2")];
+            let statuses = client
+                .check_candidates(ecosystem, &candidates, TEST_TIMEOUT)
+                .await;
+
+            let Some(UpgradeStatus::CandidateVulnerable { advisory_ids, .. }) =
+                statuses.get(&crate::test_util::vuln_key("actions/download-artifact"))
+            else {
+                panic!("{ecosystem:?}: expected a vulnerable candidate, got {statuses:?}");
+            };
+            assert_eq!(
+                advisory_ids.items(),
+                [
+                    crate::test_util::osv_id("ADV-1"),
+                    crate::test_util::osv_id("ADV-2")
+                ],
+                "{ecosystem:?}"
+            );
+        }
+    }
+
+    /// OSV lists ids alphabetically, so `MAL-` comes after `GHSA-`; the record cap must not
+    /// cut confirmed malware for it, on either the batch or the `/v1/query` path.
+    #[tokio::test]
+    async fn the_record_cap_never_cuts_confirmed_malware() {
+        let ids: Vec<String> = (0..MAX_ADVISORY_RECORDS)
+            .map(|i| format!("ADV-{i:02}"))
+            .chain(["MAL-1".to_string()])
+            .collect();
+        let entries = |ids: &[String]| {
+            ids.iter()
+                .map(|id| format!(r#"{{"id":"{id}","modified":"2025-01-01T00:00:00Z"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let batched = format!(r#"{{"results":[{{"vulns":[{}]}}]}}"#, entries(&ids));
+        for batch_body in [batched.as_str(), r#"{"results":[{"next_page_token":"t"}]}"#] {
+            let (mut server, client) = mock_client().await;
+            let _batch = server
+                .mock("POST", "/v1/querybatch")
+                .with_status(200)
+                .with_body(batch_body)
+                .create_async()
+                .await;
+            let _single = server
+                .mock("POST", "/v1/query")
+                .with_status(200)
+                .with_body(format!(r#"{{"vulns":[{}]}}"#, entries(&ids)))
+                .create_async()
+                .await;
+            let _records = server
+                .mock("GET", mockito::Matcher::Regex("^/v1/vulns/".into()))
+                .with_status(200)
+                .with_body_from_request(|req| {
+                    let id = req.path().rsplit('/').next().unwrap_or_default();
+                    format!(r#"{{"id":"{id}","modified":"2025-01-01T00:00:00Z"}}"#).into_bytes()
+                })
+                .create_async()
+                .await;
+
+            let targets = vec![target("rack", "2.0.5")];
+            let outcomes = client
+                .scan(EcosystemId::Bundler, &targets, TEST_TIMEOUT)
+                .await;
+
+            let outcome = &outcomes[&crate::test_util::vuln_key("rack")];
+            let mut expected: Vec<&str> = ids[..MAX_ADVISORY_RECORDS - 1]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            expected.push("MAL-1");
+            assert_eq!(advisory_ids(outcome), expected, "{batch_body}");
+        }
     }
 
     // ---- #1981: lock-file alternatives ----

@@ -141,7 +141,7 @@ The user approved the statements on 2026-12-24 (digest `4d2c367d`,
 | O4: `some v` ⇒ no other satisfying candidate is greater | only among the scanned versions | a version above `latest` is deliberately not picked unless the requirement floats or admits only versions ahead |
 | O4: `none` ⇔ no candidate | `NoneListed` ⇔ none in the scanned part; `Unmodellable` is separate | the function has a third answer, and `latest` tags answer without a scan |
 | O4 `no_downgrade`: a suggested update is never below the resolved version | only for `latest_satisfying`, and only when the in-use version is admissible and scanned | its production callers report a value. No statement covers the edits `update` or the editor write. For NuGet floors one statement helps; for Maven and RubyGems nothing does: a requirement `2.0` against latest `1.9` is "not up to date" |
-| O4 holds for any candidate list | premise: `available` is sorted newest first | the three registry clients sort with the modelled order, but nothing here proves it |
+| O4 holds for any candidate list | premise: `available` is sorted newest first | the three registry clients sort with the modelled order, but nothing here proves it. The Maven client (also Gradle's) then breaks the premise: `move_release_to_front` moves `<release>`, or without one the first stable entry, ahead of newer entries. On such a list `latest_satisfying` answers the first admissible entry in list order, so a newer admissible version can be passed over, even one in use (#2706) |
 | O2: the orders agree exactly where `try_compare_versions` is `Some` | true by definition, plus the excess-zero characterisation | — |
 
 ### 4.2 Modelling choices

@@ -43,22 +43,28 @@ fn render_markdown_doubtful_shapes_stay_removed() {
 }
 
 /// Guard, passes before the change: NFR-SEC-003.
+#[cfg(feature = "test-util")]
 #[test]
 fn render_markdown_deep_nesting_stays_linear() {
-    let count = 20_000;
-    for raw in [
-        "> ".repeat(count) + "<p hidden>x",
-        "[".repeat(count) + &"](<script>)".repeat(count),
-        (0..2_000)
-            .map(|n| " ".repeat(n % 200) + "- <li hidden>x\n")
-            .collect(),
-    ] {
-        let started = std::time::Instant::now();
-        let _ = content(&raw);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(8),
-            "{} bytes took too long",
-            raw.len()
-        );
+    use deps_core::test_util::scaling::{ExpectedGrowth, assert_scaling};
+
+    type Shape = (&'static str, usize, fn(usize) -> String);
+    let shapes: [Shape; 3] = [
+        ("nested quotes on one line", 20_000, |n| {
+            "> ".repeat(n) + "<p hidden>x"
+        }),
+        ("brackets closed by a script destination", 20_000, |n| {
+            "[".repeat(n) + &"](<script>)".repeat(n)
+        }),
+        ("indented hidden list items", 2_000, |n| {
+            (0..n)
+                .map(|i| " ".repeat(i % 200) + "- <li hidden>x\n")
+                .collect()
+        }),
+    ];
+    for (label, units, shape) in shapes {
+        assert_scaling(label, ExpectedGrowth::Linearithmic, units, shape, |raw| {
+            content(raw)
+        });
     }
 }

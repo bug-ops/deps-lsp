@@ -144,7 +144,7 @@ SO THAT I can fall back to `freshness.cooldown_secs` only.
 
 ## 3. Functional Requirements
 
-Terminology: **native window** is the duration derived from the project's own package-manager config; **effective window** is the duration deps-lsp applies to a given dependency; **source** is the human-readable name of the setting that produced it. `latest` is **held** when a native window (**native hold**) or the freshness cooldown, local or GOSSIP (**freshness hold**), excludes it; the native hold takes precedence in the explanation. The **newest eligible version** (`e`) is the first version, in the registry's newest-first order, that is older than `latest`, newer than the in-use floor, has a known publish time and is cleared by both the freshness cooldown (when enabled) and the native window.
+Terminology: **native window** is the duration derived from the project's own package-manager config; **effective window** is the duration deps-lsp applies to a given dependency; **source** is the human-readable name of the setting that produced it. `latest` is **held** when a native window (**native hold**) or the freshness cooldown, local or GOSSIP (**freshness hold**), excludes it; the native hold takes precedence in the explanation. The **newest eligible version** (`e`) is the first version, in the registry's newest-first order, that is older than `latest`, newer than the in-use floor (that of the declaration's build flavour where the versions in use name several, #2729), has a known publish time and is cleared by both the freshness cooldown (when enabled) and the native window.
 
 | ID | Requirement | Priority |
 |----|------------|----------|

@@ -6,7 +6,7 @@ import Deps.Model.Placeholder
 # Pep440 (VORD-011)
 
 `deps-pypi/src/{requirement.rs, formatter.rs}` and `pep440_rs` 0.7.3: version parsing and order,
-specifiers, and the Poetry shapes. `Pep440Matcher` of `deps-core` is not modelled.
+specifiers, and the Poetry shapes.
 
 The parsers read characters where Rust reads bytes: no non-ASCII byte is accepted anywhere, so
 both reject the same text. `Version::min` and `Version::max` are never set by parsing and are
