@@ -471,7 +471,8 @@ only.
 
 `[gossip] enabled = true` is honored by `check` and `update` when loaded from an explicit
 `--config` (see [deps.dev GOSSIP signals](cross-ecosystem/gossip-signals.md)); an auto-discovered
-`deps.toml` has it reset to `false`. `[typosquat]` has no effect in `deps-cli` at all: the
+`deps.toml` has it reset to `false`. With it on, one manifest can take several batch requests to
+deps.dev, because a held release leads to a question about older ones. `[typosquat]` has no effect in `deps-cli` at all: the
 typosquat diagnostic is `deps-lsp` only, and a non-default `[typosquat]` section prints a
 "has no effect" warning even for an explicit `--config`.
 

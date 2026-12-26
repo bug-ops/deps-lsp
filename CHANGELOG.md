@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **deps-core**: GOSSIP findings are recorded per version (`GossipFindingsMap` holds `PackageGossipFindings`), and `DepsDevClient::{gossip_findings_for_version, force_refresh_gossip_findings}` are removed (#2743)
+- **deps-engine**: `fetch_latest_versions_parallel`, `FetchResult` and `FetchPreparation::in_use` changed (#2743)
+- **deps-lsp, deps-cli**: with GOSSIP enabled, version numbers as well as package names are sent to deps.dev, and LSP diagnostics and "Update all" may wait up to the fetch timeout for the answer (#2743)
 - **deps-core**: `SemverMatcher`, `Pep440Matcher`, `VersionRequirementMatcher`, `normalize_and_parse_version` and `extract_pypi_min_version` are removed (#2701) (#2739)
 - **deps-core, deps-cli**: `cooldown_fallback_view` takes `&dyn ParsedManifest` and returns `FallbackView`, and the type of `ManifestAnalysis::cooldown_fallback_view` changes with it (#2721) (#2731)
 - **deps-dart**: a caret combined with another clause (`^1.0.0 <2.0.0`) is now unrecognised and unresolved, as pub rejects it (#2718) (#2731)
@@ -67,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-mcp**: `resolve_latest` gives an advisory verdict for Swift packages (#2585, #2661)
 
 ### Fixed
+- **all ecosystems**: with GOSSIP enabled, a suggested or offered version is judged by the deps.dev findings for that exact version (#2743)
 - **deps-core**: with the default matcher, a space after `^`, `~` or `=` no longer makes a single-clause requirement admit nothing (#2726) (#2739)
 - **all ecosystems**: clauses written without whitespace opt in to pre-releases like spaced ones (#2727) (#2739)
 - **deps-composer**: `v*`, `*.*`, `x.x` and `x.*` no longer admit named branches (#2725) (#2739)

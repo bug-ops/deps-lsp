@@ -3062,7 +3062,8 @@ mod tests {
                     deps_core::PublishTime::from_unix_secs(i64::MAX / 2),
                     GossipRiskLevel::High,
                 )),
-            ),
+            )
+            .into(),
         );
 
         assert_eq!(

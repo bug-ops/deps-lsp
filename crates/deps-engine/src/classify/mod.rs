@@ -9,6 +9,7 @@
 
 pub mod diff;
 pub mod fetch;
+pub mod gossip;
 pub mod license;
 pub mod osv;
 pub mod resolved;

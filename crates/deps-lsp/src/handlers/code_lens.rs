@@ -8,10 +8,11 @@
 use crate::config::DepsConfig;
 use crate::document::{
     PlannedRevision, PrefetchVisibility, ServerState, SignalsSnapshot, load_document,
+    look_up_gossip_findings,
 };
 use deps_core::edit::{ScopeCounter, UpdateScope};
 use deps_core::lsp_helpers::SuppressionSet;
-use deps_core::policy_config::OsvChecks;
+use deps_core::policy_config::{FetchTimeout, OsvChecks};
 use deps_core::{EcosystemId, FreshnessSettings, NetworkMode, ParsedManifest, VersionData};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -109,6 +110,34 @@ impl UpdateAllInput {
     fn versions(&self) -> VersionData<'_> {
         self.policy
             .versions(self.snapshot.version_data(), self.ecosystem)
+    }
+
+    /// Records, in this input only, what deps.dev answers about the versions its release-age
+    /// verdicts rest on. The command writes versions, so it asks before planning rather than
+    /// rely on the document having settled.
+    pub(crate) async fn look_up_gossip(
+        &mut self,
+        state: &ServerState,
+        fetch_timeout: FetchTimeout,
+    ) {
+        let Some(ecosystem) = state.ecosystem_registry.get(self.ecosystem) else {
+            return;
+        };
+        let Some(document) = self.snapshot.settle_document(self.manifest.as_ref()) else {
+            return;
+        };
+        let freshness = self.policy.freshness;
+        let findings = look_up_gossip_findings(
+            state,
+            ecosystem.as_ref(),
+            document,
+            freshness,
+            fetch_timeout,
+        )
+        .await;
+        if let Some(findings) = findings {
+            self.snapshot.merge_gossip_findings(findings);
+        }
     }
 }
 
@@ -682,6 +711,31 @@ mod tests {
                 "command argument must carry the canonical Uri the document is keyed by"
             );
         }
+    }
+
+    #[cfg(feature = "gradle")]
+    #[tokio::test]
+    async fn update_all_writes_each_build_its_own_latest() {
+        use crate::test_utils::test_helpers::two_build_document;
+
+        let state = Arc::new(ServerState::new());
+        let (uri, document) = two_build_document(&state).await;
+        let uri = crate::lsp_types_interop::to_lsp_uri(&uri);
+        state.update_document(uri.clone(), document);
+
+        let mut config = DepsConfig::default();
+        config.policy.diagnostics.vulnerabilities_enabled = false;
+        let policy = UpdateAllPolicy::from_config(&config);
+        let input = UpdateAllInput::read(&state, &uri, policy).expect("loaded");
+        let edits = update_all_edits(Arc::new(input), UpdateScope::All)
+            .await
+            .expect("planned");
+
+        let written: Vec<_> = edits
+            .iter()
+            .map(|edit| (edit.range.start.line, edit.new_text.as_str()))
+            .collect();
+        assert_eq!(written, [(1, "33.4.0-jre"), (2, "33.4.0-android")]);
     }
 
     /// Cross-ecosystem consistency matrix for `collect_update_all_edits` (required by

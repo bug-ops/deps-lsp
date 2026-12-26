@@ -13,6 +13,7 @@ use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use tokio::sync::watch;
 
 use super::FetchCompleteness;
@@ -106,10 +107,6 @@ pub(super) const DEPS_DEV_TTLS: TtlPolicy =
 pub(super) const GOSSIP_TTLS: TtlPolicy =
     TtlPolicy::new(super::GOSSIP_SUCCESS_TTL, super::GOSSIP_ERROR_TTL);
 
-/// Entry-count bound every [`TtlMemo`] enforces, mirroring `github::MAX_RELEASE_DATES_MEMO_ENTRIES`'s
-/// reasoning: comfortably above the distinct-package count of any realistic workspace.
-const MAX_MEMO_ENTRIES: usize = super::MAX_MEMO_ENTRIES;
-
 /// One stored [`TtlMemo`] entry: when it was written, and the outcome it holds.
 struct MemoSlot<V> {
     fetched_at: Instant,
@@ -121,6 +118,7 @@ struct MemoSlot<V> {
 pub(super) struct TtlMemo<K, V> {
     entries: DashMap<K, MemoSlot<V>>,
     policy: TtlPolicy,
+    capacity: usize,
 }
 
 impl<K, V> TtlMemo<K, V>
@@ -128,45 +126,55 @@ where
     K: Hash + Eq + Clone,
     V: Clone,
 {
-    /// Creates an empty memo governed by `policy`.
-    pub(super) fn new(policy: TtlPolicy) -> Self {
+    /// Creates an empty memo governed by `policy`, holding at most `capacity` entries.
+    pub(super) fn new(policy: TtlPolicy, capacity: usize) -> Self {
         Self {
             entries: DashMap::new(),
             policy,
+            capacity,
         }
     }
 
     /// Returns `key`'s outcome if an entry exists and is still within its own TTL.
     pub(super) fn get_fresh(&self, key: &K) -> Option<CallOutcome<V>> {
         let entry = self.entries.get(key)?;
-        (entry.fetched_at.elapsed() < self.policy.ttl_for(&entry.outcome))
-            .then(|| entry.outcome.clone())
+        self.is_fresh(&entry).then(|| entry.outcome.clone())
+    }
+
+    fn is_fresh(&self, slot: &MemoSlot<V>) -> bool {
+        slot.fetched_at.elapsed() < self.policy.ttl_for(&slot.outcome)
     }
 
     /// Stores `outcome` under `key`, evicting first ([`evict_expired_then_oldest`]) when this is
-    /// a new key and the memo is already at [`MAX_MEMO_ENTRIES`].
+    /// a new key and the memo is already full. A failure never replaces a fresh answer: a
+    /// duplicate call that timed out says nothing against the one that succeeded.
     pub(super) fn insert(&self, key: K, outcome: CallOutcome<V>) {
         if !self.entries.contains_key(&key) {
             evict_expired_then_oldest(
                 &self.entries,
-                MAX_MEMO_ENTRIES,
+                self.capacity,
                 |s| s.fetched_at,
                 |s| self.policy.ttl_for(&s.outcome),
             );
         }
-        self.entries.insert(
-            key,
-            MemoSlot {
-                fetched_at: Instant::now(),
-                outcome,
-            },
-        );
-    }
-
-    /// Evicts `key`'s entry, if any — used to force a re-fetch ahead of its natural TTL
-    /// expiry (e.g. [`super::DepsDevClient::force_refresh_gossip_findings`]).
-    pub(super) fn remove(&self, key: &K) {
-        self.entries.remove(key);
+        let failed = matches!(outcome, CallOutcome::Degraded(_));
+        let slot = MemoSlot {
+            fetched_at: Instant::now(),
+            outcome,
+        };
+        match self.entries.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(slot);
+            }
+            Entry::Occupied(mut entry) => {
+                let kept = failed
+                    && matches!(entry.get().outcome, CallOutcome::Definitive(_))
+                    && self.is_fresh(entry.get());
+                if !kept {
+                    entry.insert(slot);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -272,7 +280,7 @@ where
     /// Creates an empty, empty-in-flight memo governed by `policy`.
     pub(super) fn new(policy: TtlPolicy) -> Self {
         Self {
-            memo: TtlMemo::new(policy),
+            memo: TtlMemo::new(policy, super::MAX_MEMO_ENTRIES),
             in_flight: DashMap::new(),
         }
     }
@@ -526,6 +534,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failure_does_not_replace_a_fresh_answer() {
+        let memo: TtlMemo<u32, u32> = TtlMemo::new(
+            TtlPolicy::new(Duration::from_secs(60), Duration::from_secs(60)),
+            8,
+        );
+        memo.insert(1, CallOutcome::Definitive(5));
+        memo.insert(1, CallOutcome::Degraded(0));
+        assert_matches!(memo.get_fresh(&1), Some(CallOutcome::Definitive(5)));
+
+        memo.insert(2, CallOutcome::Degraded(0));
+        memo.insert(2, CallOutcome::Definitive(7));
+        assert_matches!(memo.get_fresh(&2), Some(CallOutcome::Definitive(7)));
+    }
+
     #[tokio::test]
     async fn get_or_fetch_exhaustion_returns_degraded_default() {
         let in_flight: DashMap<u32, watch::Receiver<Slot<CallOutcome<u32>>>> = DashMap::new();
@@ -537,10 +560,10 @@ mod tests {
         in_flight.insert(1u32, rx);
 
         let memo = CoalescedMemo::<u32, u32> {
-            memo: TtlMemo::new(TtlPolicy::new(
-                Duration::from_secs(60),
-                Duration::from_secs(60),
-            )),
+            memo: TtlMemo::new(
+                TtlPolicy::new(Duration::from_secs(60), Duration::from_secs(60)),
+                super::super::MAX_MEMO_ENTRIES,
+            ),
             in_flight,
         };
 

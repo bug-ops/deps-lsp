@@ -266,8 +266,9 @@ pub use dependency_cap::{
     DependencyBudget, DependencyTruncation, InvalidDeclarationBudget, MAX_DEPENDENCIES_PER_DOCUMENT,
 };
 pub use deps_dev::{
-    DepsDevClient, FetchCompleteness, GossipCooldown, GossipFindings, GossipLowUsage,
-    GossipRiskLevel, ProvenanceStatus, ScorecardSummary, SupplyChainTrustSignal, TyposquatSignal,
+    DepsDevClient, FetchCompleteness, GossipCooldown, GossipFindings, GossipFindingsMap,
+    GossipLowUsage, GossipRiskLevel, GossipVersionLookup, PackageGossipFindings, ProvenanceStatus,
+    ScorecardSummary, SupplyChainTrustSignal, TyposquatSignal, merge_gossip_findings,
 };
 pub use detached_flight::{FlightEnd, FlightHandle, SingleFlight};
 pub use diagnostic::QUARANTINED_DIAGNOSTIC_CODE;

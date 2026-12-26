@@ -1,5 +1,6 @@
 //! Lock-file and in-use dependency version resolution.
 
+use deps_core::BuildVariant;
 use deps_core::CachedVersionsMap;
 use deps_core::ConcreteVersion;
 use deps_core::Ecosystem;
@@ -14,7 +15,7 @@ use deps_core::ecosystem::declares_checked_version;
 use deps_core::fs_probe::WalkGaps;
 use deps_core::lockfile::{LockFileCache, LockFileProvider};
 use deps_core::lsp_helpers::PackageNaming;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -87,6 +88,119 @@ pub fn collect_in_use_versions(
     map
 }
 
+/// The in-use versions of each build a package is declared in.
+pub type BuildsInUse = HashMap<NormalizedName, BTreeMap<BuildVariant, Vec<ConcreteVersion>>>;
+
+/// The versions a manifest uses: per package and, for each build a declaration names
+/// ([`RequirementResolution::build_variant`](deps_core::lsp_helpers::RequirementResolution::build_variant)), per build.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::test_util::{stub_document, stub_parse_result};
+/// use deps_engine::classify::resolved::collect_manifest_in_use;
+/// use std::collections::HashMap;
+///
+/// let document = stub_document(stub_parse_result(1));
+///
+/// let in_use = collect_manifest_in_use(document.as_ref(), &HashMap::new(), &HashMap::new());
+///
+/// // The stub ecosystem has no builds.
+/// assert!(in_use.builds.is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestInUse {
+    /// Per package, as [`collect_in_use_versions`] returns it.
+    pub packages: HashMap<NormalizedName, Vec<ConcreteVersion>>,
+    /// Only the packages with a declaration that names a build.
+    pub builds: BuildsInUse,
+}
+
+/// The in-use versions a fetch reads: a [`ManifestInUse`], or a plain per-package map, which
+/// names no builds.
+#[derive(Debug, Clone, Copy)]
+pub struct InUseView<'a> {
+    pub(crate) packages: &'a HashMap<NormalizedName, Vec<ConcreteVersion>>,
+    pub(crate) builds: Option<&'a BuildsInUse>,
+}
+
+impl<'a> From<&'a ManifestInUse> for InUseView<'a> {
+    fn from(in_use: &'a ManifestInUse) -> Self {
+        Self {
+            packages: &in_use.packages,
+            builds: Some(&in_use.builds),
+        }
+    }
+}
+
+impl<'a> From<&'a HashMap<NormalizedName, Vec<ConcreteVersion>>> for InUseView<'a> {
+    fn from(packages: &'a HashMap<NormalizedName, Vec<ConcreteVersion>>) -> Self {
+        Self {
+            packages,
+            builds: None,
+        }
+    }
+}
+
+/// [`collect_in_use_versions`] together with the in-use versions of each declared build.
+///
+/// A build's versions are those of the declarations that name it. One whose lock entry names
+/// another build (a lock file that holds one version for both) counts as declared.
+pub fn collect_manifest_in_use(
+    document: &dyn deps_core::ParsedManifest,
+    resolved_versions: &ResolvedVersionsMap,
+    resolved_version_candidates: &ResolvedCandidatesMap,
+) -> ManifestInUse {
+    let packages =
+        collect_in_use_versions(document, resolved_versions, resolved_version_candidates);
+    let ecosystem = document.ecosystem_id();
+    let mut builds = BuildsInUse::new();
+    let mut memo = deps_core::lsp_helpers::LockSelectionMemo::default();
+    let unlocked = ResolvedVersionsMap::new();
+    document.for_each_formatted_dependency(&mut |bound| {
+        let (dep, formatter) = (bound.dependency(), bound.formatter());
+        if !declares_checked_version(dep)
+            || !formatter.source_is_public_registry_content(&dep.source())
+        {
+            return;
+        }
+        let Some(build) = dep
+            .version_requirement()
+            .and_then(|requirement| formatter.build_variant(requirement.as_str()))
+        else {
+            return;
+        };
+        let key = PackageKey::new(dep.name(), formatter);
+        let used = bound.resolve_in_use_versions_memoized(
+            &key,
+            resolved_versions,
+            Some(resolved_version_candidates),
+            ecosystem,
+            &mut memo,
+        );
+        let used = used.map(deps_core::lsp_helpers::InUseVersions::into_primary);
+        let names_another = used.as_ref().is_some_and(|version| {
+            formatter
+                .build_variant(version.as_str())
+                .is_some_and(|other| other != build)
+        });
+        let used = if names_another {
+            bound
+                .resolve_in_use_versions(&key, &unlocked, None, ecosystem)
+                .map(deps_core::lsp_helpers::InUseVersions::into_primary)
+        } else {
+            used
+        };
+        builds
+            .entry(key.normalized().clone())
+            .or_default()
+            .entry(build)
+            .or_default()
+            .extend(used);
+    });
+    ManifestInUse { packages, builds }
+}
+
 /// Builds `normalized_name -> [version_requirement, ...]` for every dependency in `pr`, one
 /// entry per occurrence across every spelling of the name — the shape `DependencyDiff::compute`
 /// needs.
@@ -154,7 +268,9 @@ pub fn dependency_version_map(
 ///
 /// let cached = cached_versions_from_lockfile(&resolved);
 ///
-/// let serde = cached.get(&NormalizedName::for_test("serde")).unwrap();
+/// let serde = cached
+///     .get(&NormalizedName::for_test("serde"))
+///     .unwrap();
 /// assert_eq!(serde.latest, "1.0.195");
 /// assert!(serde.available.is_empty());
 /// ```
@@ -1107,6 +1223,83 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 );
             }
             other => panic!("expected LockfileLoad::Loaded, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "gradle")]
+    mod builds {
+        use super::*;
+        use crate::setup::{GradleFormatter, parse_gradle};
+
+        const JRE: BuildVariant = BuildVariant::new("jre");
+        const ANDROID: BuildVariant = BuildVariant::new("android");
+
+        fn in_use(declarations: &[&str], locked: Option<&str>) -> ManifestInUse {
+            let lines: Vec<_> = declarations
+                .iter()
+                .map(|version| format!("    implementation 'com.google.guava:guava:{version}'"))
+                .collect();
+            let content = format!("dependencies {{\n{}\n}}\n", lines.join("\n"));
+            let uri = deps_core::test_util::test_uri("/test/build.gradle");
+            let document = deps_core::test_util::stub_document_with(
+                parse_gradle(&content, &uri).expect("valid build script"),
+                GradleFormatter,
+                EcosystemId::Gradle,
+            );
+            let resolved = locked
+                .map(|version| {
+                    let name = deps_core::NormalizedName::for_test("com.google.guava:guava");
+                    (name, ConcreteVersion::new(version))
+                })
+                .into_iter()
+                .collect();
+            collect_manifest_in_use(document.as_ref(), &resolved, &HashMap::new())
+        }
+
+        fn builds(in_use: &ManifestInUse) -> Vec<(BuildVariant, Vec<&str>)> {
+            in_use
+                .builds
+                .values()
+                .flatten()
+                .map(|(build, versions)| {
+                    (
+                        *build,
+                        versions.iter().map(ConcreteVersion::as_str).collect(),
+                    )
+                })
+                .collect()
+        }
+
+        #[test]
+        fn two_declared_builds_keep_their_own_versions() {
+            let in_use = in_use(&["33.0.0-jre", "32.0.0-android"], None);
+
+            assert_eq!(
+                builds(&in_use),
+                [(ANDROID, vec!["32.0.0-android"]), (JRE, vec!["33.0.0-jre"]),]
+            );
+        }
+
+        #[test]
+        fn a_lock_entry_of_another_build_counts_as_declared() {
+            let in_use = in_use(&["33.0.0-jre", "32.0.0-android"], Some("33.1.0-jre"));
+
+            assert_eq!(
+                builds(&in_use),
+                [(ANDROID, vec!["32.0.0-android"]), (JRE, vec!["33.1.0-jre"]),]
+            );
+        }
+
+        /// A declaration naming no build leaves the other one to be judged on its own.
+        #[test]
+        fn a_declaration_naming_no_build_adds_none() {
+            for declarations in [&["33.0.0-android"][..], &["33.0.0-android", "31.0"]] {
+                assert_eq!(
+                    builds(&in_use(declarations, None)),
+                    [(ANDROID, vec!["33.0.0-android"])],
+                    "{declarations:?}"
+                );
+            }
         }
     }
 }

@@ -3374,7 +3374,7 @@ mod tests {
         let (client, config) = create_test_client_and_config();
 
         let background = async {
-            let _ = handle_completion(state, params, client, config).await;
+            let _ = Box::pin(handle_completion(state, params, client, config)).await;
         };
 
         assert!(

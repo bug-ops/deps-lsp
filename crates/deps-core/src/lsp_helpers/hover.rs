@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tower_lsp_server::ls_types::Position;
 
-use crate::deps_dev::DepsDevScope;
+use crate::deps_dev::{DepsDevScope, GossipVersionLookup};
 use crate::ecosystem::declares_checked_version;
 use crate::edit::requirement_is_placeholder_for;
 use crate::hover::Hover;
@@ -19,7 +19,7 @@ use super::diagnostics::{MAX_DIAGNOSTIC_NAME_CHARS, MAX_DIAGNOSTIC_VALUE_CHARS};
 // Only referenced from this module's own tests now that the corresponding
 // `push_*_hover_section` functions go through a `FieldKind` instead of the raw
 // constant (#1310).
-use super::code_actions::{FetchedVersions, code_actions_offered};
+use super::code_actions::{FetchedVersions, OfferLookup, OfferedFindings, code_actions_offered};
 #[cfg(test)]
 use super::diagnostics::{MAX_DIAGNOSTIC_PROSE_CHARS, MAX_VERSION_DIAGNOSTIC_CHARS};
 use super::hover_markdown::{FieldKind, HoverMarkdown};
@@ -52,7 +52,7 @@ const DEPS_DEV_WAIT_BUDGET: Duration = Duration::from_millis(700);
 /// [`DEPS_DEV_WAIT_BUDGET`] (spec 072 §1 — no shared-deadline machinery), since hover's
 /// cooldown callout no longer waits on anything live at all; this is the *only* remaining
 /// live GOSSIP fetch on the hover request path.
-const GOSSIP_WAIT_BUDGET: Duration = Duration::from_millis(700);
+pub(super) const GOSSIP_WAIT_BUDGET: Duration = Duration::from_millis(700);
 
 /// Computes the age (in seconds) of one "Recent versions" hover entry, for
 /// [`HoverMarkdown::push_relative_age`].
@@ -120,7 +120,7 @@ where
     // Issue #1456, spec 072 FR-005: hover's only remaining *live* GOSSIP fetch (cooldown
     // is sourced synchronously from `versions.gossip_prefetch` below instead) — spawned
     // here, alongside `trust_handle`, so the two overlap rather than stack.
-    let gossip_handle = spawn_gossip_low_usage_fetch(dep, &versions, formatter, &key);
+    let gossip_handle = spawn_gossip_low_usage_fetch(parse_result, dep, &versions, formatter, &key);
 
     // `now` is caller-supplied (#227 M4), not `PublishTime::now()`, so tests can pin an exact
     // cooldown-boundary instant and every age in this response is aged consistently.
@@ -141,16 +141,20 @@ where
         (None, None, None)
     };
     let available_versions = fetched.as_ref().and_then(|f| f.live().cloned());
-
-    // FR-014: a resolved-but-not-default-registry source (e.g. Cargo's `AlternateRegistry`)
-    // must not link to the ecosystem's default registry — misleading confirmation once live
-    // version data renders below. `.filter(|u| !u.is_empty())` is defense-in-depth (#474)
-    // against a dead `[name]()` link if an ecosystem forgets `suppress_package_url`.
-    let url = (!name_is_template && !formatter.suppress_package_url(&dep_source))
-        .then(|| formatter.package_url(dep.name()))
-        .filter(|u| !u.is_empty());
+    // Started as soon as the catalog is known, to overlap the other deps.dev waits.
+    let offers = OfferLookup::new(
+        parse_result,
+        dep,
+        versions,
+        freshness,
+        available_versions.as_deref(),
+        registry,
+        formatter,
+    )
+    .map(|lookup| tokio::spawn(lookup.run()));
 
     let mut markdown = HoverMarkdown::new();
+    let url = registry_link(dep, &dep_source, name_is_template, formatter);
     push_header_hover_section(&mut markdown, dep, url.as_deref());
 
     // A version selector is not a version in use: no `Current`, `Latest`, cooldown, hold or
@@ -162,7 +166,7 @@ where
 
     push_markers_hover_section(&mut markdown, dep);
 
-    let cached_latest = resolvable.then(|| versions.cached_for(&key)).flatten();
+    let cached_latest = versions.cached_for(&key).filter(|_| resolvable);
     let latest = pick_latest(
         registry,
         dep,
@@ -236,7 +240,7 @@ where
     push_trust_signal_hover_section(&mut markdown, trust_signal.as_ref());
     push_gossip_low_usage_hover_section(&mut markdown, gossip_low_usage.as_ref());
 
-    let licenses = LicenseContext {
+    LicenseContext {
         dep,
         key: &key,
         versions: &versions,
@@ -247,15 +251,7 @@ where
         latest_line,
         live_latest_idx: latest.live_idx,
     }
-    .resolve();
-    if !suppressed.contains(SuppressionKind::License) {
-        push_license_hover_section(
-            &mut markdown,
-            &licenses.resolved,
-            licenses.latest.as_deref(),
-            licenses.is_detected,
-        );
-    }
+    .push(&mut markdown, suppressed);
 
     // `!v.is_empty()`, not just `Some(_)` (#550): a resolvable source's live fetch can
     // succeed with a genuinely empty list — e.g. a real GitHub repository whose only
@@ -276,22 +272,78 @@ where
         .push(&mut markdown);
     }
 
-    let offline = versions.network.is_offline();
-    let code_actions = code_actions_state(
+    FooterContext {
         parse_result,
         dep,
-        package_wide,
-        fetched.as_ref(),
+        versions: package_wide,
+        fetched,
+        offers,
         freshness,
         registry,
         formatter,
-    );
-    push_cmd_dot_footer_hover_section(&mut markdown, code_actions);
-
-    push_offline_footer_hover_section(&mut markdown, resolvable, offline);
-    push_skip_reason_footer_hover_section(&mut markdown, resolvable, offline, vuln_outcome);
+        resolvable,
+        vuln_outcome,
+    }
+    .push(&mut markdown)
+    .await;
 
     Some(markdown.finish(Some(dep.name_range())))
+}
+
+/// What the hover's footers are decided from.
+struct FooterContext<'a, P: TypedParseResult, R: ?Sized, F> {
+    parse_result: &'a P,
+    dep: &'a P::Dep,
+    versions: VersionData<'a>,
+    fetched: Option<FetchedVersions>,
+    offers: Option<tokio::task::JoinHandle<OfferedFindings>>,
+    freshness: crate::freshness::FreshnessSettings,
+    registry: &'a R,
+    formatter: &'a F,
+    resolvable: bool,
+    vuln_outcome: Option<&'a ScanOutcome>,
+}
+
+impl<P, R, F> FooterContext<'_, P, R, F>
+where
+    P: TypedParseResult,
+    R: Registry + ?Sized,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
+    async fn push(self, markdown: &mut HoverMarkdown) {
+        // A panicked lookup answers nothing, like one that ran out of time.
+        let offered = match self.offers {
+            Some(offers) => Some(offers.await.unwrap_or_default()),
+            None => None,
+        };
+        let offers_checked = offered.as_ref().is_none_or(|offered| offered.answered);
+        let fetched = self
+            .fetched
+            .map(|fetched| fetched.with_offers_checked(offers_checked));
+        let findings = offered.map(|offered| offered.over(self.versions.gossip_prefetch));
+        let versions = findings.as_ref().map_or(self.versions, |findings| {
+            self.versions.with_gossip_prefetch(findings)
+        });
+        let code_actions = code_actions_state(
+            self.parse_result,
+            self.dep,
+            versions,
+            fetched.as_ref(),
+            self.freshness,
+            self.registry,
+            self.formatter,
+        );
+        push_cmd_dot_footer_hover_section(markdown, code_actions);
+
+        let offline = self.versions.network.is_offline();
+        push_offline_footer_hover_section(markdown, self.resolvable, offline);
+        push_skip_reason_footer_hover_section(
+            markdown,
+            self.resolvable,
+            offline,
+            self.vuln_outcome,
+        );
+    }
 }
 
 /// Whether the `Cmd+.` footer may advertise an update action for `dep`.
@@ -472,9 +524,9 @@ fn current_version_text<'a, F: DependencyFormatter>(
     }
 }
 
-/// Issue #1456, spec 072 FR-008: a gossip prefetch hit is only trustworthy when its own recorded
-/// version exactly matches the latest version — no live network wait, this is a synchronous
-/// read of the document-level prefetch populated ahead of time.
+/// Issue #1456, spec 072 FR-008: a GOSSIP finding belongs to one exact version, so only the one
+/// recorded for the latest version counts. A synchronous read of the findings this hover holds,
+/// with the local window deciding where there is none.
 fn latest_cooldown_precedence(
     freshness: crate::freshness::FreshnessSettings,
     latest_line: Option<(&str, Option<PublishTime>)>,
@@ -647,7 +699,7 @@ async fn pick_latest<R: Registry + ?Sized>(
 /// failure — FR-006 must hold here too.
 async fn await_trust_and_gossip(
     trust_handle: Option<tokio::task::JoinHandle<Option<SupplyChainTrustSignal>>>,
-    gossip_handle: Option<tokio::task::JoinHandle<Option<crate::GossipFindings>>>,
+    gossip_handle: Option<tokio::task::JoinHandle<Option<GossipLowUsage>>>,
 ) -> (Option<SupplyChainTrustSignal>, Option<GossipLowUsage>) {
     let trust_signal = match trust_handle {
         Some(handle) => match tokio::time::timeout(DEPS_DEV_WAIT_BUDGET, handle).await {
@@ -658,7 +710,7 @@ async fn await_trust_and_gossip(
     };
     let gossip_low_usage = match gossip_handle {
         Some(handle) => match tokio::time::timeout(GOSSIP_WAIT_BUDGET, handle).await {
-            Ok(Ok(findings)) => findings.and_then(|f| f.low_usage),
+            Ok(Ok(low_usage)) => low_usage,
             Ok(Err(_)) | Err(_) => None,
         },
         None => None,
@@ -687,6 +739,19 @@ struct HoverLicenses {
 }
 
 impl<F: DependencyFormatter> LicenseContext<'_, '_, F> {
+    fn push(&self, markdown: &mut HoverMarkdown, suppressed: super::SuppressedKinds) {
+        if suppressed.contains(SuppressionKind::License) {
+            return;
+        }
+        let licenses = self.resolve();
+        push_license_hover_section(
+            markdown,
+            &licenses.resolved,
+            licenses.latest.as_deref(),
+            licenses.is_detected,
+        );
+    }
+
     fn resolve(&self) -> HoverLicenses {
         // #204 (spec 010): resolved-version license first tries the already-fetched
         // `available` list, then falls back to `trust_signal`'s `licenses`
@@ -844,39 +909,70 @@ fn spawn_trust_signal_fetch<F: DependencyFormatter>(
 }
 
 /// Spawns hover's live, version-scoped GOSSIP low-usage fetch (issue #1456, spec 072
-/// FR-005) as a detached background task — the pinned/resolved version may not be the
-/// package's `defaultVersion`, so [`VersionData::gossip_prefetch`]'s document-level
-/// prefetch cannot cover it.
+/// FR-005) as a detached background task — the pinned/resolved version may not be one the
+/// document's [`VersionData::gossip_prefetch`] holds findings for.
 ///
 /// Gated on `versions.gossip_client` — a **separate** field from [`VersionData::trust`]
 /// (per that field's doc), so `GossipConfig.enabled` and `SupplyChainConfig.enabled` stay
-/// independently switchable — plus every gate [`spawn_trust_signal_fetch`] already applies
-/// (`network.offline` is not set, the source resolves against a public registry, the
-/// ecosystem is `deps_dev_system`-covered, and a concrete in-use version exists).
-fn spawn_gossip_low_usage_fetch<F: DependencyFormatter>(
+/// independently switchable — plus every gate [`GossipVersionLookup::new`] applies and a
+/// concrete in-use version.
+fn spawn_gossip_low_usage_fetch<P, F>(
+    parse_result: &P,
     dep: &F::Dep,
     versions: &VersionData<'_>,
     formatter: &F,
     key: &PackageKey,
-) -> Option<tokio::task::JoinHandle<Option<crate::GossipFindings>>> {
-    versions.gossip_client.and_then(|client| {
-        let ecosystem = versions.ecosystem?;
-        let target = DepsDevScope::new(ecosystem, versions.network)?.target(dep, formatter)?;
-        let version = resolve_in_use_version(
-            dep,
-            key,
-            versions.resolved_map(),
-            versions.candidates_map(),
-            formatter,
-            ecosystem,
-        )?;
-        let client = Arc::clone(client);
-        Some(tokio::spawn(async move {
-            client
-                .gossip_findings_for_version(&target, version.as_str())
-                .await
-        }))
-    })
+) -> Option<tokio::task::JoinHandle<Option<GossipLowUsage>>>
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+{
+    let ecosystem = versions.ecosystem?;
+    let lookup = GossipVersionLookup::new(
+        ecosystem,
+        parse_result,
+        formatter,
+        versions.network,
+        versions.gossip_client,
+    )?;
+    let version = resolve_in_use_version(
+        dep,
+        key,
+        versions.resolved_map(),
+        versions.candidates_map(),
+        formatter,
+        ecosystem,
+    )?;
+    let name = key.normalized().clone();
+    Some(tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + GOSSIP_WAIT_BUDGET;
+        let mut findings = lookup
+            .fetch(&[(name.clone(), version.clone())], deadline)
+            .await;
+        findings
+            .remove(&name)?
+            .for_version(version.as_str())?
+            .low_usage
+            .clone()
+    }))
+}
+
+/// The registry page the hover header links to.
+///
+/// A resolved-but-not-default-registry source (e.g. Cargo's `AlternateRegistry`, FR-014) must
+/// not link to the ecosystem's default registry: misleading confirmation once live version
+/// data renders below.
+fn registry_link<F: DependencyFormatter>(
+    dep: &F::Dep,
+    source: &crate::DependencySource,
+    name_is_template: bool,
+    formatter: &F,
+) -> Option<String> {
+    // The emptiness filter is defense-in-depth (#474) against a dead `[name]()` link if an
+    // ecosystem forgets `suppress_package_url`.
+    (!name_is_template && !formatter.suppress_package_url(source))
+        .then(|| formatter.package_url(dep.name()))
+        .filter(|url| !url.is_empty())
 }
 
 /// Appends the hover header: the dependency name, linked to its registry page when
@@ -4888,6 +4984,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4942,6 +5039,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -4990,6 +5088,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5004,7 +5103,8 @@ mod tests {
                     crate::GossipRiskLevel::High,
                 )),
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let hover = generate_hover(
@@ -5049,6 +5149,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5094,6 +5195,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5107,7 +5209,8 @@ mod tests {
                     crate::GossipRiskLevel::High,
                 )),
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let hover = generate_hover(
@@ -5184,6 +5287,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5233,6 +5337,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5283,6 +5388,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -5357,6 +5463,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8120,7 +8227,7 @@ mod tests {
                 .create_async()
                 .await;
             let findings_call = server
-                .mock("GET", mockito::Matcher::Regex("^/v3alpha/.*".into()))
+                .mock("POST", "/v3alpha/findingsbatch")
                 .with_status(404)
                 .expect(expected_calls)
                 .create_async()
@@ -8738,6 +8845,97 @@ mod tests {
                     !actions.is_empty(),
                     "{}: footer must match code actions {actions:?}; hover: {}",
                     scenario.name,
+                    hover.markdown()
+                );
+            }
+        }
+
+        /// What deps.dev does with the findings request for the only newer version.
+        #[derive(Debug, Clone, Copy)]
+        enum DepsDev {
+            Settled,
+            Cooling,
+            Silent,
+        }
+
+        #[tokio::test]
+        async fn footer_never_promises_a_version_deps_dev_has_not_cleared() {
+            for (deps_dev_answer, footer, actions_offered) in [
+                (DepsDev::Settled, true, true),
+                (DepsDev::Cooling, false, false),
+                (DepsDev::Silent, false, true),
+            ] {
+                let (mut server, deps_dev) = deps_dev_mock_client().await;
+                let deps_dev = std::sync::Arc::new(deps_dev);
+                let key = serde_json::json!({"system": "CARGO", "name": "pkg", "version": "1.2.3"});
+                let findings = match deps_dev_answer {
+                    DepsDev::Cooling => serde_json::json!([{
+                        "type": "COOLDOWN",
+                        "risk": "RISK_HIGH",
+                        "cooldownContext": {"end": "2100-01-01T00:00:00Z"},
+                    }]),
+                    DepsDev::Settled | DepsDev::Silent => serde_json::json!([]),
+                };
+                let body = serde_json::json!({"responses": [{
+                    "request": {"versionKey": key},
+                    "findings": {
+                        "versionKey": key,
+                        "requestedVersion": {"versionKey": key, "findings": findings},
+                    },
+                }]})
+                .to_string();
+                let delay = match deps_dev_answer {
+                    DepsDev::Silent => GOSSIP_WAIT_BUDGET * 4,
+                    DepsDev::Settled | DepsDev::Cooling => Duration::ZERO,
+                };
+                let _findings = server
+                    .mock("POST", "/v3alpha/findingsbatch")
+                    .with_chunked_body(move |writer| {
+                        std::thread::sleep(delay);
+                        writer.write_all(body.as_bytes())
+                    })
+                    .create_async()
+                    .await;
+
+                let (dep, version_range, content) = vulnerable_dep("1.0.0");
+                let parse_result = MockParseResult {
+                    deps: vec![dep],
+                    uri: crate::test_util::test_uri("/test/Cargo.toml"),
+                };
+                let cached = HashMap::new();
+                let resolved = HashMap::new();
+                let versions = VersionData::new(&cached, &resolved)
+                    .with_ecosystem(crate::EcosystemId::Cargo)
+                    .with_gossip_client(&deps_dev);
+                let registry = live_versions();
+
+                let hover = generate_hover(
+                    &parse_result,
+                    Position::new(0, 1).into(),
+                    versions,
+                    registry.as_ref(),
+                    &MOCK_FORMATTER,
+                    crate::FreshnessSettings::default(),
+                    PublishTime::now(),
+                )
+                .await
+                .expect("hover should be generated");
+                let actions = crate::lsp_helpers::generate_code_actions(
+                    &parse_result,
+                    version_range.start,
+                    parse_result.uri(),
+                    versions,
+                    crate::FreshnessSettings::default(),
+                    &content,
+                    registry.as_ref(),
+                    &MOCK_FORMATTER,
+                )
+                .await;
+
+                assert_eq!(
+                    (hover.markdown().contains(FOOTER), !actions.is_empty()),
+                    (footer, actions_offered),
+                    "{deps_dev_answer:?}: {actions:?}; hover: {}",
                     hover.markdown()
                 );
             }

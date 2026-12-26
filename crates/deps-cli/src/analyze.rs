@@ -18,15 +18,16 @@ use deps_core::osv::{
 };
 use deps_core::policy_config::FETCH_TIMEOUT_CEILING;
 use deps_core::{
-    Ecosystem, EcosystemId, FallbackView, GossipFindings, LicenseSource, NormalizedName,
-    PublishTime, VersionData,
+    Ecosystem, EcosystemId, FallbackView, GossipFindingsMap, GossipVersionLookup, LicenseSource,
+    NormalizedName, PublishTime, VersionData, merge_gossip_findings,
 };
 use deps_engine::classify::diff::{
     merge_deprecations_after_fetch, merge_lookup_misses_after_fetch, merge_quarantines_after_fetch,
 };
 use deps_engine::classify::fetch::{
-    apply_fetch_outcomes, fetch_latest_versions_parallel, prepare_fetch,
+    FetchGossip, apply_fetch_outcomes, fetch_latest_versions_parallel, prepare_fetch,
 };
+use deps_engine::classify::gossip::{SettleDocument, settle_gossip_findings};
 use deps_engine::classify::license::prefetch_tier3_licenses;
 use deps_engine::classify::osv::{
     build_fallback_check_targets, build_latest_check_targets, build_scan_targets,
@@ -87,9 +88,8 @@ pub struct AnalysisScope {
     /// `[freshness].enabled`** — spec 074 FR-002/FR-009/NFR-004 enumerate GOSSIP's gates
     /// exhaustively (`[gossip].enabled`, not offline, a `deps_dev_system`-covered ecosystem, a
     /// public-registry-content source) and never include freshness; GOSSIP and the local
-    /// `freshness.cooldown_secs` heuristic are deliberately independent signals (NFR-004),
-    /// mirroring `deps-lsp`'s own `run_gossip_prefetch`, which likewise gates only on
-    /// `gossip_checks()`. `false` under `update --security-only`: that mode's fix
+    /// `freshness.cooldown_secs` heuristic are deliberately independent signals (NFR-004).
+    /// `false` under `update --security-only`: that mode's fix
     /// target comes from the advisory's `recommended_fix()`, never the freshness/GOSSIP-filtered
     /// registry pick (FR-014), so the prefetch's result would never be read — an avoidable
     /// network call.
@@ -209,7 +209,7 @@ pub struct ManifestAnalysis {
     /// (`ManifestAnalysis::version_data` never called it before this field existed), so `check`
     /// and `update` consult the same [`deps_core::lsp_helpers::cooldown_disposition`] precedence
     /// end to end. Empty when GOSSIP is disabled/offline/unsupported, never absent.
-    pub gossip_findings: HashMap<NormalizedName, GossipFindings>,
+    pub gossip_findings: GossipFindingsMap,
     /// License data backfilled from the registry fetch (tier 1) and the tier-3 prefetch,
     /// keyed by normalized package name.
     pub licenses: HashMap<NormalizedName, Vec<String>>,
@@ -679,7 +679,7 @@ pub async fn analyze_manifest_at(
     // whose fix target never reads a GOSSIP-filtered `latest` at all) — see `AnalysisScope::gossip`'s
     // doc for why this is *not* additionally gated on `ctx.policy.freshness.enabled`.
     let gossip_client = (scope.gossip && ctx.policy.gossip.enabled).then_some(&ctx.deps_dev);
-    let gossip_findings = deps_core::lsp_helpers::fetch_gossip_findings_batch(
+    let mut gossip_findings = deps_core::lsp_helpers::fetch_gossip_findings_batch(
         ecosystem_id,
         parse_result.as_ref(),
         formatter,
@@ -687,6 +687,14 @@ pub async fn analyze_manifest_at(
         gossip_client,
     )
     .await;
+    // The batch above covers default versions; older ones are asked about one by one.
+    let gossip_lookup = GossipVersionLookup::new(
+        ecosystem_id,
+        parse_result.as_ref(),
+        formatter,
+        network,
+        gossip_client,
+    );
 
     let mut fetch_result = fetch_latest_versions_parallel(
         ecosystem_id,
@@ -699,9 +707,16 @@ pub async fn analyze_manifest_at(
         ctx.policy.cache.fetch_timeout,
         ctx.policy.cache.max_concurrent_fetches,
         &prep.selection_context,
-        Some(&gossip_findings),
+        FetchGossip {
+            known: Some(&gossip_findings),
+            lookup: gossip_lookup.as_ref(),
+        },
     )
     .await;
+    merge_gossip_findings(
+        &mut gossip_findings,
+        std::mem::take(&mut fetch_result.gossip_findings),
+    );
     forget_local_locked_misses(
         &mut fetch_result,
         &uri,
@@ -739,6 +754,23 @@ pub async fn analyze_manifest_at(
     merge_quarantines_after_fetch(&mut outcomes, &completed_names, fetch_result.quarantines);
     merge_lookup_misses_after_fetch(&mut outcomes, &attempted_names, fetch_result.lookup_misses);
     let cached_versions = fetch_result.versions;
+    if let Some(lookup) = &gossip_lookup {
+        let wait = ctx.policy.cache.fetch_timeout.as_duration();
+        settle_gossip_findings(
+            lookup,
+            SettleDocument {
+                manifest: parse_result.as_ref(),
+                cached_versions: &cached_versions,
+                resolved_versions: &resolved_versions,
+                resolved_version_candidates: &resolved_version_candidates,
+            },
+            ctx.policy.freshness.to_freshness(),
+            &mut gossip_findings,
+            &mut fetch_result.lookaheads,
+            tokio::time::Instant::now() + wait.min(FETCH_TIMEOUT_CEILING),
+        )
+        .await;
+    }
     // Tier-1 license backfill (issue #660/#661 precedent): populated for native-list
     // ecosystems (PyPI, Composer) whose registry response carries a license field.
     let mut licenses = fetch_result.licenses;

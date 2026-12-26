@@ -107,6 +107,13 @@ THEN it prints the same per-section "auto-discovered ... is ignored" style warni
 
 ## 3. Functional Requirements
 
+> [!info] Amended 2026-12-25 by [[072-deps-dev-gossip-signals/spec]] FR-006 and FR-008
+> - FR-002: findings are recorded per version. After the package batch, `check` and `update` settle each manifest: they ask about `latest` and, while the named version is held, about the named candidates.
+> - FR-003: the pick asks about a version newer than the protect floor before taking it, in the registry's selection order; the floor rules do not change, and without a floor the engine asks nothing. A Maven package declared as two builds is picked once per build.
+> - NFR-001: a manifest may need more than one batch (one per settle round, plus batches for newer picks); each version is asked once.
+> - NFR-003: candidate version numbers are disclosed as well as names.
+> - NFR-005 and SC-004: superseded, since a per-version `deps_dev` lookup was added.
+
 Resolved by direct code inspection of `crates/deps-engine/src/classify/fetch.rs`,
 `crates/deps-cli/src/{main,analyze,config}.rs`, and `crates/deps-core/src/{deps_dev,lsp_helpers}`
 during this spec session (2026-09-26) — see `plan.md` for exact call-site line numbers.

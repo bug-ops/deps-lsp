@@ -2209,20 +2209,16 @@ pub async fn fetch_typosquat_signals(
     }
 }
 
-/// Collects and batch-fetches GOSSIP cooldown/low-usage findings for every declared
-/// dependency of one document (issue #1456, spec 072).
+/// Collects and batch-fetches the package-level GOSSIP findings (those of each package's
+/// default version) for every declared dependency of one document (issue #1456, spec 072).
 ///
-/// The deps-lsp-facing counterpart of [`fetch_typosquat_signals`], but issuing ONE
-/// `GetFindingsBatch` POST for the whole document (via
-/// [`DepsDevClient::gossip_findings_batch`]) rather than one call per dependency.
+/// The counterpart of [`fetch_typosquat_signals`], but issuing ONE `GetFindingsBatch` POST
+/// for the whole document (via [`DepsDevClient::gossip_findings_batch`]) rather than one
+/// call per dependency. Findings for other versions come from
+/// [`crate::deps_dev::GossipVersionLookup`].
 ///
 /// **Not** called from this diagnostics pipeline itself (NFR-002, same rationale as
-/// [`fetch_typosquat_signals`]) — the sole caller is
-/// `deps-lsp::document::gossip_prefetch::run_gossip_prefetch`, a background
-/// document-lifecycle task that merges the result into `deps-lsp`'s own
-/// `DocumentState::signals.gossip_findings` map, from which
-/// [`crate::lsp_helpers::VersionData::gossip_prefetch`] is populated synchronously. `pub`,
-/// not `pub(crate)`: called from outside this crate (`deps-lsp`).
+/// [`fetch_typosquat_signals`]).
 ///
 /// Zero HTTP requests when `client` is `None` (`policy.gossip.enabled` is `false`),
 /// `network` is [`NetworkMode::Offline`](crate::NetworkMode::Offline), or `ecosystem_id`
@@ -2238,7 +2234,7 @@ pub async fn fetch_gossip_findings_batch(
     formatter: &dyn EcosystemFormatter,
     network: crate::NetworkMode,
     client: Option<&Arc<DepsDevClient>>,
-) -> HashMap<NormalizedName, crate::GossipFindings> {
+) -> crate::GossipFindingsMap {
     let Some(client) = client else {
         return HashMap::new();
     };
@@ -2250,38 +2246,6 @@ pub async fn fetch_gossip_findings_batch(
     };
 
     client.gossip_findings_batch(&targets).await
-}
-
-/// Force-refetches GOSSIP findings for `keys` under `ecosystem_id`'s deps.dev system,
-/// bypassing the per-package memo (issue #1456, spec 072 FR-011/M21).
-///
-/// The deps-lsp-facing counterpart of [`fetch_gossip_findings_batch`] (which encapsulates
-/// the same `EcosystemId` -> deps.dev `system` mapping `deps_dev_system` is
-/// `pub(crate)`-only for), for a caller that has already detected a version-equality
-/// mismatch (FR-008) via `DocumentState::signals.gossip_findings` and knows the normal
-/// memo-respecting path would just return the same stale answer.
-///
-/// The request carries each key's declared spelling; the result is keyed by the normalized
-/// one, and a response for a name the request did not send is dropped.
-///
-/// Returns an empty map immediately, with no network call, when `ecosystem_id` isn't one of
-/// the eight deps.dev-covered ecosystems — the sole caller,
-/// `deps-lsp::document::gossip_prefetch`'s mismatch-detection function, is only ever able to
-/// populate `keys` from an ecosystem that already had `gossip_findings` entries in the
-/// first place, so this early-out is defensive, not expected to fire in practice.
-pub async fn force_refresh_gossip_findings(
-    ecosystem_id: EcosystemId,
-    keys: &[PackageKey],
-    client: &Arc<DepsDevClient>,
-) -> HashMap<NormalizedName, crate::GossipFindings> {
-    let Some(scope) = DepsDevScope::new(ecosystem_id, crate::NetworkMode::Online) else {
-        return HashMap::new();
-    };
-    let Some(targets) = scope.readmit(keys) else {
-        return HashMap::new();
-    };
-
-    client.force_refresh_gossip_findings(&targets).await
 }
 
 /// R3a — package-level quarantine finding (#2324, PEP 792 `quarantined`).
@@ -5785,6 +5749,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7473,6 +7438,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7535,6 +7501,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7549,7 +7516,8 @@ mod tests {
                     risk: crate::GossipRiskLevel::High,
                 }),
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let diagnostics = generate_diagnostics_from_cache(
@@ -7605,6 +7573,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7621,7 +7590,8 @@ mod tests {
                     risk: crate::GossipRiskLevel::High,
                 }),
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let diagnostics = generate_diagnostics_from_cache(
@@ -7679,6 +7649,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7704,7 +7675,8 @@ mod tests {
                     risk: crate::GossipRiskLevel::High,
                 }),
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let diagnostics = generate_diagnostics_from_cache(
@@ -7835,6 +7807,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -7900,6 +7873,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8094,6 +8068,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         // The lock file resolves this dependency to exactly the flagged `latest`.
@@ -8194,6 +8169,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         // The lock file resolves this dependency to exactly the flagged `latest`.
@@ -8296,6 +8272,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         // The lock file resolves this dependency to an older version than the flagged latest.
@@ -8683,6 +8660,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8838,6 +8816,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8849,7 +8828,8 @@ mod tests {
                 version: "2.0.0".to_string(),
                 cooldown: None,
                 low_usage: None,
-            },
+            }
+            .into(),
         );
 
         let diagnostics = generate_diagnostics_from_cache(
@@ -8907,6 +8887,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -8959,6 +8940,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -9015,6 +8997,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -9074,6 +9057,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let resolved_versions = HashMap::new();
@@ -9941,6 +9925,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m
@@ -10000,6 +9985,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m
@@ -10052,6 +10038,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m
@@ -10110,6 +10097,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m
@@ -10196,6 +10184,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m
@@ -11042,6 +11031,7 @@ mod tests {
                 missing_publish_time: None,
                 publish_times: std::sync::Arc::from(Vec::new()),
                 prereleases: std::sync::Arc::from(Vec::new()),
+                judged_builds: Arc::default(),
             },
         );
         let mut resolved_versions = HashMap::new();
@@ -12394,6 +12384,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12453,6 +12444,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12530,6 +12522,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12606,6 +12599,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12692,6 +12686,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12764,6 +12759,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12817,6 +12813,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12919,6 +12916,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -12987,6 +12985,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             let resolved_versions = HashMap::new();
@@ -14008,13 +14007,6 @@ mod tests {
                 )
                 .await;
                 assert!(gossip.is_empty());
-
-                let keys = [PackageKey::new(&PackageName::new(name), &MOCK_FORMATTER)];
-                assert!(
-                    force_refresh_gossip_findings(ecosystem, &keys, &client)
-                        .await
-                        .is_empty()
-                );
             }
             any_get.assert_async().await;
             any_post.assert_async().await;

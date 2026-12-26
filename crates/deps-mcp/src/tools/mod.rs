@@ -18,7 +18,7 @@ use deps_core::operator_routing::OperatorSetting;
 use deps_core::osv::GoIndexNotice;
 use deps_core::parser::DependencySource;
 use deps_core::{Ecosystem, EcosystemId, PackageKey, PublishTimeDemand, SelectionContext};
-use deps_engine::classify::fetch::fetch_latest_versions_parallel;
+use deps_engine::classify::fetch::{FetchGossip, fetch_latest_versions_parallel};
 use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -106,7 +106,7 @@ pub(crate) async fn list_versions(
         state.policy.cache.fetch_timeout,
         state.policy.cache.max_concurrent_fetches,
         &SelectionContext::none(),
-        None,
+        FetchGossip::default(),
     )
     .await;
     let Some(versions) = fetched.versions.remove(&normalized) else {

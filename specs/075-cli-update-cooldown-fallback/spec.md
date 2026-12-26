@@ -225,6 +225,9 @@ encoded here).
 > The "`deps-lsp` surfaces unchanged" statements (NFR-001, section 8 Never) no longer hold for
 > diagnostics, inlay hints, the bulk lens and code actions. The bulk lens skips held dependencies (#2192).
 
+> [!info] 2026-12-25
+> The `cooldown_disposition` gate of NFR-001 reads each version's own GOSSIP finding ([[072-deps-dev-gossip-signals/spec]] FR-008), so a fallback or update target is judged by the findings asked for it, and by the local window when there are none.
+
 ## 5. Data Model
 
 New, additive types in `deps_core::lsp_helpers` (unless noted):

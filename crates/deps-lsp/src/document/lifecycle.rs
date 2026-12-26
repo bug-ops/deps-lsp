@@ -7,13 +7,11 @@ use super::diff::{DeclaredRequirements, DependencyDiff, preserve_cache, reload_r
 use super::fetch::{
     fetch_failure_toast, fetch_registry_versions_for_change, merge_registry_fetch_result,
 };
-use super::gossip_prefetch::{
-    publicly_sourced_names, run_gossip_prefetch, spawn_gossip_mismatch_refetch_if_needed,
-};
+use super::gossip_settle::{publicly_sourced_names, settle_and_check};
 use super::loader::{MAX_FILE_SIZE, load_document_from_disk};
 use super::osv_scan::{
     OsvScanResult, osv_scan_plan_is_stale, rescan_osv_if_tag_index_now_warm, run_license_prefetch,
-    run_osv_phase_b_and_commit, run_osv_scan_phase_a,
+    run_osv_scan_phase_a,
 };
 use super::prefetch_support::PrefetchOutcome;
 use super::probes::spawn_background_probes;
@@ -38,7 +36,8 @@ use deps_core::VersionReq;
 use deps_core::ecosystem::declares_checked_version;
 use deps_core::policy_config::{FetchTimeout, OsvChecks};
 use deps_engine::classify::fetch::{
-    FailureSummary, FetchPreparation, FetchResult, fetch_latest_versions_parallel, prepare_fetch,
+    FailureSummary, FetchGossip, FetchPreparation, FetchResult, fetch_latest_versions_parallel,
+    prepare_fetch,
 };
 use deps_engine::classify::resolved::{
     cached_versions_from_lockfile, dependency_version_map, forget_local_locked_misses,
@@ -382,18 +381,6 @@ async fn run_document_open_background_task(
     )
     .await;
 
-    // GOSSIP pre-fetch (issue #1456, spec 072) — same detached, self-guarded shape as the
-    // typosquat pre-fetch above, including task tracking (finding #4).
-    spawn_and_track_gossip(
-        &uri,
-        &state,
-        &client,
-        &ecosystem,
-        &config,
-        diagnostics_snapshot.fetch_timeout,
-    )
-    .await;
-
     if let Some(failure) = state
         .with_document(&uri, |doc| doc.parse_failure().cloned())
         .flatten()
@@ -488,8 +475,8 @@ async fn run_document_open_background_task(
         diagnostics_snapshot.fetch_timeout,
         diagnostics_snapshot.max_concurrent_fetches,
         &selection_context,
-        // deps-lsp surfaces GOSSIP via its own prefetch (spec 072), not this filter (spec 074).
-        None,
+        // GOSSIP is settled after the fetch commits (`document::gossip_settle`).
+        FetchGossip::default(),
     )
     .await;
     drop(fetch_permit);
@@ -693,28 +680,14 @@ struct FetchTail<'a> {
     ceiling: diagnostics::CeilingBasis,
 }
 
-/// The tail of a task whose registry fetch just committed: refreshes the GOSSIP mismatch
-/// check, closes the progress report, toasts failures, then runs
-/// [`publish_after_prefetches`].
+/// The tail of a task whose registry fetch just committed: closes the progress report, toasts
+/// failures, then runs [`publish_after_prefetches`].
 async fn finish_after_fetch(
     progress: Option<RegistryProgress>,
     success: bool,
     failure_summary: Option<&FailureSummary>,
     tail: FetchTail<'_>,
 ) {
-    // Issue #1456, spec 072 FR-011/M21b: detect a GOSSIP version-equality mismatch now that
-    // `cached_versions` reflects this registry fetch's fresh latest — after any `get_mut`
-    // guard on the document has been dropped, since this call takes its own
-    // `with_document`/`get_mut` guards on potentially the same and other documents. `config`
-    // is the live config handle, so the eventual republish re-reads current settings.
-    spawn_gossip_mismatch_refetch_if_needed(
-        tail.uri,
-        tail.state,
-        tail.client,
-        tail.ecosystem,
-        tail.config,
-    );
-
     if let Some(progress) = progress {
         progress.end(success).await;
     }
@@ -742,7 +715,11 @@ async fn finish_after_fetch(
     publish_after_prefetches(tail).await;
 }
 
-/// Refreshes hints, joins the OSV and license pre-fetches, and publishes diagnostics.
+/// Refreshes hints, joins the OSV and license pre-fetches, settles GOSSIP findings, and
+/// publishes diagnostics.
+///
+/// With GOSSIP on, the publish waits for findings that are not memoized yet, at most the
+/// fetch timeout (spec 072 NFR-001).
 async fn publish_after_prefetches(tail: FetchTail<'_>) {
     let FetchTail {
         uri,
@@ -768,14 +745,15 @@ async fn publish_after_prefetches(tail: FetchTail<'_>) {
 
     // Join phase A (already running concurrently since it was spawned earlier) and, only now
     // that `cached_versions` holds the registry's actual latest (not the lockfile-seeded
-    // placeholder — critique S1), run phase B and commit before generating diagnostics.
-    await_and_commit_osv_phase_b(
-        osv_task,
+    // placeholder — critique S1), settle GOSSIP findings over it, then run phase B and commit
+    // before generating diagnostics.
+    settle_and_check(
         uri,
         state,
         client,
-        ecosystem.as_ref(),
+        ecosystem,
         fetch_timeout,
+        join_osv_phase_a(osv_task),
     )
     .await;
 
@@ -1812,31 +1790,6 @@ async fn refresh_and_maybe_spawn_typosquat(
     }
 }
 
-/// Spawns and tracks the GOSSIP pre-fetch (issue #1456, spec 072) — extracted from
-/// [`run_document_open_background_task`] and [`run_document_change_task`] (issue #1560):
-/// identical, unconditional shape in both.
-async fn spawn_and_track_gossip(
-    uri: &Uri,
-    state: &Arc<ServerState>,
-    client: &Client,
-    ecosystem: &Arc<dyn Ecosystem>,
-    config: &Arc<RwLock<DepsConfig>>,
-    fetch_timeout: FetchTimeout,
-) {
-    let gossip_generation = state.next_gossip_task_generation();
-    let gossip_task = spawn_gossip_prefetch_and_republish(
-        uri.clone(),
-        Arc::clone(state),
-        client.clone(),
-        Arc::clone(ecosystem),
-        Arc::clone(config),
-        fetch_timeout,
-    );
-    state
-        .track_gossip_task(uri.clone(), gossip_generation, gossip_task)
-        .await;
-}
-
 /// Background task spawned by [`handle_document_change`] once the new document state has
 /// been committed: reloads lock-file-resolved versions, then runs the OSV rescan
 /// concurrently with any registry fetch the diff calls for, and finally publishes the
@@ -1972,19 +1925,6 @@ async fn run_document_change_task(
         &live_config,
         config.diagnostics.fetch_timeout,
         false,
-    )
-    .await;
-
-    // GOSSIP pre-fetch (issue #1456, spec 072) — same unconditional, self-guarded,
-    // not-joined-before-publish shape as the typosquat pre-fetch above, including task
-    // tracking (finding #4).
-    spawn_and_track_gossip(
-        &uri,
-        &state,
-        &client,
-        &ecosystem,
-        &live_config,
-        config.diagnostics.fetch_timeout,
     )
     .await;
 
@@ -2144,52 +2084,22 @@ async fn reload_lockfile_for_change(
     }
 }
 
-/// Awaits the concurrently-spawned OSV phase-A scan, if one was started, and — when it
-/// produced a result — runs phase B against the now-resolved registry versions and commits
-/// the outcome. Shared by both branches of [`run_document_change_task`] (nothing to fetch
-/// vs. a full registry fetch), which otherwise diverge before OSV handling but must treat
-/// it identically.
-///
-/// Issue #1517 (design point 5): the caller's own inlay-hint/code-lens refresh notification
-/// fires *before* this function's phase-B commit lands (it must, to show hints as early as
-/// possible for everything else phase B doesn't touch) — a client that re-requests hints in
-/// response to that notification would otherwise render the pre-phase-B (possibly
-/// still-"safe"-looking) state until some unrelated later event happens to refresh again. This
-/// function fires a second refresh itself, after phase B actually commits, so a flagged/
-/// malicious "latest" phase B just found is reflected without waiting on that.
-async fn await_and_commit_osv_phase_b(
+/// Awaits a concurrently-spawned phase A task, if one was started.
+async fn join_osv_phase_a(
     osv_task: Option<JoinHandle<Option<OsvScanResult>>>,
-    uri: &Uri,
-    state: &Arc<ServerState>,
-    client: &Client,
-    ecosystem: &dyn Ecosystem,
-    fetch_timeout: FetchTimeout,
-) {
-    let Some(osv_task) = osv_task else {
-        return;
-    };
-    match osv_task.await {
-        Ok(Some(phase_a_result)) => {
-            let ecosystem_id = ecosystem.ecosystem_id();
-            run_osv_phase_b_and_commit(
-                uri,
-                state,
-                ecosystem_id,
-                ecosystem.formatter(),
-                fetch_timeout,
-                phase_a_result,
-            )
-            .await;
-            state.spawn_refresh_requests(client);
+) -> Option<OsvScanResult> {
+    match osv_task?.await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::warn!("OSV scan task failed: {e}");
+            None
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("OSV scan task failed: {e}"),
     }
 }
 
 /// Awaits a concurrently-spawned [`run_license_prefetch`] task, if one was started, so
 /// its commit lands before the caller's own diagnostics publish (round 3 finding #3) —
-/// mirrors [`await_and_commit_osv_phase_b`]'s join shape, minus the phase-B step
+/// mirrors [`join_osv_phase_a`]'s shape; there is no phase-B step, which
 /// `run_license_prefetch` doesn't have (it commits directly, no separate phase). `task`
 /// is `Option`-wrapped for the change-path call site, which only spawns the pre-fetch
 /// when a rescan is actually needed; the open-path call site always spawns one, so it
@@ -2203,38 +2113,33 @@ async fn await_license_prefetch(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// Shared spawn+republish scaffolding behind [`spawn_typosquat_prefetch_and_republish`] and
-/// [`spawn_gossip_prefetch_and_republish`] (issue #1476 finding #4): both pre-fetches are an
-/// opt-in, best-effort signal (NFR-001) run fully detached — never joined before the caller's
-/// own diagnostics publish — and, only if the pre-fetch actually commits a non-empty result,
-/// followed by their own `publish_document_diagnostics` call rather than blocking the publish
-/// the caller was already about to make. They differ only in which `prefetch` future they run
-/// and the `label` identifying them in the panic log.
+/// Spawns [`run_typosquat_prefetch`] detached and, only if it commits a result, republishes
+/// diagnostics.
+///
+/// Never joined before the caller's own diagnostics publish (issue #1437 impl-critic N2):
+/// the fan-out covers all eight major deps.dev ecosystems, can cost up to `2 + 2N`
+/// sequential-per-candidate deps.dev round trips per dependency, and its diagnostic is only an
+/// opt-in, best-effort `Severity::Hint` — gating real OSV/outdated diagnostics on it would
+/// violate spec 071 NFR-001. `fetch_timeout` bounds the pre-fetch itself and is taken as the
+/// caller's spawn-time value.
 ///
 /// `publish_document_diagnostics` snapshots the live `config` itself when it publishes: the
-/// pre-fetch can take up to ~10s, and a spawn-time snapshot would show the user's
-/// severity/freshness/offline settings as they were when the pre-fetch *started*.
+/// pre-fetch can take up to ~10s, and a spawn-time snapshot would show the user's settings as
+/// they were when the pre-fetch *started*.
 ///
-/// Supervised via [`spawn_supervised`] (issue #1455 batch item 1, following #1399's precedent
-/// for detached background work) so a panic surfaces in the logs instead of vanishing
-/// silently, and returns the worker's own [`tokio::task::AbortHandle`] so the caller can
-/// register it with its own generation-ordered task registry. What that registration then
-/// does with a superseded task differs by caller: typosquat's
-/// ([`ServerState::track_typosquat_task`]) cancels it, since its own content/name-set
-/// staleness guard would otherwise just discard the stale result anyway; GOSSIP's
-/// ([`ServerState::track_gossip_task`]) deliberately never does (critic S1 — see that
-/// method's own doc).
-fn spawn_prefetch_and_republish<Fut>(
+/// Supervised via [`spawn_supervised`] (issue #1455 batch item 1) so a panic surfaces in the
+/// logs, and returns the worker's [`tokio::task::AbortHandle`] for
+/// [`ServerState::track_typosquat_task`], which cancels a superseded task.
+fn spawn_typosquat_prefetch_and_republish(
     uri: Uri,
     state: Arc<ServerState>,
     client: Client,
+    ecosystem: Arc<dyn Ecosystem>,
     config: Arc<RwLock<DepsConfig>>,
-    label: &'static str,
-    prefetch: Fut,
-) -> tokio::task::AbortHandle
-where
-    Fut: std::future::Future<Output = PrefetchOutcome> + Send + 'static,
-{
+    fetch_timeout: FetchTimeout,
+) -> tokio::task::AbortHandle {
+    let prefetch =
+        run_typosquat_prefetch(uri.clone(), Arc::clone(&state), ecosystem, fetch_timeout);
     let log_uri = uri.clone();
     spawn_supervised(
         async move {
@@ -2252,58 +2157,15 @@ where
         .instrument(tracing::Span::current()),
         move |e| {
             tracing::error!(
-                "{label} pre-fetch for {:?} panicked ({e}); its {label} diagnostic may be stale",
+                "typosquat pre-fetch for {:?} panicked ({e}); its diagnostic may be stale",
                 log_uri
             );
         },
     )
 }
 
-/// Spawns [`run_typosquat_prefetch`] via [`spawn_prefetch_and_republish`] — never joined before
-/// the caller's own diagnostics publish (issue #1437 impl-critic N2, correcting an earlier
-/// design that mirrored [`await_license_prefetch`]'s join-before-publish shape for typosquat
-/// too): `run_license_prefetch`'s join is a deliberate tradeoff justified by its four small
-/// tier-3 ecosystems and license violations needing to appear immediately, but typosquat's
-/// fan-out covers all eight major deps.dev ecosystems, can cost up to `2 + 2N`
-/// sequential-per-candidate deps.dev round trips per dependency, and its diagnostic is only an
-/// opt-in, best-effort `Severity::Hint` — gating real OSV/outdated diagnostics on it would
-/// violate spec 071 NFR-001. `fetch_timeout` bounds the pre-fetch itself and is taken as
-/// the caller's spawn-time value (matching every other background task's timeout parameter).
-/// See [`spawn_prefetch_and_republish`]'s doc for the rest of the shared
-/// spawn/republish/panic-supervision shape.
-fn spawn_typosquat_prefetch_and_republish(
-    uri: Uri,
-    state: Arc<ServerState>,
-    client: Client,
-    ecosystem: Arc<dyn Ecosystem>,
-    config: Arc<RwLock<DepsConfig>>,
-    fetch_timeout: FetchTimeout,
-) -> tokio::task::AbortHandle {
-    let prefetch =
-        run_typosquat_prefetch(uri.clone(), Arc::clone(&state), ecosystem, fetch_timeout);
-    spawn_prefetch_and_republish(uri, state, client, config, "typosquat", prefetch)
-}
-
-/// Spawns [`run_gossip_prefetch`] via [`spawn_prefetch_and_republish`] — GOSSIP (issue #1456,
-/// spec 072) migrated from a bare `tokio::spawn` to [`spawn_supervised`] by issue #1476 finding
-/// #4, mirroring [`spawn_typosquat_prefetch_and_republish`]'s panic supervision. See that
-/// function's doc for the rest of the shared spawn/republish/panic-supervision shape, and
-/// [`ServerState::track_gossip_task`]'s doc (critic S1) for why this one's superseded-task
-/// handling deliberately differs from typosquat's.
-fn spawn_gossip_prefetch_and_republish(
-    uri: Uri,
-    state: Arc<ServerState>,
-    client: Client,
-    ecosystem: Arc<dyn Ecosystem>,
-    config: Arc<RwLock<DepsConfig>>,
-    fetch_timeout: FetchTimeout,
-) -> tokio::task::AbortHandle {
-    let prefetch = run_gossip_prefetch(uri.clone(), Arc::clone(&state), ecosystem, fetch_timeout);
-    spawn_prefetch_and_republish(uri, state, client, config, "GOSSIP", prefetch)
-}
-
 /// Every currently open document's `Uri` paired with its resolved [`Ecosystem`] — shared
-/// enumeration behind [`trigger_gossip_prefetch_for_open_documents`] and
+/// enumeration behind [`trigger_rescan_for_open_documents`] and
 /// [`trigger_typosquat_prefetch_for_open_documents`]. A document whose ecosystem has since been
 /// unregistered (should not happen in practice) is silently skipped rather than panicking.
 fn open_documents_with_ecosystem(state: &Arc<ServerState>) -> Vec<(Uri, Arc<dyn Ecosystem>)> {
@@ -2323,36 +2185,6 @@ fn open_documents_with_ecosystem(state: &Arc<ServerState>) -> Vec<(Uri, Arc<dyn 
             Some((uri, ecosystem))
         })
         .collect()
-}
-
-/// Triggers the GOSSIP pre-fetch for every currently open document (issue #1456, spec 072)
-/// — intended to be called once, from `Backend::did_change_configuration`, exactly when
-/// `policy.gossip.enabled` transitions from `false` to `true`, mirroring
-/// [`trigger_typosquat_prefetch_for_open_documents`]'s identical rationale and shape. Fires-and-
-/// forgets one [`spawn_gossip_prefetch_and_republish`] per document, registering each task's
-/// handle (issue #1476 finding #4) so `did_close` can still cancel it — this function itself
-/// returns as soon as every per-document task is spawned and tracked, without waiting for any
-/// of them to resolve.
-pub(crate) async fn trigger_gossip_prefetch_for_open_documents(
-    state: &Arc<ServerState>,
-    client: &Client,
-    config: Arc<RwLock<DepsConfig>>,
-    fetch_timeout: FetchTimeout,
-) {
-    for (uri, ecosystem) in open_documents_with_ecosystem(state) {
-        let gossip_generation = state.next_gossip_task_generation();
-        let gossip_task = spawn_gossip_prefetch_and_republish(
-            uri.clone(),
-            Arc::clone(state),
-            client.clone(),
-            ecosystem,
-            Arc::clone(&config),
-            fetch_timeout,
-        );
-        state
-            .track_gossip_task(uri, gossip_generation, gossip_task)
-            .await;
-    }
 }
 
 /// Triggers the typosquat pre-fetch for every currently open document (issue #1437 M1) —
@@ -2397,27 +2229,19 @@ pub(crate) async fn trigger_typosquat_prefetch_for_open_documents(
     }
 }
 
-/// Triggers an OSV phase A + phase B rescan for every currently open document (issue #1517
-/// critique S5) — intended to be called once, from `Backend::did_change_configuration`,
-/// exactly when the OSV latest-check becomes effectively enabled
-/// (`policy.diagnostics.vulnerabilities_enabled && !policy.network.offline` transitions from
-/// `false` to `true`), mirroring [`trigger_typosquat_prefetch_for_open_documents`]'s rationale:
-/// toggling either flag is not a parse-affecting config change (`config::reparse_scope`), so it
-/// schedules no reparse/refetch of its own, and without this trigger an already-open document's
-/// `latest_status` stays permanently empty (`Unverified` for every outdated dependency, per
-/// [`deps_core::lsp_helpers::latest_verdict`]'s fail-closed contract) until its next edit or
-/// reopen.
+/// Re-runs the OSV scan and settles GOSSIP findings for every currently open document.
 ///
-/// Unlike the typosquat/gossip triggers, this fires-and-forgets a single [`spawn_supervised`]
-/// task per document that runs phase A, then (if it produced a result) phase B, then republishes
-/// both the inlay-hint/code-lens refresh and diagnostics for that document — the full commit
-/// shape [`await_and_commit_osv_phase_b`] gives the ordinary edit paths, since a phase-B commit
-/// changes more than just the diagnostics set. Not registered with a generation-ordered task
-/// registry (unlike typosquat/gossip): this is a one-off catch-up per enable transition, not a
-/// per-edit debounced signal that a later edit could supersede, and every commit site it feeds
-/// is already staleness-guarded by `resolved_versions_generation`/content matching, so a document
-/// closed mid-rescan simply finds nothing left to commit against.
-pub(crate) async fn trigger_osv_rescan_for_open_documents(
+/// Meant to be called once from `Backend::did_change_configuration` when a setting that
+/// neither edits nor re-parses a document changes what those checks would find: the OSV
+/// latest-check or GOSSIP becoming effectively enabled, or the freshness settings changing
+/// while GOSSIP is on. Without it an open document's `latest_status` would stay `Unverified`
+/// (issue #1517 critique S5) and its findings absent until its next edit or reopen.
+///
+/// Fires-and-forgets one supervised task per document that runs phase A (while OSV checks are
+/// active) beside the settle, then phase B, then republishes. Not registered with a
+/// generation-ordered task registry: every commit it feeds is staleness-guarded, so a
+/// document closed mid-rescan finds nothing left to commit against.
+pub(crate) async fn trigger_rescan_for_open_documents(
     state: &Arc<ServerState>,
     client: &Client,
     config: Arc<RwLock<DepsConfig>>,
@@ -2429,26 +2253,20 @@ pub(crate) async fn trigger_osv_rescan_for_open_documents(
         let config = Arc::clone(&config);
         spawn_supervised(
             async move {
-                let ecosystem_id = ecosystem.ecosystem_id();
-                let Some(phase_a_result) = run_osv_scan_phase_a(
-                    uri.clone(),
-                    Arc::clone(&state),
-                    Arc::clone(&ecosystem),
-                    fetch_timeout,
-                )
-                .await
-                else {
-                    return;
+                let phase_a = async {
+                    if !state.osv_checks().is_active() {
+                        return None;
+                    }
+                    run_osv_scan_phase_a(
+                        uri.clone(),
+                        Arc::clone(&state),
+                        Arc::clone(&ecosystem),
+                        fetch_timeout,
+                    )
+                    .await
                 };
-                run_osv_phase_b_and_commit(
-                    &uri,
-                    &state,
-                    ecosystem_id,
-                    ecosystem.formatter(),
-                    fetch_timeout,
-                    phase_a_result,
-                )
-                .await;
+                settle_and_check(&uri, &state, &client, &ecosystem, fetch_timeout, phase_a).await;
+                // A newly enabled check also changes how data already held renders.
                 state.spawn_refresh_requests(&client);
                 diagnostics::publish_document_diagnostics(
                     &state,
@@ -2462,8 +2280,8 @@ pub(crate) async fn trigger_osv_rescan_for_open_documents(
             .instrument(tracing::Span::current()),
             |e| {
                 tracing::error!(
-                    "OSV rescan-on-enable panicked ({e}); a document's latest-check status may \
-                     be stale until its next edit or reopen"
+                    "rescan-on-enable panicked ({e}); a document's diagnostics may be stale \
+                     until its next edit or reopen"
                 );
             },
         );
@@ -2485,7 +2303,7 @@ fn open_tier3_license_documents(state: &Arc<ServerState>) -> Vec<(Uri, Arc<dyn E
 /// non-empty. [`run_license_prefetch`] deliberately does nothing under an empty policy (#1407),
 /// so without this trigger an already-open document would keep its license-less state until its
 /// next edit or reopen. Fires-and-forgets one supervised task per document, like
-/// [`trigger_osv_rescan_for_open_documents`].
+/// [`trigger_rescan_for_open_documents`].
 pub(crate) async fn trigger_license_prefetch_for_open_documents(
     state: &Arc<ServerState>,
     client: &Client,

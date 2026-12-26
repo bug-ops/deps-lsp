@@ -8,6 +8,8 @@
 //! stays in `deps-lsp`'s `fetch_registry_versions_for_change`, since it owns state this crate
 //! must not know about (issue #1059).
 
+use crate::classify::gossip::{LOOKAHEAD_REACH, LookaheadSchedule, Lookaheads};
+use crate::classify::resolved::{InUseView, ManifestInUse};
 use crate::progress::ProgressSender;
 use deps_core::BuildVariant;
 use deps_core::ConcreteVersion;
@@ -15,10 +17,14 @@ use deps_core::Deprecation;
 use deps_core::ErrorOrigin;
 use deps_core::FetchDeadline;
 use deps_core::FetchFailure;
+use deps_core::GossipFindingsMap;
+use deps_core::GossipVersionLookup;
 use deps_core::LookupMiss;
 use deps_core::NormalizedName;
+use deps_core::PackageGossipFindings;
 use deps_core::PackageKey;
 use deps_core::PackageVersions;
+use deps_core::PreparedSelection;
 use deps_core::Quarantine;
 use deps_core::Registry;
 use deps_core::RemovalStatus;
@@ -31,7 +37,7 @@ use deps_core::lsp_helpers::{
     CandidatesEnd, CooldownCandidates, CooldownFallback, MAX_COOLDOWN_CANDIDATES,
 };
 use deps_core::policy_config::{FetchConcurrency, FetchTimeout};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,8 +181,9 @@ pub struct FetchPreparation {
     /// `fetch_registry_versions_for_change`, which fetches only added/version-changed
     /// dependencies).
     pub dep_sources: DepSources,
-    /// `normalized_name -> [in_use_version, ...]`, from [`crate::classify::resolved::collect_in_use_versions`].
-    pub in_use: HashMap<NormalizedName, Vec<ConcreteVersion>>,
+    /// The versions in use, per package and per declared build, from
+    /// [`crate::classify::resolved::collect_manifest_in_use`].
+    pub in_use: ManifestInUse,
     /// The manifest's own [`deps_core::SelectionContext`], from
     /// [`deps_core::ParseResult::selection_context`].
     pub selection_context: deps_core::SelectionContext,
@@ -239,7 +246,7 @@ pub fn prepare_fetch(
     let (sources_map, collided_names) =
         dedup_dependencies_by_source(document, document.formatter());
     let dep_sources: DepSources = sources_map.into_values().collect();
-    let in_use = crate::classify::resolved::collect_in_use_versions(
+    let in_use = crate::classify::resolved::collect_manifest_in_use(
         document,
         resolved_versions,
         resolved_version_candidates,
@@ -253,10 +260,32 @@ pub fn prepare_fetch(
     }
 }
 
+/// What a fetch knows about GOSSIP findings, and how it may learn more.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FetchGossip<'a> {
+    /// Findings already in hand.
+    pub known: Option<&'a GossipFindingsMap>,
+    /// The lookup for versions `known` does not cover; `None` when GOSSIP may not be asked.
+    pub lookup: Option<&'a GossipVersionLookup>,
+}
+
+/// What the lookups of one package's picks added.
+#[derive(Default)]
+struct PickLookups {
+    findings: PackageGossipFindings,
+    schedules: Vec<(Option<BuildVariant>, LookaheadSchedule)>,
+}
+
 /// Result of parallel version fetching.
 #[non_exhaustive]
 pub struct FetchResult {
-    /// Successfully fetched versions (normalized package name -> latest + full version list)
+    /// GOSSIP findings the fetch looked up for single versions, beyond those passed in.
+    pub gossip_findings: GossipFindingsMap,
+    /// The lookahead spent on those lookups, to hand on to
+    /// [`settle_gossip_findings`](crate::classify::gossip::settle_gossip_findings).
+    pub lookaheads: Lookaheads,
+    /// Successfully fetched versions: latest + full version list per package, with the entry
+    /// judged for each declared build ([`PackageVersions::judged_builds`]).
     pub versions: HashMap<NormalizedName, PackageVersions>,
     /// Yanked-version findings, keyed by normalized package name like
     /// `DocumentState::signals.outcomes`, to (the version string found yanked, its
@@ -409,6 +438,8 @@ impl FetchResult {
             lookup_misses,
             failure_summary,
             licenses,
+            gossip_findings: GossipFindingsMap::new(),
+            lookaheads: Lookaheads::default(),
         }
     }
 
@@ -501,7 +532,7 @@ impl FetchResult {
 ///     ConcreteVersion, Metadata, NormalizedName, PackageName, Registry, SelectionContext,
 ///     Version, VersionReq,
 /// };
-/// use deps_engine::classify::fetch::fetch_latest_versions_parallel;
+/// use deps_engine::classify::fetch::{FetchGossip, fetch_latest_versions_parallel};
 /// use std::collections::HashMap;
 /// use std::sync::Arc;
 ///
@@ -565,7 +596,7 @@ impl FetchResult {
 ///         FetchTimeout::try_from_secs(5).unwrap(),
 ///         FetchConcurrency::try_new(10).unwrap(),
 ///         &SelectionContext::none(),
-///         None,
+///         FetchGossip::default(),
 ///     )
 ///     .await;
 ///
@@ -585,17 +616,18 @@ pub async fn fetch_latest_versions_parallel(
     ecosystem: deps_core::EcosystemId,
     registry: Arc<dyn Registry>,
     package_sources: DepSources,
-    in_use: &HashMap<NormalizedName, Vec<ConcreteVersion>>,
+    in_use: impl Into<InUseView<'_>>,
     progress_sender: Option<ProgressSender>,
     freshness: deps_core::freshness::FreshnessSettings,
     demand: deps_core::PublishTimeDemand,
     fetch_timeout: FetchTimeout,
     max_concurrent: FetchConcurrency,
     selection_context: &deps_core::SelectionContext,
-    gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
+    gossip: FetchGossip<'_>,
 ) -> FetchResult {
     use futures::stream::{self, StreamExt};
 
+    let in_use = in_use.into();
     let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wildcard_req = deps_core::VersionReq::new("*");
     let mut observers: HashMap<deps_core::RegistryEndpoint, deps_core::EndpointObserver> =
@@ -606,7 +638,14 @@ pub async fn fetch_latest_versions_parallel(
             let fetched = Arc::clone(&fetched);
             let progress_sender = progress_sender.clone();
             let wildcard_req = &wildcard_req;
-            let in_use_versions = in_use.get(key.normalized()).cloned().unwrap_or_default();
+            let in_use_versions = in_use
+                .packages
+                .get(key.normalized())
+                .cloned()
+                .unwrap_or_default();
+            let builds_in_use = in_use
+                .builds
+                .and_then(|builds| builds.get(key.normalized()));
             let endpoint = registry.endpoint_for(key.declared(), &source);
             let observer = observers
                 .entry(endpoint)
@@ -619,6 +658,7 @@ pub async fn fetch_latest_versions_parallel(
                         key,
                         source,
                         in_use_versions,
+                        builds_in_use,
                         wildcard_req,
                         freshness,
                         demand,
@@ -635,6 +675,11 @@ pub async fn fetch_latest_versions_parallel(
         .collect()
         .await;
 
+    collect_fetch_result(results)
+}
+
+/// Folds every package's outcome into one [`FetchResult`].
+fn collect_fetch_result(results: Vec<PackageOutcome>) -> FetchResult {
     let mut versions = HashMap::with_capacity(results.len());
     let mut yanked_versions = HashMap::new();
     let mut fetch_failed = HashMap::new();
@@ -643,6 +688,8 @@ pub async fn fetch_latest_versions_parallel(
     let mut lookup_misses = HashMap::new();
     let mut licenses = HashMap::new();
     let mut failed_count: usize = 0;
+    let mut gossip_findings = GossipFindingsMap::new();
+    let mut lookaheads = Lookaheads::default();
     // `fallback_message`'s tie-break among multiple not-found-only packages is completion
     // order, not the old mutex-write order — a difference only observable in an artificial
     // race, since every not-found message is interchangeable in the toast anyway (#480).
@@ -654,8 +701,15 @@ pub async fn fetch_latest_versions_parallel(
         yanked,
         quarantine,
         project_deprecation,
+        lookups,
     } in results
     {
+        if lookups.findings != PackageGossipFindings::default() {
+            gossip_findings.insert(name.clone(), lookups.findings);
+        }
+        for (build, schedule) in lookups.schedules {
+            lookaheads.insert(name.clone(), build, schedule);
+        }
         if let Some(y) = yanked {
             yanked_versions.insert(name.clone(), y);
         }
@@ -674,7 +728,7 @@ pub async fn fetch_latest_versions_parallel(
                 if let Some(lic) = license {
                     licenses.insert(name.clone(), lic);
                 }
-                versions.insert(name, v);
+                versions.insert(name, *v);
             }
             PackageStatus::NoComparableVersions => {
                 if let Some(d) = project_deprecation {
@@ -725,6 +779,8 @@ pub async fn fetch_latest_versions_parallel(
     });
 
     FetchResult {
+        gossip_findings,
+        lookaheads,
         versions,
         yanked_versions,
         deprecations,
@@ -750,7 +806,7 @@ enum PackageStatus {
     /// The list-based pick (or its `get_latest_matching` fallback) resolved to a usable
     /// version.
     Resolved {
-        versions: PackageVersions,
+        versions: Box<PackageVersions>,
         /// Package-level deprecation finding (#205), derived from the resolved pick.
         deprecation: Option<Deprecation>,
         /// SPDX license identifier(s) (issue #660/#661 tier-1 backfill), `None` when the
@@ -790,6 +846,7 @@ struct PackageOutcome {
     yanked: Option<(ConcreteVersion, RemovalStatus)>,
     quarantine: Option<Quarantine>,
     project_deprecation: Option<Deprecation>,
+    lookups: PickLookups,
 }
 
 /// A successfully picked "latest" version's extracted fields — [`Pick::Resolved`]'s payload,
@@ -819,7 +876,13 @@ impl Pick {
     /// Builds [`Self::Resolved`] from a picked `Version`, shared by the list-based pick and
     /// the `get_latest_matching` fallback pick so the two success arms can't drift.
     fn resolved(v: &dyn Version) -> Self {
-        Self::Resolved(ResolvedPick {
+        Self::Resolved(ResolvedPick::of(v))
+    }
+}
+
+impl ResolvedPick {
+    fn of(v: &dyn Version) -> Self {
+        Self {
             version: v.version_string().clone(),
             removal_status: v.removal_status(),
             published_at: v.published_at(),
@@ -827,7 +890,158 @@ impl Pick {
             deprecation: v.deprecation().cloned(),
             quarantine: v.quarantine().cloned(),
             license: v.license().to_vec(),
-        })
+        }
+    }
+}
+
+/// What every entry of one package lists, and how its cooldown candidates are selected.
+struct Listing<'a> {
+    available: Arc<[ConcreteVersion]>,
+    prereleases: Arc<[ConcreteVersion]>,
+    yanked: Arc<[(ConcreteVersion, RemovalStatus)]>,
+    release_ages: Arc<[deps_core::ReleaseAge]>,
+    with_candidates: bool,
+    wildcard_req: &'a VersionReq,
+    selection_context: deps_core::SelectionContext,
+}
+
+impl Listing<'_> {
+    /// The entry whose `latest` is `picked`, judged for the declarations using `in_use`.
+    fn entry(
+        &self,
+        registry: &dyn Registry,
+        listed: &[Box<dyn Version>],
+        picked: &ResolvedPick,
+        in_use: &[ConcreteVersion],
+        gossip_excluded_version: Option<ConcreteVersion>,
+    ) -> PackageVersions {
+        let mut entry = PackageVersions::new(picked.version.clone(), Arc::clone(&self.available))
+            .with_prereleases(Arc::clone(&self.prereleases))
+            .with_yanked(Arc::clone(&self.yanked))
+            .with_release_ages(Arc::clone(&self.release_ages));
+        if let Some(published_at) = picked.published_at {
+            entry = entry.with_published_at(published_at);
+        }
+        if let Some(missing) = picked.missing_publish_time {
+            entry = entry.with_missing_publish_time(missing);
+        }
+        if let Some(excluded) = gossip_excluded_version {
+            entry = entry.with_gossip_excluded_version(excluded);
+        }
+        if self.with_candidates {
+            let candidates = compute_cooldown_candidates(
+                registry,
+                listed,
+                &entry.latest,
+                in_use,
+                self.wildcard_req,
+                self.selection_context,
+            );
+            entry = entry.with_cooldown_candidates(candidates);
+        }
+        entry
+    }
+}
+
+/// The picks of one package: one for the package, and one for each build it is declared in.
+struct Picker<'a> {
+    registry: &'a dyn Registry,
+    name: &'a NormalizedName,
+    wildcard_req: &'a VersionReq,
+    selection_context: deps_core::SelectionContext,
+    lookup: Option<&'a GossipVersionLookup>,
+    deadline: tokio::time::Instant,
+    now: deps_core::freshness::PublishTime,
+    findings: PackageGossipFindings,
+    lookups: &'a mut PickLookups,
+}
+
+/// A version list with the pick made over it.
+struct FilteredPick {
+    listed: Vec<Box<dyn Version>>,
+    index: Option<usize>,
+    /// The release a GOSSIP cooldown held back from being the pick.
+    gossip_excluded_version: Option<ConcreteVersion>,
+}
+
+impl Picker<'_> {
+    /// The ecosystem's pick for `in_use`, moved below any release in a GOSSIP cooldown.
+    ///
+    /// GOSSIP-cooldown floor-protected filter (spec 074 FR-003) — history in
+    /// specs/074-deps-cli-gossip-parity/spec.md, not restated here.
+    async fn pick(
+        &mut self,
+        versions: Vec<Box<dyn Version>>,
+        in_use: &[ConcreteVersion],
+        build: Option<BuildVariant>,
+    ) -> FilteredPick {
+        // Computed first so the common case (not flagged) reuses this index with zero extra
+        // `select_latest_matching` calls; captured as an owned `ConcreteVersion` since
+        // `Version` has no `clone_box` and `versions` is moved further down.
+        let unfiltered_pick_idx = self
+            .registry
+            .prepare_selection_for(&versions, in_use)
+            .select(
+                0..versions.len(),
+                self.wildcard_req,
+                &self.selection_context,
+            );
+        let unfiltered_pick_version: Option<ConcreteVersion> = unfiltered_pick_idx
+            .and_then(|idx| versions.get(idx))
+            .map(|v| v.version_string().clone());
+
+        if let Some(lookup) = self.lookup {
+            let mut schedule = LookaheadSchedule::default();
+            ask_about_newer_picks(
+                self.registry,
+                &versions,
+                in_use,
+                self.wildcard_req,
+                self.selection_context,
+                unfiltered_pick_idx,
+                PickQuestion {
+                    lookup,
+                    name: self.name,
+                    now: self.now,
+                    deadline: self.deadline,
+                },
+                &mut self.findings,
+                &mut self.lookups.findings,
+                &mut schedule,
+            )
+            .await;
+            self.lookups.schedules.push((build, schedule));
+        }
+        let findings = GossipFindingsMap::from([(self.name.clone(), self.findings.clone())]);
+        // Shared gate (spec 075 FR-005/T000, DRY) — already required `Some` + active, so
+        // behavior here is unchanged; only the ad-hoc closure is replaced.
+        let unfiltered_pick_flagged = unfiltered_pick_version.as_ref().is_some_and(|version| {
+            deps_core::lsp_helpers::gossip_cooldown_for(
+                Some(&findings),
+                self.name,
+                version.as_str(),
+                self.now,
+            ) == deps_core::lsp_helpers::GossipCooldownLookup::Active
+        });
+
+        let (listed, index, gossip_excluded_version) = gossip_floor_protected_pick(
+            self.registry,
+            versions,
+            in_use,
+            self.wildcard_req,
+            self.selection_context,
+            unfiltered_pick_idx,
+            unfiltered_pick_version,
+            unfiltered_pick_flagged,
+            Some(&findings),
+            self.name,
+            self.now,
+        );
+        FilteredPick {
+            listed,
+            index,
+            gossip_excluded_version,
+        }
     }
 }
 
@@ -852,12 +1066,13 @@ async fn fetch_and_classify_package(
     key: PackageKey,
     source: deps_core::parser::DependencySource,
     in_use_versions: Vec<ConcreteVersion>,
+    builds_in_use: Option<&BTreeMap<BuildVariant, Vec<ConcreteVersion>>>,
     wildcard_req: &VersionReq,
     freshness: deps_core::freshness::FreshnessSettings,
     demand: deps_core::PublishTimeDemand,
     fetch_timeout: FetchTimeout,
     selection_context: &deps_core::SelectionContext,
-    gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
+    gossip: FetchGossip<'_>,
     fetched: &std::sync::atomic::AtomicUsize,
     progress_sender: Option<&ProgressSender>,
 ) -> PackageOutcome {
@@ -886,6 +1101,7 @@ async fn fetch_and_classify_package(
     let mut yanked: Option<(ConcreteVersion, RemovalStatus)> = None;
     let mut quarantine: Option<Quarantine> = None;
     let mut project_deprecation: Option<Deprecation> = None;
+    let mut lookups = PickLookups::default();
 
     let status = match result {
         Ok(Ok(VersionCatalog {
@@ -956,47 +1172,38 @@ async fn fetch_and_classify_package(
                 })
                 .flatten();
 
-            // GOSSIP-cooldown floor-protected filter (spec 074 FR-003) — history in
-            // specs/074-deps-cli-gossip-parity/spec.md, not restated here.
-            //
-            // Computed first so the common case (not flagged) reuses this index below with
-            // zero extra `select_latest_matching` calls; captured as an owned `ConcreteVersion`
-            // since `Version` has no `clone_box` and `versions` is moved further down.
-            let unfiltered_pick_idx = registry
-                .prepare_selection_for(&versions, &in_use_versions)
-                .select(0..versions.len(), wildcard_req, selection_context);
-            let unfiltered_pick_version: Option<ConcreteVersion> = unfiltered_pick_idx
-                .and_then(|idx| versions.get(idx))
-                .map(|v| v.version_string().clone());
-
-            // `now` read once per fetch call.
-            let now = deps_core::freshness::PublishTime::now();
-            // Shared gate (spec 075 FR-005/T000, DRY) — already required `Some` + active, so
-            // behavior here is unchanged; only the ad-hoc closure is replaced.
-            let unfiltered_pick_flagged = unfiltered_pick_version.as_ref().is_some_and(|version| {
-                deps_core::lsp_helpers::gossip_cooldown_for(
-                    gossip,
-                    key.normalized(),
-                    version.as_str(),
-                    now,
-                ) == deps_core::lsp_helpers::GossipCooldownLookup::Active
-            });
-
-            // The resolved pick (or `None`, meaning the `get_latest_matching_from` fallback
-            // below runs) and the FR-005 attribution field.
-            let (listed, list_pick_idx, gossip_excluded_version) = gossip_floor_protected_pick(
-                registry,
-                versions,
-                &in_use_versions,
+            let listing = Listing {
+                available,
+                prereleases,
+                yanked: yanked_list,
+                release_ages,
+                // Eager so an entry's verdict has older releases to fall back to.
+                with_candidates: freshness.is_enabled()
+                    || demand == deps_core::PublishTimeDemand::NativeWindow,
                 wildcard_req,
-                *selection_context,
-                unfiltered_pick_idx,
-                unfiltered_pick_version,
-                unfiltered_pick_flagged,
-                gossip,
-                key.normalized(),
-                now,
-            );
+                selection_context: *selection_context,
+            };
+            let mut picker = Picker {
+                registry,
+                name: key.normalized(),
+                wildcard_req,
+                selection_context: *selection_context,
+                lookup: gossip.lookup,
+                deadline: tokio::time::Instant::now() + timeout,
+                // `now` read once per fetch call.
+                now: deps_core::freshness::PublishTime::now(),
+                findings: gossip
+                    .known
+                    .and_then(|known| known.get(key.normalized()))
+                    .cloned()
+                    .unwrap_or_default(),
+                lookups: &mut lookups,
+            };
+            let FilteredPick {
+                listed,
+                index: list_pick_idx,
+                gossip_excluded_version,
+            } = picker.pick(versions, &in_use_versions, None).await;
 
             let list_pick = list_pick_idx.and_then(|idx| listed.get(idx));
             // `selection_context` is threaded through so a registry with manifest-level
@@ -1067,40 +1274,36 @@ async fn fetch_and_classify_package(
                 .cloned();
 
             match pick {
-                Pick::Resolved(ResolvedPick {
-                    version,
-                    published_at,
-                    missing_publish_time,
-                    ..
-                }) => {
-                    let mut versions = PackageVersions::new(version, available)
-                        .with_prereleases(prereleases)
-                        .with_yanked(yanked_list)
-                        .with_release_ages(release_ages);
-                    if let Some(published_at) = published_at {
-                        versions = versions.with_published_at(published_at);
-                    }
-                    if let Some(missing) = missing_publish_time {
-                        versions = versions.with_missing_publish_time(missing);
-                    }
-                    if let Some(excluded) = gossip_excluded_version {
-                        versions = versions.with_gossip_excluded_version(excluded);
-                    }
-                    if freshness.is_enabled()
-                        || demand == deps_core::PublishTimeDemand::NativeWindow
-                    {
-                        let candidates = compute_cooldown_candidates(
-                            registry,
-                            &listed,
-                            &versions.latest,
-                            &in_use_versions,
-                            wildcard_req,
-                            *selection_context,
-                        );
-                        versions = versions.with_cooldown_candidates(candidates);
+                Pick::Resolved(picked) => {
+                    let mut versions = listing.entry(
+                        registry,
+                        &listed,
+                        &picked,
+                        &in_use_versions,
+                        gossip_excluded_version,
+                    );
+                    let mut listed = listed;
+                    for (build, in_use) in builds_in_use.into_iter().flatten() {
+                        let own = picker.pick(listed, in_use, Some(*build)).await;
+                        listed = own.listed;
+                        // A build with no release to pick keeps the registry's own pick.
+                        if let Some(v) = own.index.and_then(|idx| listed.get(idx))
+                            && registry
+                                .build_variant(v.version_string())
+                                .is_none_or(|named| named == *build)
+                        {
+                            let entry = listing.entry(
+                                registry,
+                                &listed,
+                                &ResolvedPick::of(v.as_ref()),
+                                in_use,
+                                own.gossip_excluded_version,
+                            );
+                            versions = versions.with_judged_build(*build, entry);
+                        }
                     }
                     PackageStatus::Resolved {
-                        versions,
+                        versions: Box::new(versions),
                         deprecation,
                         license,
                     }
@@ -1162,6 +1365,148 @@ async fn fetch_and_classify_package(
         yanked,
         quarantine,
         project_deprecation,
+        lookups,
+    }
+}
+
+/// Who is asked about the versions a pick may move to, and by when.
+struct PickQuestion<'a> {
+    lookup: &'a GossipVersionLookup,
+    name: &'a NormalizedName,
+    now: deps_core::freshness::PublishTime,
+    deadline: tokio::time::Instant,
+}
+
+/// Looks up findings for the ecosystem's picks above the in-use floor, newest first, until one
+/// is not in cooldown, so that [`gossip_floor_protected_pick`] never settles on a release it
+/// knows nothing about. A failed request or a used-up lookahead leaves the rest unanswered.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pick's inputs, which the caller already holds separately"
+)]
+async fn ask_about_newer_picks(
+    registry: &dyn Registry,
+    versions: &[Box<dyn Version>],
+    in_use_versions: &[ConcreteVersion],
+    wildcard_req: &VersionReq,
+    selection_context: deps_core::SelectionContext,
+    unfiltered_pick_idx: Option<usize>,
+    question: PickQuestion<'_>,
+    findings: &mut PackageGossipFindings,
+    added: &mut PackageGossipFindings,
+    schedule: &mut LookaheadSchedule,
+) {
+    let (InUseFloor::Located(floor)
+    | InUseFloor::Unlocatable {
+        newest_located: Some(floor),
+    }) = in_use_floor(registry, in_use_versions, versions)
+    else {
+        return;
+    };
+    if unfiltered_pick_idx.is_none_or(|idx| idx >= floor) {
+        return;
+    }
+    let order: Vec<ConcreteVersion> = {
+        let selection = registry.prepare_selection_for(versions, in_use_versions);
+        SelectionWalk::new(
+            selection.as_ref(),
+            versions,
+            0..floor,
+            wildcard_req,
+            selection_context,
+        )
+        .take(LOOKAHEAD_REACH)
+        .map_while(|step| step.map(|(_, v)| v.version_string().clone()))
+        .collect()
+    };
+
+    let PickQuestion {
+        lookup,
+        name,
+        now,
+        deadline,
+    } = question;
+    let in_cooldown = |findings: &PackageGossipFindings, version: &ConcreteVersion| {
+        findings
+            .for_version(version.as_str())
+            .and_then(|finding| finding.cooldown.as_ref())
+            .is_some_and(|cooldown| cooldown.is_active(now))
+    };
+    while let Some(decisive) = order.iter().position(|v| !in_cooldown(findings, v)) {
+        let rest = order.get(decisive..).unwrap_or_default();
+        let unanswered = |v: &&ConcreteVersion| findings.for_version(v.as_str()).is_none();
+        if !rest
+            .first()
+            .is_some_and(|v| unanswered(&v) && !schedule.has_asked(v))
+        {
+            return;
+        }
+        let wanted: Vec<_> = schedule
+            .next(rest.iter().filter(unanswered))
+            .into_iter()
+            .map(|version| (name.clone(), version))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(found) = lookup.fetch(&wanted, deadline).await.remove(name) else {
+            return;
+        };
+        findings.merge(found.clone());
+        added.merge(found);
+    }
+}
+
+/// The ecosystem's own picks within `range` of a version list, each the selection's choice among
+/// the versions older than the previous one. `None` marks a pick outside the list, and ends it.
+struct SelectionWalk<'a> {
+    selection: &'a dyn PreparedSelection,
+    versions: &'a [Box<dyn Version>],
+    next: usize,
+    end: usize,
+    wildcard_req: &'a VersionReq,
+    selection_context: deps_core::SelectionContext,
+}
+
+impl<'a> SelectionWalk<'a> {
+    fn new(
+        selection: &'a dyn PreparedSelection,
+        versions: &'a [Box<dyn Version>],
+        range: std::ops::Range<usize>,
+        wildcard_req: &'a VersionReq,
+        selection_context: deps_core::SelectionContext,
+    ) -> Self {
+        Self {
+            selection,
+            versions,
+            next: range.start,
+            end: range.end,
+            wildcard_req,
+            selection_context,
+        }
+    }
+}
+
+impl<'a> Iterator for SelectionWalk<'a> {
+    type Item = Option<(usize, &'a dyn Version)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = self
+            .versions
+            .get(self.next..self.end)
+            .filter(|rest| !rest.is_empty())?;
+        let pick = self.selection.select(
+            self.next..self.end,
+            self.wildcard_req,
+            &self.selection_context,
+        )?;
+        let Some(candidate) = rest.get(pick) else {
+            self.next = self.end;
+            return Some(None);
+        };
+        let index = self.next + pick;
+        self.next = index + 1;
+        Some(Some((index, candidate.as_ref())))
     }
 }
 
@@ -1191,7 +1536,7 @@ fn gossip_floor_protected_pick(
     unfiltered_pick_idx: Option<usize>,
     unfiltered_pick_version: Option<ConcreteVersion>,
     unfiltered_pick_flagged: bool,
-    gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
+    gossip: Option<&GossipFindingsMap>,
     name: &NormalizedName,
     now: deps_core::freshness::PublishTime,
 ) -> (
@@ -1578,18 +1923,21 @@ fn search_cooldown_candidates(
     let mut next = latest_at + 1;
     let mut previous = latest;
     let selection = registry.prepare_selection_for(versions, in_use);
+    let mut walk = SelectionWalk::new(
+        selection.as_ref(),
+        versions,
+        next..end,
+        wildcard_req,
+        selection_context,
+    );
     // Bounds every turn, duplicates included: each one scans the rest of the list.
     for _ in 0..2 * MAX_COOLDOWN_CANDIDATES {
-        let Some(rest) = versions.get(next..end).filter(|rest| !rest.is_empty()) else {
+        let Some(step) = walk.next() else {
             return stopped(entries, end, CandidatesEnd::Exhausted);
         };
-        let Some(pick) = selection.select(next..end, wildcard_req, &selection_context) else {
-            return stopped(entries, end, CandidatesEnd::Exhausted);
-        };
-        let Some(candidate) = rest.get(pick) else {
+        let Some((at, candidate)) = step else {
             return stopped(entries, next, CandidatesEnd::Truncated);
         };
-        let at = next + pick;
         next = at + 1;
         let version = candidate.version_string();
         // A list may repeat a version string; each is offered once.
@@ -2017,7 +2365,7 @@ mod tests {
             secs(1),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2113,7 +2461,7 @@ mod tests {
             secs(5),
             conc(1),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2126,7 +2474,11 @@ mod tests {
         );
         assert_eq!(result.failed_count(), 0);
         assert_eq!(
-            result.versions[&NormalizedName::for_test("pkg")].latest,
+            result
+                .versions
+                .get(&NormalizedName::for_test("pkg"))
+                .unwrap()
+                .latest,
             "1.0.0"
         );
     }
@@ -2195,7 +2547,7 @@ mod tests {
             secs(1),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
         let elapsed = start.elapsed();
@@ -2294,7 +2646,7 @@ mod tests {
             secs(5),
             conc(20),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2405,7 +2757,7 @@ mod tests {
             secs(1),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2464,7 +2816,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2526,7 +2878,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2568,7 +2920,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2607,11 +2959,14 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
-        let versions = &result.versions[&NormalizedName::for_test("serde")];
+        let versions = result
+            .versions
+            .get(&NormalizedName::for_test("serde"))
+            .unwrap();
         assert_eq!(
             versions.missing_publish_time_of(&ConcreteVersion::new("1.0.0")),
             Some(MissingPublishTime::LookupCut)
@@ -2703,7 +3058,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2807,7 +3162,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2901,7 +3256,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::with_minimum_stability(StabilityFloor::Beta),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -2991,7 +3346,7 @@ mod tests {
             secs(10),
             conc(10),
             &SelectionContext::with_minimum_stability(StabilityFloor::Beta),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3075,7 +3430,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3150,7 +3505,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3272,7 +3627,7 @@ mod tests {
                     secs(5),
                     conc(10),
                     &SelectionContext::none(),
-                    None,
+                    FetchGossip::default(),
                 )
                 .await;
                 assert_eq!(result.failed_count(), 1);
@@ -3380,7 +3735,7 @@ mod tests {
                             secs(5),
                             conc(10),
                             &SelectionContext::none(),
-                            None,
+                            FetchGossip::default(),
                         )
                         .await,
                     );
@@ -3458,7 +3813,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3544,7 +3899,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3622,7 +3977,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3696,7 +4051,7 @@ mod tests {
             secs(1),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3780,7 +4135,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3859,7 +4214,7 @@ mod tests {
             secs(5),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -3937,7 +4292,7 @@ mod tests {
             secs(1),
             conc(10),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -4101,11 +4456,14 @@ mod tests {
                 secs(5),
                 conc(1),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
-            let fallbacks: Vec<&str> = result.versions[&name]
+            let fallbacks: Vec<&str> = result
+                .versions
+                .get(&name)
+                .unwrap()
                 .cooldown_candidates
                 .entries()
                 .iter()
@@ -4247,7 +4605,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4281,7 +4639,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4310,7 +4668,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4350,7 +4708,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4390,7 +4748,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4430,7 +4788,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4472,7 +4830,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4569,7 +4927,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4629,7 +4987,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4666,7 +5024,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4703,7 +5061,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4754,7 +5112,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4789,7 +5147,7 @@ mod tests {
                 secs(1),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4894,7 +5252,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -4922,7 +5280,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 
@@ -5072,7 +5430,7 @@ mod tests {
         async fn fetch_pkg(
             registry: Arc<FixedListRegistry>,
             in_use: Vec<&'static str>,
-            gossip: HashMap<NormalizedName, deps_core::GossipFindings>,
+            gossip: deps_core::GossipFindingsMap,
         ) -> Option<PackageVersions> {
             let registry: Arc<dyn Registry> = registry;
             let mut in_use_map = HashMap::new();
@@ -5093,7 +5451,10 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                Some(&gossip),
+                FetchGossip {
+                    known: Some(&gossip),
+                    lookup: None,
+                },
             )
             .await;
             result
@@ -5112,7 +5473,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("2.0.0", Some(active_cooldown())),
+                stub_gossip_findings("2.0.0", Some(active_cooldown())).into(),
             );
 
             let versions = fetch_pkg(
@@ -5156,7 +5517,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("2.0.0", None),
+                stub_gossip_findings("2.0.0", None).into(),
             );
 
             let versions = fetch_pkg(
@@ -5178,7 +5539,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("2.0.0", Some(expired_cooldown())),
+                stub_gossip_findings("2.0.0", Some(expired_cooldown())).into(),
             );
 
             let versions = fetch_pkg(
@@ -5201,7 +5562,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("3.0.0", Some(active_cooldown())),
+                stub_gossip_findings("3.0.0", Some(active_cooldown())).into(),
             );
 
             let versions = fetch_pkg(
@@ -5227,7 +5588,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("2.0.0", Some(active_cooldown())),
+                stub_gossip_findings("2.0.0", Some(active_cooldown())).into(),
             );
 
             let versions = fetch_pkg(
@@ -5259,7 +5620,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("3.0.0", Some(active_cooldown())),
+                stub_gossip_findings("3.0.0", Some(active_cooldown())).into(),
             );
 
             let versions = fetch_pkg(
@@ -5308,7 +5669,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("2.0.0", Some(active_cooldown())),
+                stub_gossip_findings("2.0.0", Some(active_cooldown())).into(),
             );
 
             let registry = Arc::new(FixedListRegistry::with_fallback(vec!["2.0.0"], "2.0.0"));
@@ -5345,7 +5706,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("1.0.0", Some(active_cooldown())),
+                stub_gossip_findings("1.0.0", Some(active_cooldown())).into(),
             );
 
             let registry = Arc::new(FixedListRegistry::with_prerelease_rejection(vec![
@@ -5387,7 +5748,7 @@ mod tests {
             let mut gossip = HashMap::new();
             gossip.insert(
                 NormalizedName::for_test("pkg"),
-                stub_gossip_findings("1.0.0", Some(active_cooldown())),
+                stub_gossip_findings("1.0.0", Some(active_cooldown())).into(),
             );
 
             let registry = Arc::new(FixedListRegistry::with_prerelease_rejection(vec![
@@ -5540,7 +5901,7 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
             result
@@ -5983,7 +6344,8 @@ mod tests {
                         PublishTime::from_unix_secs(i64::MAX / 2),
                         deps_core::GossipRiskLevel::High,
                     )),
-                ),
+                )
+                .into(),
             );
 
             let registry: Arc<dyn Registry> = Arc::new(FixedRegistry(versions));
@@ -6005,7 +6367,10 @@ mod tests {
                 secs(5),
                 conc(10),
                 &SelectionContext::none(),
-                Some(&gossip),
+                FetchGossip {
+                    known: Some(&gossip),
+                    lookup: None,
+                },
             )
             .await;
             let package_versions = result
@@ -6310,7 +6675,7 @@ mod tests {
                 secs(5),
                 conc(4),
                 &SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 

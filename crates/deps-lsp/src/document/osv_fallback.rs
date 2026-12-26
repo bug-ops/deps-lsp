@@ -5,10 +5,9 @@ use super::state::ServerState;
 use deps_core::lsp_helpers::cooldown_fallback_view;
 use deps_core::osv::{LatestStatusMap, VulnKeys};
 use deps_core::{
-    CachedVersionsMap, GossipFindings, NormalizedName, ParsedManifest, PublishTime,
-    ResolvedCandidatesMap, ResolvedVersionsMap,
+    CachedVersionsMap, GossipFindingsMap, ParsedManifest, PublishTime, ResolvedCandidatesMap,
+    ResolvedVersionsMap,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tower_lsp_server::ls_types::Uri;
@@ -20,7 +19,7 @@ pub(super) struct FallbackViewInputs {
     pub(super) cached_versions: CachedVersionsMap,
     pub(super) resolved_versions: ResolvedVersionsMap,
     pub(super) resolved_version_candidates: Arc<ResolvedCandidatesMap>,
-    pub(super) gossip_findings: HashMap<NormalizedName, GossipFindings>,
+    pub(super) gossip_findings: GossipFindingsMap,
 }
 
 /// Checks the newest eligible versions of held dependencies against OSV before `deadline`.
@@ -76,10 +75,12 @@ pub(super) async fn run_fallback_check(
 #[cfg(feature = "cargo")]
 mod tests {
     use super::*;
+    use deps_core::NormalizedName;
     use deps_core::lsp_helpers::{CooldownFallback, PackageVersions};
     use deps_core::osv::{OsvClient, UpgradeStatus};
     use deps_core::{CooldownWindow, FreshnessSettings};
     use std::assert_matches;
+    use std::collections::HashMap;
     use std::time::Duration;
 
     const ADVISORY: &str = "MAL-2026-00001";
@@ -123,7 +124,7 @@ mod tests {
             cached_versions: HashMap::from([(name.clone(), versions)]),
             resolved_versions: HashMap::from([(name, "1.0.0".into())]),
             resolved_version_candidates: Arc::default(),
-            gossip_findings: HashMap::new(),
+            gossip_findings: GossipFindingsMap::new(),
         };
         (state, uri, inputs)
     }

@@ -123,7 +123,7 @@ async fn open_fully_seeded(content: &str) -> (Arc<ServerState>, Uri, Arc<dyn Eco
     signals
         .typosquats
         .insert(django(), real_typosquat_signal().await);
-    signals.gossip_findings.insert(django(), gossip());
+    signals.gossip_findings.insert(django(), gossip().into());
     for key in ["django", "django\u{0}v:4.0"] {
         signals
             .vulnerabilities

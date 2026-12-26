@@ -2788,7 +2788,8 @@ mod tests {
                     PublishTime::from_unix_secs(PublishTime::now().as_unix_secs() + 1_000),
                     GossipRiskLevel::High,
                 )),
-            ),
+            )
+            .into(),
         );
 
         let analysis = ManifestAnalysis {
