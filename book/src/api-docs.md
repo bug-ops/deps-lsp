@@ -10,8 +10,9 @@ no single combined API-docs page — each crate has its own docs.rs entry, follo
 - [`deps-core`](https://docs.rs/deps-core) — shared abstractions (the `Ecosystem` trait, registry
   client contracts, OSV.dev/deps.dev clients, LSP response helpers)
 - [`deps-cli`](https://docs.rs/deps-cli) — the CLI
+- [`deps-mcp`](https://docs.rs/deps-mcp) — the MCP server
 - [`deps-engine`](https://docs.rs/deps-engine) — the shared classification pipeline behind both
-  `deps-lsp` and `deps-cli`
+  `deps-lsp`, `deps-cli` and `deps-mcp`
 - Each ecosystem crate: `https://docs.rs/deps-<ecosystem>`, e.g.
   [`deps-cargo`](https://docs.rs/deps-cargo), [`deps-npm`](https://docs.rs/deps-npm),
   [`deps-pypi`](https://docs.rs/deps-pypi) — substitute the ecosystem name from the

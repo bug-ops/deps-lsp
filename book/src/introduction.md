@@ -12,7 +12,7 @@ pre-commit hooks, and shell scripts where an editor isn't involved. A ready-made
 [GitHub Action](github-action.md) wraps it for CI with zero setup beyond a workflow file.
 
 For AI coding agents, [`deps-mcp`](mcp.md) exposes the same engine as a Model Context Protocol
-server with four read-only tools.
+server with five read-only tools.
 
 For installation, editor setup, and LSP configuration options, see the root
 [`README.md`](https://github.com/bug-ops/deps-lsp#readme). This book does not duplicate that

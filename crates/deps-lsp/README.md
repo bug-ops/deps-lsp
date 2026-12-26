@@ -19,7 +19,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 - **Diagnostics** — Warnings and errors for outdated, unknown, yanked, quarantined (PEP 792), or unsatisfiable-requirement dependencies, and for declarations the parser had to skip as invalid
 - **Vulnerability scanning** — OSV.dev-backed advisories in diagnostics and hover, across all supported ecosystems (including transitive `actions.lock` workflows); every version offered as an "update to X" action or completion item is OSV-checked too, so a flagged or unverified release is never suggested as a safe upgrade
 - **Typosquat detection (opt-in)** — `typosquat.enabled` flags a declared dependency whose name deps.dev reports as suspiciously similar to a much more popular package, for Cargo, npm, PyPI, Go, Bundler, Maven, Gradle, and NuGet
-- **deps.dev GOSSIP signals (opt-in)** — `gossip.enabled` sources the outdated-cooldown callout from deps.dev's Dynamic Cooldown data and adds a low-usage / slopsquatting-risk hover warning; completion gains a per-candidate cooldown badge
+- **deps.dev GOSSIP signals (opt-in)** — `gossip.enabled` sources the outdated-cooldown callout from deps.dev's Dynamic Cooldown data and adds a low-usage / slopsquatting-risk hover warning; completion gains a per-candidate cooldown badge. When enabled, package names and version numbers are sent to deps.dev, and diagnostics and "Update all" may wait up to the fetch timeout for its answer
 - **CI SHA-pin awareness** — GitHub Actions (steps and reusable workflows) and GitLab CI/CD SHA pins are classified through the tag index, with `sha-comment-mismatch` (`diagnostics.sha_comment_mismatch_severity`), `unknown-ref` (`diagnostics.unknown_ref_severity`), and `actions.lock` (`unlocked-action`, `moved-locked-tag`) diagnostics; a commentless SHA pin proven to be on the default branch and ahead of the latest release is no longer reported outdated or downgraded by update-all
 - **Supply-chain trust signal** — OpenSSF Scorecard score and SLSA/attestation provenance status in hover, via deps.dev, for npm, Cargo, Go, Maven, Gradle, PyPI, Bundler, and NuGet
 - **Release-freshness signal** — Flags a "latest" version still within a cooldown window in hover and completion, mirroring GitHub Dependabot's default 3-day package cooldown; inlay hints, diagnostics, update lenses and actions skip a held version in favour of the newest eligible one (security fixes still offer it, with a label)
@@ -58,7 +58,7 @@ All ecosystems are enabled by default. Disable unused ones to reduce binary size
 
 ```toml
 [dependencies]
-deps-lsp = { version = "8.0", default-features = false, features = ["cargo", "npm"] }
+deps-lsp = { version = "9.0", default-features = false, features = ["cargo", "npm"] }
 ```
 
 | Feature | Ecosystem | Default |

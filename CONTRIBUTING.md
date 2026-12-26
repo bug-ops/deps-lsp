@@ -98,6 +98,32 @@ cargo llvm-cov nextest
 cargo llvm-cov nextest --html
 ```
 
+## Formal verification
+
+`formal/` holds a Lean 4 model of version ordering and ranges, with proofs, for nine ecosystems
+(specs [111](specs/111-version-order-formal/spec.md) and
+[112](specs/112-version-order-formal-phase-2/spec.md)). `crates/deps-formal-tests` compares the Rust
+code with the model, and `formal/trace.yaml` maps requirements to the modelled source files. If you
+change one of those files, update the model too.
+
+The tools and tasks are managed with [mise](https://mise.jdx.dev) (`.config/mise/`):
+
+```bash
+mise run formal:build   # build the Lean package
+mise run formal:diff    # differential tests against the Lean oracle
+mise run formal:gate    # proof gate (fetches its scripts, needs network)
+mise run formal         # all three
+```
+
+Pull requests that touch a path in `.github/formal-filters.yml` run the `formal-*` CI jobs, and a
+nightly run uses more differential cases.
+
+## Scheduled CI
+
+A failed scheduled run of the formal verification, `semver`, `fuzz` or live-registry jobs files or
+updates a tracking issue (label `testing-infra`). A weekly workflow regenerates
+`crates/deps-core/src/osv/go_unindexed_spellings.rs` and opens a PR; do not edit that file by hand.
+
 ## Commit Messages
 
 We follow [Conventional Commits](https://www.conventionalcommits.org/):

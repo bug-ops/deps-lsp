@@ -42,7 +42,10 @@ impl PackageRendering for {Ecosystem}Formatter {
     }
 }
 
-impl RequirementResolution for {Ecosystem}Formatter {}
+impl RequirementResolution for {Ecosystem}Formatter {
+    // Override `recognises_bounded_requirement`: return `true` only for syntax you understand in
+    // full. See "Requirement recognition" below.
+}
 
 impl DiagnosticMessages for {Ecosystem}Formatter {}
 
@@ -58,3 +61,11 @@ Replace hand-written `test_format_version`/`test_package_url` tests with one
 `templates/deps-ecosystem/src/formatter.rs.template` or `deps-github-actions/src/formatter.rs`
 for a full example).
 
+## Requirement recognition
+
+A requirement is rewritten by `deps-cli update` and code actions only when the formatter positively
+recognises it, and text it does not recognise is unresolved, never outdated. Implement
+`RequirementResolution::recognises_bounded_requirement` for your ecosystem's grammar. The default
+accepts the comparator operators of every ecosystem together and is meant for test formatters only.
+The renderers of declared text take a `RecognisedRequirement`, which only
+`RequirementGate::recognise_requirement` produces, so you cannot hand them unchecked text.

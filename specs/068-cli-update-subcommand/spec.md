@@ -431,6 +431,11 @@ Change record: [[068-cli-update-subcommand/changes/archive/2026-11-30-pin-ahead-
 - `exclude` versions, `replace` left sides and dependencies resolved from non-registry sources are never rewritten (#2226, PR #2237; #2234, PR #2248; #2242, PR #2257); vulnerable `go.work` replacements report `SkipReason::WorkspaceReplacement` (`skipped`, PR #2548).
 - Poetry multiple-constraint dependencies are checked and never rewritten by bulk updates (#2196, PR #2224); the skipped row shows the current constraint and the target (`UpdateCandidate::OneOfMultipleConstraints`, #2221).
 - `deps-cli update --only <patch|minor|major>` scopes updates to one semver level (`UpdateScope`, #2333).
+- `--security-only` exits 2 and writes nothing when an OSV query for a requested dependency, lock-file entry or module spelling fails, even if another one is vulnerable (#2564, PR #2591; #2588, PR #2601). Dependencies with no concrete version to check, and declarations that could not be read, are named (#2583, #2597; PRs #2601, #2628).
+- `--security-only` never replaces a property or variable reference with a literal version (#2566, #2582; PRs #2591, #2661).
+- A requirement the ecosystem does not recognise is not rewritten (`UnrecognisedRequirement`, #2506, PR #2647), and a centrally managed NuGet version is reported with `Directory.Packages.props` as the place to edit (`CentralVersion`, #2655, PR #2682).
+- A Go version whose `go.mod` declares another module path is never written (#2595, PR #2628).
+- When an updated package comes from an operator-configured index, `--lockfile regenerate` starts no Python lock tool and reports `operator-index` (#2631, PR #2647). A version from an operator mirror without a publish date is reported as not checkable for cooldown (#2640, PR #2682).
 
 ## 9. Open Questions
 

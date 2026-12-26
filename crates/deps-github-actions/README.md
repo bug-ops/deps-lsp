@@ -72,7 +72,7 @@ or `.github/actions/<name>/`, issue #706), and implements `deps_core::Ecosystem`
 
 ```toml
 [dependencies]
-deps-github-actions = "8.0"
+deps-github-actions = "9.0"
 ```
 
 > [!IMPORTANT]

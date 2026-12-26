@@ -380,7 +380,8 @@ full detail (summary, fixed-in version, severity) is fetched via bounded-concurr
 the input `DependencyVulnerabilities::recommended_fix`/fix-target verification compute over, so a
 fix recommendation is never computed from only a handful of the advisories OSV reported. Rendering
 (hover, diagnostics, `deps-cli`) truncates that further to `ADVISORY_DISPLAY_CAP` (5) via
-`DependencyVulnerabilities::advisories_for_display`, worst-severity-first, plus a trailing "+N more
+`DependencyVulnerabilities::advisories_for_display`, worst-severity-first (advisory ids are listed
+in a stable order, and the record cap never drops a `MAL-` advisory), plus a trailing "+N more
 advisories" entry — the fetch and render bounds are deliberately independent constants, not one
 shared cap, so widening the render cap can never silently affect which fix version gets
 recommended (or vice versa). Severity classification (`osv::severity`) checks, in
@@ -533,12 +534,16 @@ deps-lsp/
 │   ├── deps-github-actions/ # workflow YAML parser + GitHub tags API registry
 │   ├── deps-gitlab-ci/ # .gitlab-ci.yml parser + GitLab tags/releases API registry
 │   ├── deps-precommit/ # .pre-commit-config.yaml ecosystem: the GitHub Actions tags registry with the pre-commit flavor
-│   ├── deps-engine/    # Shared classification pipeline (see engine.md) used by deps-lsp/deps-cli
+│   ├── deps-engine/    # Shared classification pipeline (see engine.md) used by every adapter
 │   ├── deps-lsp/       # Main LSP server
 │   ├── deps-cli/       # `deps-cli check` — CLI for CI/pre-commit/shell workflows
+│   ├── deps-mcp/       # MCP server for AI agents (see mcp.md)
+│   ├── deps-core-macros/ # derive macro behind RedactingDebug
+│   ├── deps-formal-tests/ # differential tests of version ordering against the Lean model
 │   ├── github-action/  # Docker-based GitHub Action wrapping `deps-cli check --format sarif`
 │   └── deps-zed/       # Zed extension (WASM, separate git submodule)
-├── .config/            # nextest configuration
+├── formal/             # Lean 4 model and proofs of version ordering and ranges
+├── .config/            # nextest and mise (formal tasks) configuration
 └── .github/            # CI/CD workflows
 ```
 

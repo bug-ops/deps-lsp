@@ -3,8 +3,8 @@
 `deps-engine` is the workspace's composition root: the one place that wires all 15
 `deps-<ecosystem>` crates into a running `EcosystemRegistry`, and the one place that decides
 what a dependency's status actually is — outdated, yanked, vulnerable, unsatisfiable,
-deprecated, or fetch-failed. `deps-lsp` and `deps-cli` both depend on it instead of
-reimplementing either piece themselves.
+deprecated, or fetch-failed. `deps-lsp`, `deps-cli` and [`deps-mcp`](mcp.md) depend on it instead
+of reimplementing either piece themselves.
 
 ## Why this crate exists
 
@@ -62,7 +62,7 @@ reports differently (or not at all, in a non-interactive CI run).
 
 ## How this fits the rest of the architecture
 
-`deps-engine` sits between `deps-core` (the trait definitions) and the two driving adapters:
+`deps-engine` sits between `deps-core` (the trait definitions) and the driving adapters:
 
 ```text
 deps-core            — Ecosystem trait, Registry trait, shared LSP-response generation
@@ -72,6 +72,8 @@ deps-cargo, deps-npm, ...   — 15 ecosystem crates, each implementing deps-core
 deps-engine           — registers all 15, classifies verdicts, reports progress
    ↑              ↑
 deps-lsp        deps-cli   — driving adapters: LSP server, CLI
+                   ↑
+                deps-mcp   — MCP server, reusing the deps-cli library pipeline
 ```
 
 See [Architecture Overview](architecture.md) for the `Ecosystem` trait and registry routing

@@ -11,7 +11,7 @@ The composition root for the [deps-lsp](https://github.com/bug-ops/deps-lsp) wor
 This crate exists only because Cargo forbids a cycle: `deps-core` cannot depend on any
 `deps-<ecosystem>` crate, since all 15 already depend on `deps-core`. `deps-engine` sits one
 layer above `deps-core` and depends on every feature-gated `deps-<ecosystem>` crate instead,
-so every driving adapter (`deps-lsp` and `deps-cli`) shares one
+so every driving adapter (`deps-lsp`, `deps-cli` and `deps-mcp`) shares one
 registration instead of each reimplementing it independently.
 
 Not a user-facing crate — nothing here is meant to be consumed directly outside this
@@ -32,7 +32,7 @@ workspace's own adapter crates.
 
 ```toml
 [dependencies]
-deps-engine = { version = "8.0", default-features = false, features = ["cargo", "npm"] }
+deps-engine = { version = "9.0", default-features = false, features = ["cargo", "npm"] }
 ```
 
 > [!IMPORTANT]

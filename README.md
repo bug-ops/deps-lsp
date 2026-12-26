@@ -4,7 +4,7 @@
 [![CI](https://github.com/bug-ops/deps-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/bug-ops/deps-lsp/actions)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/bug-ops/deps-lsp/badge)](https://scorecard.dev/viewer/?uri=github.com/bug-ops/deps-lsp)
 [![codecov](https://codecov.io/gh/bug-ops/deps-lsp/graph/badge.svg?token=S71PTINTGQ)](https://codecov.io/gh/bug-ops/deps-lsp)
-[![Tests](https://img.shields.io/badge/tests-13015%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
+[![Tests](https://img.shields.io/badge/tests-14028%20passed-brightgreen)](https://github.com/bug-ops/deps-lsp/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![MSRV](https://img.shields.io/badge/MSRV-1.98-blue)](https://blog.rust-lang.org/)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
@@ -33,7 +33,8 @@ extensions to install and keep in sync.
   Maven, Gradle, and NuGet.
 - **Opt-in deps.dev signals** *(GOSSIP)* — with `gossip.enabled`, hover and diagnostics take the
   outdated-cooldown callout from deps.dev's Dynamic Cooldown data and add a low-usage /
-  slopsquatting-risk warning for the pinned version.
+  slopsquatting-risk warning for the pinned version. Package names and version numbers are then sent
+  to deps.dev.
 - **Safe upgrade recommendations** — every version offered as an update target is independently
   checked against OSV, so a flagged or malicious release is never suggested as a safe upgrade;
   an unresolved version placeholder (`${VAR}`, `$(VAR)`, `%VAR%`) is never overwritten by a fix, and
@@ -173,7 +174,7 @@ Or run it via Docker, no install at all:
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:9 check
 ```
 
 - **Output formats**: human-readable table (default), versioned JSON, or SARIF 2.1.0 for
