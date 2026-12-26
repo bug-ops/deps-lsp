@@ -185,7 +185,7 @@ async fn a_commit_drops_gossip_findings_of_a_privately_sourced_name() {
             .gossip_findings
             .insert(
                 serde.clone(),
-                deps_core::test_util::stub_gossip_findings("1.0.0", None),
+                deps_core::test_util::stub_gossip_findings("1.0.0", None).into(),
             );
 
         parse_and_commit(&state, &uri, &ecosystem, edited).await;

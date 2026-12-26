@@ -1,14 +1,5 @@
-//! Shared background-prefetch scaffolding for `document::gossip_prefetch` and
-//! `document::typosquat` (issue #1476 finding #3).
-//!
-//! [`run_gossip_prefetch`](super::gossip_prefetch::run_gossip_prefetch) and
-//! [`run_typosquat_prefetch`](super::typosquat::run_typosquat_prefetch) both (1) snapshot a
-//! value from the currently open document, bailing out if the document or its parse result is
-//! missing, then (2) run their own network fetch bounded by `fetch_timeout` capped at a
-//! per-prefetch ceiling. Those two shapes are identical across both call sites and are
-//! centralized here; the merge/staleness decision that follows each fetch differs enough
-//! between them (filter-and-keep vs. whole-drop on a mid-fetch edit, plus typosquat's extra
-//! debounce-gate cleanup on a timeout/incomplete result) that it stays with each caller.
+//! Background-prefetch scaffolding for `document::typosquat` (issue #1476 finding #3):
+//! snapshotting the open document and bounding the fetch.
 
 use deps_core::policy_config::{FETCH_TIMEOUT_CEILING, FetchTimeout};
 use std::future::Future;
@@ -25,17 +16,6 @@ pub(super) enum PrefetchOutcome {
     Unchanged,
     /// A result was merged into the document; the caller should republish diagnostics.
     Merged,
-}
-
-impl PrefetchOutcome {
-    /// `Merged` when `merged` holds, `Unchanged` otherwise.
-    pub(super) const fn merged_if(merged: bool) -> Self {
-        if merged {
-            Self::Merged
-        } else {
-            Self::Unchanged
-        }
-    }
 }
 
 /// Snapshots a value derived from `uri`'s currently open document and its parse result via

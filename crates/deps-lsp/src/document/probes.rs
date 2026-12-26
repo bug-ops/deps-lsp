@@ -508,6 +508,30 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gradle")]
+    #[tokio::test]
+    async fn latest_probe_targets_name_the_latest_of_each_declared_build() {
+        use crate::test_utils::test_helpers::two_build_document;
+
+        let (_, doc) = two_build_document(&ServerState::new()).await;
+        let targets = collect_latest_probe_targets(&doc);
+
+        let name = deps_core::NormalizedName::for_test("com.google.guava:guava");
+        let collected: Vec<Vec<&str>> = doc
+            .manifest()
+            .expect("parsed")
+            .dependencies()
+            .iter()
+            .map(|dep| {
+                targets
+                    .for_dependency(&name, &dep.name_range())
+                    .map(ConcreteVersion::as_str)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(collected, [["33.4.0-jre"], ["33.4.0-android"]]);
+    }
+
     #[tokio::test]
     async fn collect_osv_fix_probe_targets_collects_only_verified_fixes() {
         use deps_core::osv::{

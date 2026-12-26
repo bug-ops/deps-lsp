@@ -8,24 +8,31 @@ replacing, the existing local cooldown heuristic.
 ## How It Works
 
 For a declared dependency in one of the eight [deps.dev](https://deps.dev)-covered
-ecosystems (Cargo, npm, PyPI, Go, Bundler, Maven, Gradle, NuGet), `deps-lsp` batch-fetches
-GOSSIP findings for every dependency in a document via deps.dev's v3alpha
-`GetFindingsBatch` endpoint (one POST per document, not one call per dependency), through a
-background, per-document pre-fetch mirroring the typosquat pre-fetch's design.
+ecosystems (Cargo, npm, PyPI, Go, Bundler, Maven, Gradle, NuGet), `deps-lsp` asks deps.dev
+about exact versions through the v3alpha `findingsbatch` endpoint. A finding belongs to the
+version it was asked for. A version with no finding of its own is judged by the local
+heuristic (`freshness.cooldown_secs`).
 
-- **Cooldown**: hover's "Latest" callout and diagnostics' outdated-dependency message read
-  the prefetched result synchronously — no live network wait. The GOSSIP-sourced answer is
-  used only when its own recorded version exactly matches the version being displayed;
-  otherwise `deps-lsp` falls back to the existing local heuristic
-  (`freshness.cooldown_secs`) unchanged. A GOSSIP-sourced cooldown callout is worded
-  distinctly ("deps.dev/GOSSIP reports...") so its source is never ambiguous with the local
-  heuristic's own wording.
-- **Low usage**: hover additionally makes one live, version-scoped `GetFindings` call for
-  the pinned/resolved version (not necessarily the package's default version, so the
-  document-level batch can't cover it), flagging a version deps.dev considers suspiciously
-  low-usage — a slopsquatting/LLM-hallucinated-name risk signal — as a non-blocking,
-  low-severity invitation to double-check the package identity. Skipped entirely when no
-  concrete in-use version can be resolved (a range-only requirement with no lock file).
+- **Settling**: after it fetches a document's versions, `deps-lsp` asks about each
+  dependency's latest version. While a release is held, it also asks about the version it
+  would name instead and the ones after it. It settles again when the file or its lock file
+  changes, when you enable GOSSIP, or when you change the `freshness` settings. One package
+  gets at most four batches (141 versions in total). For a version left without an answer
+  (batches used up, a failed request, or the fetch timeout), the local release-age window
+  decides. While `freshness.enabled` is
+  `false`, settling asks nothing.
+- **Cooldown**: hover's "Latest" callout and the outdated-dependency diagnostic use the
+  findings the document already holds. A GOSSIP-sourced cooldown callout is worded
+  distinctly ("deps.dev/GOSSIP reports..."), so you can tell it apart from the local
+  heuristic.
+- **Update actions**: hover and code actions also ask about the versions an update can
+  write, and wait briefly for the answer. A version not answered in time is left out of the
+  update count in hover, and a late answer serves the next request. "Update all" asks about
+  the versions it is about to write before it plans the edits.
+- **Low usage**: hover looks up the pinned or resolved version and flags one that deps.dev
+  considers suspiciously low-usage, a slopsquatting risk signal, as a low-severity invitation
+  to double-check the package name. The lookup is skipped when no concrete in-use version
+  can be resolved (a range requirement with no lock file).
 - **Completion** gets its own, GOSSIP-free local cooldown baseline: every version
   candidate's relative-age label is badged (⏳) when it falls within the configured
   cooldown window, using the same locally-known publish timestamps completion already
@@ -36,12 +43,26 @@ Composer, GitHub Actions, GitLab CI/CD, pre-commit, Dart, Swift, and Deno have n
 [deps.dev](https://deps.dev) coverage — completion's local baseline still covers them,
 hover/diagnostics fall back to the local heuristic exactly as they did before this feature.
 
+## Waiting Time
+
+With GOSSIP enabled, diagnostics for a document whose versions have no remembered answer can
+arrive later, by at most the fetch timeout (`cache.fetch_timeout_secs`, capped at 30 seconds).
+Inlay hints are refreshed before that wait. "Update all" can wait the same time before it
+applies edits. With GOSSIP disabled, nothing waits on deps.dev.
+
+## What Is Sent to deps.dev
+
+With GOSSIP enabled, dependency names **and version numbers** are sent: latest and candidate versions, the versions
+an update action or "Update all" can write, and the in-use version hover checks for low usage.
+A name that any declaration in the document resolves from a private source is not sent, and
+nothing is sent in offline mode.
+
 ## Configuration
 
 Ships **disabled by default** — enable via `gossip.enabled` (see the
 [Configuration reference](../configuration.md#configuration-reference)). Opt-in for the
-same reason the [typosquat diagnostic](typosquat-detection.md) is: the per-document batch
-prefetch discloses every declared dependency's name to deps.dev. Completion's local
+same reason the [typosquat diagnostic](typosquat-detection.md) is: it discloses your
+dependencies to deps.dev (see [What Is Sent to deps.dev](#what-is-sent-to-depsdev)). Completion's local
 cooldown baseline is unaffected by this flag — it never reads GOSSIP data and is always on
 (subject to the existing `freshness.enabled`/`freshness.cooldown_secs` settings).
 
@@ -83,9 +104,9 @@ for `[typosquat]` specifically (`deps-cli` has no typosquat integration at all y
 
 ## Known Limitations
 
-- Findings are cached per-package for up to an hour; an idle, unedited document can show a
-  GOSSIP answer that is up to an hour stale before the next natural prefetch trigger (an
-  edit, a reopen, or a config change) refreshes it.
+- An answer is reused for up to an hour, and a failed request is not retried for 90 seconds.
+  An idle document keeps the findings it has until it is settled again (an edit, a reopen, or
+  a configuration change).
 - `deps-cli` has no Low-Usage Packages parity — no existing user demand signal for the CLI's
   equivalent of hover's "invite to double-check" callout (deferred, spec 074 §1).
 - The GOSSIP API is still `v3alpha` (no GA designation) — same provisional-integration

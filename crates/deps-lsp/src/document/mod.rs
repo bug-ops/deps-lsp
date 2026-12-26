@@ -14,7 +14,7 @@ mod commit_guard;
 pub(crate) mod config_epoch;
 mod diff;
 mod fetch;
-mod gossip_prefetch;
+mod gossip_settle;
 pub(crate) mod keychain_refresh;
 mod lifecycle;
 pub(crate) mod listener_lifecycle;
@@ -53,12 +53,12 @@ mod state;
 pub(crate) mod tag_refresh;
 
 pub(crate) use diff::reload_resolved_versions;
+pub(crate) use gossip_settle::look_up_gossip_findings;
 pub(crate) use lifecycle::{
     ChangeOutcome, ChangeTaskTriggerGates, CommitRefusal, DocumentUnavailable, ResolvedVersionMove,
     change_task_triggers, close_document, handle_document_change_for_open, load_document,
-    reroute_claimed_documents, tracked_ecosystem, trigger_gossip_prefetch_for_open_documents,
-    trigger_license_prefetch_for_open_documents, trigger_osv_rescan_for_open_documents,
-    trigger_typosquat_prefetch_for_open_documents,
+    reroute_claimed_documents, tracked_ecosystem, trigger_license_prefetch_for_open_documents,
+    trigger_rescan_for_open_documents, trigger_typosquat_prefetch_for_open_documents,
 };
 pub use lifecycle::{ensure_document_loaded, handle_document_change, handle_document_open};
 pub use loader::load_document_from_disk;

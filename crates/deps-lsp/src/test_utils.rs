@@ -44,6 +44,51 @@ pub(crate) mod test_helpers {
             .insert(deps_core::PackageName::new(name), Arc::new(index));
     }
 
+    /// A loaded `build.gradle` declaring both builds of Guava, each behind the latest of its
+    /// own build. The package entry holds the `-jre` release, as the registry fetch does.
+    #[cfg(feature = "gradle")]
+    pub(crate) async fn two_build_document(
+        state: &crate::document::ServerState,
+    ) -> (url::Url, crate::document::DocumentState) {
+        use deps_core::{BuildVariant, PackageVersions};
+
+        const CONTENT: &str = "dependencies {\n    \
+            implementation 'com.google.guava:guava:33.0.0-jre'\n    \
+            testImplementation 'com.google.guava:guava:33.0.0-android'\n}\n";
+
+        let uri = deps_core::test_util::test_uri("/test/build.gradle");
+        let ecosystem = state
+            .ecosystem_registry
+            .get(deps_core::EcosystemId::Gradle)
+            .expect("gradle ecosystem");
+        let manifest = ecosystem
+            .parse_manifest(CONTENT, &uri)
+            .await
+            .expect("valid build script");
+        let mut document = crate::document::DocumentState::new_from_parse_result(
+            deps_core::EcosystemId::Gradle,
+            CONTENT.to_string(),
+            manifest,
+        );
+        let name = deps_core::NormalizedName::for_test("com.google.guava:guava");
+        let entry = [("jre", "33.4.0-jre"), ("android", "33.4.0-android")]
+            .into_iter()
+            .fold(
+                PackageVersions::latest_only("33.4.0-jre"),
+                |entry, (build, latest)| {
+                    entry.with_judged_build(
+                        BuildVariant::new(build),
+                        PackageVersions::latest_only(latest),
+                    )
+                },
+            );
+        let cached = std::collections::HashMap::from([(name, entry)]);
+        document.update_cached_versions(cached);
+        document.set_loaded();
+        document.set_version(Some(1));
+        (uri, document)
+    }
+
     /// The advisory id of [`advisory_state`]'s document.
     #[cfg(feature = "cargo")]
     pub(crate) const ADVISORY_ID: &str = "RUSTSEC-2020-0071";

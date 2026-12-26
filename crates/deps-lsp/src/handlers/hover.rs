@@ -188,6 +188,44 @@ mod tests {
         }
     }
 
+    /// Offline, so the answer comes from the cached entries alone.
+    #[cfg(feature = "gradle")]
+    #[tokio::test]
+    async fn hover_names_the_latest_of_the_declared_build() {
+        use crate::test_utils::test_helpers::two_build_document;
+
+        let state = Arc::new(ServerState::new());
+        let (uri, document) = two_build_document(&state).await;
+        let uri = crate::lsp_types_interop::to_lsp_uri(&uri);
+        state.update_document(uri.clone(), document);
+        let (client, config) = create_test_client_and_config();
+        config.write().await.policy.network.offline = true;
+        state.cache.set_offline(deps_core::NetworkMode::Offline);
+
+        for (line, own, other) in [
+            (1, "33.4.0-jre", "33.4.0-android"),
+            (2, "33.4.0-android", "33.4.0-jre"),
+        ] {
+            let params = HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(line, 30),
+                },
+                work_done_progress_params: Default::default(),
+            };
+            let hover = handle_hover(
+                Arc::clone(&state),
+                params,
+                client.clone(),
+                Arc::clone(&config),
+            )
+            .await
+            .expect("hover over a dependency");
+            let text = format!("{:?}", hover.contents);
+            assert!(text.contains(own) && !text.contains(other), "{text}");
+        }
+    }
+
     #[cfg(feature = "cargo")]
     mod cargo_tests {
         use super::*;

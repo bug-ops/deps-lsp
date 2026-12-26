@@ -15,7 +15,7 @@ use crate::osv::{
 use crate::package::NormalizedName;
 use crate::position::{Position, Range};
 use crate::{
-    ConcreteVersion, CooldownWindow, Dependency, Deprecation, FetchFailure, GossipFindings,
+    ConcreteVersion, CooldownWindow, Dependency, Deprecation, FetchFailure, GossipFindingsMap,
     PackageKey, PublishTime, RemovalStatus, VersionReq,
 };
 
@@ -96,10 +96,10 @@ pub use diagnostics::{
     LICENSE_POLICY_VIOLATION_DIAGNOSTIC_CODE, MAX_DIAGNOSTIC_VALUE_CHARS, MAX_REQUIREMENT_LEN,
     SiblingMatchNote, TYPOSQUAT_DIAGNOSTIC_CODE, TyposquatFetchOutcome,
     UNSATISFIABLE_DIAGNOSTIC_CODE, advisory_text, fetch_gossip_findings_batch,
-    fetch_typosquat_signals, force_refresh_gossip_findings, generate_diagnostics_from_cache,
-    redact_name_for_diagnostic, redact_requirement_for_diagnostic, requirement_is_unsatisfiable,
-    requirement_len_exceeds_cap, sanitize_advisory_text_for_diagnostic,
-    sanitize_and_truncate_for_diagnostic, truncate_for_diagnostic,
+    fetch_typosquat_signals, generate_diagnostics_from_cache, redact_name_for_diagnostic,
+    redact_requirement_for_diagnostic, requirement_is_unsatisfiable, requirement_len_exceeds_cap,
+    sanitize_advisory_text_for_diagnostic, sanitize_and_truncate_for_diagnostic,
+    truncate_for_diagnostic,
 };
 pub use mutable_ref_pin::{
     FixAvailability, GitlabInclude, MutablePinPolicy, MutableRefPin, PinSubject,
@@ -601,7 +601,7 @@ pub enum CooldownPrecedence {
 /// ```
 #[must_use]
 pub fn cooldown_precedence(
-    gossip_prefetch: Option<&HashMap<NormalizedName, GossipFindings>>,
+    gossip_prefetch: Option<&GossipFindingsMap>,
     name: &NormalizedName,
     version: &str,
     published_at: Option<PublishTime>,
@@ -726,7 +726,7 @@ pub fn cooldown_disposition<'a>(
     versions: &'a PackageVersions,
     name: &NormalizedName,
     freshness: crate::freshness::FreshnessSettings,
-    gossip_prefetch: Option<&HashMap<NormalizedName, GossipFindings>>,
+    gossip_prefetch: Option<&GossipFindingsMap>,
     native: Option<&NativeGate<'a>>,
     now: PublishTime,
 ) -> CooldownDisposition<'a> {
@@ -847,7 +847,7 @@ pub fn cooldown_fallback_view(
     resolved_versions: &ResolvedVersionsMap,
     resolved_version_candidates: &ResolvedCandidatesMap,
     document: &dyn crate::ParsedManifest,
-    gossip_prefetch: Option<&HashMap<NormalizedName, GossipFindings>>,
+    gossip_prefetch: Option<&GossipFindingsMap>,
     freshness: crate::freshness::FreshnessSettings,
     now: PublishTime,
 ) -> FallbackView {
@@ -1459,6 +1459,8 @@ pub struct PackageVersions {
     /// The entries of [`Self::available`] the registry classifies as pre-releases; read by
     /// [`latest_satisfying`].
     pub prereleases: Arc<[ConcreteVersion]>,
+    /// The entry of each build a declaration names, see [`Self::with_judged_build`].
+    pub(crate) judged_builds: Arc<[(BuildVariant, Self)]>,
 }
 
 impl PackageVersions {
@@ -1496,6 +1498,7 @@ impl PackageVersions {
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
             prereleases: Arc::from(Vec::new()),
+            judged_builds: Arc::default(),
         }
     }
 
@@ -1644,6 +1647,7 @@ impl PackageVersions {
             latest: fallback.version.clone(),
             published_at: Some(fallback.published_at),
             missing_publish_time: None,
+            judged_builds: Arc::default(),
             ..self.clone()
         }
     }
@@ -1684,6 +1688,50 @@ impl PackageVersions {
                 .then_some(self.published_at)
                 .flatten(),
         }
+    }
+
+    /// Attaches the entry the fetch judged for the declarations of `build`: its `latest` picked
+    /// among the releases of that build, with the GOSSIP findings and release-age candidates
+    /// of that pick. [`Self::for_declaration`] reads it instead of deriving one from
+    /// [`Self::available`], which knows neither.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::{BuildVariant, PackageVersions};
+    ///
+    /// let android = BuildVariant::new("android");
+    /// let versions = PackageVersions::latest_only("2.0-jre")
+    ///     .with_judged_build(android, PackageVersions::latest_only("1.9-android"));
+    ///
+    /// let judged: Vec<_> = versions.judged_builds().collect();
+    /// assert_eq!(judged[0].1.latest, "1.9-android");
+    /// ```
+    #[must_use]
+    pub fn with_judged_build(mut self, build: BuildVariant, entry: Self) -> Self {
+        self.judged_builds = self
+            .judged_builds
+            .iter()
+            .filter(|(known, _)| *known != build)
+            .cloned()
+            .chain([(build, entry)])
+            .collect();
+        self
+    }
+
+    /// The entries attached by [`Self::with_judged_build`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::PackageVersions;
+    ///
+    /// assert_eq!(PackageVersions::latest_only("1.0.0").judged_builds().count(), 0);
+    /// ```
+    pub fn judged_builds(&self) -> impl Iterator<Item = (BuildVariant, &Self)> {
+        self.judged_builds
+            .iter()
+            .map(|(build, entry)| (*build, entry))
     }
 
     /// Attaches the candidates that may stand in for a held `latest`.
@@ -1738,6 +1786,7 @@ impl PackageVersions {
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
             prereleases: Arc::from(Vec::new()),
+            judged_builds: Arc::default(),
         }
     }
 
@@ -1767,6 +1816,7 @@ impl PackageVersions {
             missing_publish_time: None,
             publish_times: Arc::from(Vec::new()),
             prereleases: Arc::from(Vec::new()),
+            judged_builds: Arc::default(),
         }
     }
 }
@@ -2134,7 +2184,7 @@ impl DependencyOutcomes {
 /// path (`deps-cli update`'s cooldown-fallback candidate, spec 075).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GossipCooldownLookup {
-    /// No GOSSIP data for this exact version — an absent entry, an FR-008 version mismatch,
+    /// No GOSSIP data for this exact version (FR-008) — an absent entry,
     /// or a COOLDOWN finding with no cooldown at all (`findings.cooldown == None`, including
     /// a missing/unparseable `end`, spec 075 FR-005) — the caller falls back to
     /// [`local_cooldown_precedence`], unattributed.
@@ -2184,7 +2234,8 @@ pub enum GossipCooldownLookup {
 ///             PublishTime::from_unix_secs(2_000),
 ///             GossipRiskLevel::High,
 ///         )),
-///     ),
+///     )
+///     .into(),
 /// );
 ///
 /// assert_eq!(
@@ -2202,17 +2253,17 @@ pub enum GossipCooldownLookup {
 /// ```
 #[must_use]
 pub fn gossip_cooldown_for(
-    gossip_prefetch: Option<&HashMap<NormalizedName, GossipFindings>>,
+    gossip_prefetch: Option<&GossipFindingsMap>,
     name: &NormalizedName,
     comparand: &str,
     now: PublishTime,
 ) -> GossipCooldownLookup {
-    let Some(findings) = gossip_prefetch.and_then(|m| m.get(name)) else {
+    let Some(findings) = gossip_prefetch
+        .and_then(|m| m.get(name))
+        .and_then(|package| package.for_version(comparand))
+    else {
         return GossipCooldownLookup::Unavailable;
     };
-    if findings.version != comparand {
-        return GossipCooldownLookup::Unavailable;
-    }
     match findings.cooldown.as_ref() {
         Some(cooldown) if cooldown.is_active(now) => GossipCooldownLookup::Active,
         Some(_) => GossipCooldownLookup::NotActive,
@@ -4567,23 +4618,19 @@ mod tests {
 
     // --- gossip_cooldown_for (issue #1456, spec 072 FR-008/FR-011, S2 tri-state) ---
 
-    fn gossip_findings_fixture(version: &str, end_unix_secs: i64) -> GossipFindings {
-        GossipFindings {
-            version: version.to_string(),
-            cooldown: Some(crate::GossipCooldown {
+    fn gossip_findings_fixture(version: &str, end_unix_secs: i64) -> crate::PackageGossipFindings {
+        crate::test_util::stub_gossip_findings(
+            version,
+            Some(crate::GossipCooldown {
                 end: PublishTime::from_unix_secs(end_unix_secs),
                 risk: crate::GossipRiskLevel::High,
             }),
-            low_usage: None,
-        }
+        )
+        .into()
     }
 
-    fn gossip_findings_fixture_not_in_cooldown(version: &str) -> GossipFindings {
-        GossipFindings {
-            version: version.to_string(),
-            cooldown: None,
-            low_usage: None,
-        }
+    fn gossip_findings_fixture_not_in_cooldown(version: &str) -> crate::PackageGossipFindings {
+        crate::test_util::stub_gossip_findings(version, None).into()
     }
 
     #[test]

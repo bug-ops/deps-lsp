@@ -5,19 +5,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use deps_core::PackageGossipFindings;
 use deps_core::deps_dev::{GossipCooldown, GossipRiskLevel};
 use deps_core::policy_config::{FetchConcurrency, FetchTimeout};
 use deps_core::test_util::{
     MockVersion, StalledCoalescingRegistry, package_key, stub_gossip_findings,
 };
 use deps_core::{
-    ConcreteVersion, DependencySource, EcosystemId, FreshnessSettings, NormalizedName,
-    SelectionContext,
+    ConcreteVersion, DependencySource, EcosystemId, FreshnessSettings, SelectionContext,
 };
 
 #[cfg(feature = "maven")]
 use super::compute_cooldown_candidates;
-use super::fetch_latest_versions_parallel;
+use super::{FetchGossip, fetch_latest_versions_parallel};
 
 #[tokio::test(start_paused = true)]
 async fn the_background_fetch_tags_each_package_request_with_its_endpoint() {
@@ -38,7 +38,7 @@ async fn the_background_fetch_tags_each_package_request_with_its_endpoint() {
             FetchTimeout::constant::<60>(),
             FetchConcurrency::constant::<4>(),
             &SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
         drop(result);
@@ -128,7 +128,7 @@ async fn latest_is_selected_with_the_versions_in_use() {
         FetchTimeout::constant::<60>(),
         FetchConcurrency::constant::<4>(),
         &SelectionContext::none(),
-        None,
+        FetchGossip::default(),
     )
     .await;
 
@@ -238,7 +238,7 @@ impl deps_core::Registry for HintedRegistry {
 async fn fetch_android_guava(
     listed: &'static [&'static str],
     freshness: FreshnessSettings,
-    gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
+    gossip: Option<&deps_core::GossipFindingsMap>,
 ) -> deps_core::PackageVersions {
     fetch_guava(listed, &["1.0-android"], freshness, gossip).await
 }
@@ -247,7 +247,7 @@ async fn fetch_guava(
     listed: &'static [&'static str],
     in_use: &[&str],
     freshness: FreshnessSettings,
-    gossip: Option<&HashMap<NormalizedName, deps_core::GossipFindings>>,
+    gossip: Option<&deps_core::GossipFindingsMap>,
 ) -> deps_core::PackageVersions {
     let key = package_key("guava");
     let in_use = HashMap::from([(
@@ -266,7 +266,10 @@ async fn fetch_guava(
         FetchTimeout::constant::<60>(),
         FetchConcurrency::constant::<4>(),
         &SelectionContext::none(),
-        gossip,
+        FetchGossip {
+            known: gossip,
+            lookup: None,
+        },
     )
     .await;
 
@@ -279,16 +282,16 @@ async fn fetch_guava(
 /// #2688: the pick made after a GOSSIP cooldown drops the newest build keeps the build in use.
 #[tokio::test]
 async fn the_gossip_filtered_pick_uses_the_versions_in_use() {
-    let gossip = HashMap::from([(
-        package_key("guava").normalized().clone(),
-        stub_gossip_findings(
-            "3.0-android",
-            Some(GossipCooldown::new(
-                deps_core::PublishTime::from_unix_secs(i64::MAX / 2),
-                GossipRiskLevel::High,
-            )),
-        ),
-    )]);
+    let mut guava = PackageGossipFindings::from(stub_gossip_findings(
+        "3.0-android",
+        Some(GossipCooldown::new(
+            deps_core::PublishTime::from_unix_secs(i64::MAX / 2),
+            GossipRiskLevel::High,
+        )),
+    ));
+    // The package's default finding belongs to the other build.
+    guava.record(stub_gossip_findings("3.0-jre", None));
+    let gossip = HashMap::from([(package_key("guava").normalized().clone(), guava)]);
 
     let versions = fetch_android_guava(
         &[

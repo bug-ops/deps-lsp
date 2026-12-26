@@ -14,7 +14,7 @@ use super::{
     generate_diagnostics_from_cache, latest_verdict, local_cooldown_precedence,
 };
 use super::{
-    DependencyOutcomes, EcosystemFormatter, GossipFindings, InteractiveFetchGate, LookupMiss,
+    DependencyOutcomes, EcosystemFormatter, GossipFindingsMap, InteractiveFetchGate, LookupMiss,
     PackageSuppression, SuppressedKinds, SuppressionSet,
 };
 use crate::ecosystem::Dependency;
@@ -395,21 +395,17 @@ pub struct VersionData<'a> {
     /// is disabled, the ecosystem isn't deps.dev-covered, offline, or no dependency in the
     /// document cleared the ratio gate.
     pub typosquat_prefetch: Option<&'a HashMap<NormalizedName, TyposquatSignal>>,
-    /// Background-pre-fetched deps.dev GOSSIP cooldown/low-usage findings per declared
-    /// dependency (issue #1456, spec 072), keyed by normalized package name —
-    /// mirrors [`Self::typosquat_prefetch`]'s exact shape and rationale: populated by
-    /// `deps-lsp::document::gossip_prefetch`, via `DocumentState::signals.gossip_findings`, and
-    /// merely read synchronously here — never fetched inline on the hover/diagnostics-
-    /// generation path itself.
+    /// The deps.dev GOSSIP cooldown/low-usage findings held for the document's dependencies
+    /// (issue #1456, spec 072), per package and version. They are gathered ahead of time
+    /// (`deps-lsp::document::gossip_settle` keeps them in
+    /// `DocumentState::signals.gossip_findings`) and read synchronously here; hover and code
+    /// actions lay over them the answers about the versions they offer.
     ///
-    /// A lookup hit is only trustworthy for the version it was resolved against
-    /// (spec 072 FR-008) — the entry's own [`crate::GossipFindings::version`] field must
-    /// be compared against the version actually being displayed at each call site (hover's
-    /// `latest_line`, diagnostics' `package_versions.latest`) before use; a mismatch is
-    /// treated as a cache miss and falls back to [`local_cooldown_precedence`]. `None`
-    /// when the feature is disabled, offline, the ecosystem isn't deps.dev-covered, or no
-    /// dependency in the document has a prefetch result yet.
-    pub gossip_prefetch: Option<&'a HashMap<NormalizedName, GossipFindings>>,
+    /// A finding belongs to one exact version (spec 072 FR-008), so each reader looks up the
+    /// version it displays or names ([`crate::PackageGossipFindings::for_version`]); a version
+    /// without a finding falls back to [`local_cooldown_precedence`]. `None` when the caller
+    /// holds no findings.
+    pub gossip_prefetch: Option<&'a GossipFindingsMap>,
     /// The deps.dev client to fetch hover's live GOSSIP low-usage signal through (issue
     /// #1456, spec 072 FR-005/FR-009), when the caller wants hover to attempt one. `None`
     /// by default, mirroring [`Self::trust`]'s exact "presence is the gate" shape (FR-010's
@@ -1068,10 +1064,7 @@ impl<'a> VersionData<'a> {
     /// assert!(versions.gossip_prefetch.is_some());
     /// ```
     #[must_use]
-    pub const fn with_gossip_prefetch(
-        mut self,
-        gossip_prefetch: &'a HashMap<NormalizedName, GossipFindings>,
-    ) -> Self {
+    pub const fn with_gossip_prefetch(mut self, gossip_prefetch: &'a GossipFindingsMap) -> Self {
         self.gossip_prefetch = Some(gossip_prefetch);
         self
     }

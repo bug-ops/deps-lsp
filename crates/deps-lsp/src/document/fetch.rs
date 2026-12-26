@@ -11,7 +11,6 @@ use super::diff::{DeclaredRequirements, drop_cache_for_forced_refetch};
 use super::resolved::RefetchPolicy;
 use super::state::ServerState;
 use crate::progress::{RegistryProgress, start_registry_progress};
-use deps_core::ConcreteVersion;
 use deps_core::Ecosystem;
 use deps_core::NormalizedName;
 use deps_core::ResolvedCandidatesMap;
@@ -22,10 +21,12 @@ use deps_engine::classify::diff::{
     merge_deprecations_after_fetch, merge_lookup_misses_after_fetch, merge_quarantines_after_fetch,
 };
 use deps_engine::classify::fetch::{
-    DepSources, FailureSummary, FetchResult, apply_fetch_outcomes, fetch_latest_versions_parallel,
-    prepare_fetch,
+    DepSources, FailureSummary, FetchGossip, FetchResult, apply_fetch_outcomes,
+    fetch_latest_versions_parallel, prepare_fetch,
 };
-use deps_engine::classify::resolved::{dependency_version_map, forget_local_locked_misses};
+use deps_engine::classify::resolved::{
+    ManifestInUse, dependency_version_map, forget_local_locked_misses,
+};
 use std::collections::{HashMap, HashSet};
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::Uri;
@@ -84,7 +85,7 @@ pub(crate) struct ChangeFetch {
 
 /// What a diff-scoped fetch needs from the freshly committed parse result.
 type SubsetFetchInputs = (
-    HashMap<NormalizedName, Vec<ConcreteVersion>>,
+    ManifestInUse,
     deps_core::SelectionContext,
     DepSources,
     HashSet<NormalizedName>,
@@ -158,7 +159,7 @@ pub(crate) async fn fetch_registry_versions_for_change(
                 )
             }
             None => (
-                HashMap::new(),
+                ManifestInUse::default(),
                 deps_core::SelectionContext::none(),
                 Vec::new(),
                 HashSet::new(),
@@ -167,7 +168,7 @@ pub(crate) async fn fetch_registry_versions_for_change(
             ),
         },
         None => (
-            HashMap::new(),
+            ManifestInUse::default(),
             deps_core::SelectionContext::none(),
             Vec::new(),
             HashSet::new(),
@@ -199,9 +200,8 @@ pub(crate) async fn fetch_registry_versions_for_change(
         fetch_timeout,
         max_concurrent_fetches,
         &selection_context,
-        // See `lifecycle.rs`'s identical call site — deps-lsp's own GOSSIP surfacing (spec
-        // 072) does not go through this fetch-level filter.
-        None,
+        // GOSSIP is settled after the fetch commits (`document::gossip_settle`).
+        FetchGossip::default(),
     )
     .await;
     if let Some(domain_uri) = crate::lsp_types_interop::from_lsp_uri(uri) {
@@ -454,7 +454,7 @@ mod tests {
             FetchTimeout::constant::<5>(),
             FetchConcurrency::constant::<10>(),
             &deps_core::SelectionContext::none(),
-            None,
+            FetchGossip::default(),
         )
         .await;
 
@@ -540,6 +540,7 @@ dependencies = ["requests>=2.0.0"]
     #[cfg(feature = "pypi")]
     mod pypi_yanked_key_guard_tests {
         use super::*;
+        use deps_core::ConcreteVersion;
         use deps_core::{DiagnosticSeverities, Metadata, Version, VersionData};
         use deps_engine::classify::resolved::collect_in_use_versions;
 
@@ -675,7 +676,7 @@ dependencies = ["requests>=2.0.0"]
                 FetchTimeout::constant::<5>(),
                 FetchConcurrency::constant::<10>(),
                 &deps_core::SelectionContext::none(),
-                None,
+                FetchGossip::default(),
             )
             .await;
 

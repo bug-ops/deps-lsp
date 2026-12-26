@@ -3,13 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower_lsp_server::ls_types::{CodeAction, CodeActionKind, Position, Range, WorkspaceEdit};
 
+use crate::deps_dev::{GossipVersionLookup, merge_gossip_findings};
 use crate::ecosystem::BoxFuture;
 use crate::edit::{FixTargetContext, replacement_text, requirement_is_placeholder_for};
 use crate::freshness::format_relative_age;
 use crate::osv::ScanOutcome;
 use crate::{
-    ConcreteVersion, Dependency, PackageKey, PublishTime, Registry, RewriteRestriction,
-    TypedParseResult, Version, VersionReq,
+    ConcreteVersion, Dependency, GossipFindingsMap, NormalizedName, PackageKey, PublishTime,
+    Registry, RewriteRestriction, TypedParseResult, Version, VersionReq,
 };
 
 use super::exemption::ExemptionCheck;
@@ -537,7 +538,9 @@ where
         formatter.hover_provenance(dep),
         Some(crate::lsp_helpers::HoverProvenance::CommitAheadOfLatestRelease { .. })
     );
-    if proven_ahead
+    // Versions deps.dev has not answered for are not promised: `codeAction` may still offer them.
+    if !fetched.offers_checked
+        || proven_ahead
         || requirement_is_placeholder_for(formatter, dep, version_req.as_str())
         || !formatter.can_resolve_source(&dep.source())
     {
@@ -748,15 +751,6 @@ where
     let key = PackageKey::new(dep.name(), formatter);
     let declared = DeclarationView::of(&versions, &key, dep.version_requirement(), formatter);
     let versions = declared.apply(versions);
-    let unsat_fix = build_unsatisfiable_fix_action(
-        dep,
-        uri,
-        version_range,
-        versions,
-        freshness,
-        version_req,
-        formatter,
-    );
     // Registry-independent for the same FR-007 reason as the two fix actions above —
     // `versions.outcomes`' deprecation channel is cache-derived, not a fresh registry call.
     let replacement_action = build_replacement_action(
@@ -770,6 +764,36 @@ where
     );
 
     let fetched = fetch_fix_versions(registry, dep, uri, versions, freshness, formatter).await;
+    let offered = match OfferLookup::new(
+        parse_result,
+        dep,
+        versions,
+        freshness,
+        fetched.live.as_deref(),
+        registry,
+        formatter,
+    ) {
+        Some(lookup) => Some(lookup.run().await),
+        None => None,
+    };
+    let findings;
+    let versions = match offered {
+        Some(offered) => {
+            findings = offered.over(versions.gossip_prefetch);
+            versions.with_gossip_prefetch(&findings)
+        }
+        None => versions,
+    };
+    // Built whether or not the fetch answered: it reads only the cached snapshot (FR-007).
+    let unsat_fix = build_unsatisfiable_fix_action(
+        dep,
+        uri,
+        version_range,
+        versions,
+        freshness,
+        version_req,
+        formatter,
+    );
 
     // A fix target the registry reports as yanked is dropped entirely rather than offered —
     // see `FetchedVersions::rules_out`. Yank-filtering both actions before the collision check
@@ -949,6 +973,8 @@ fn locate_action_target<'a, F: DependencyFormatter>(
 pub(super) struct FetchedVersions {
     live: Option<Arc<[Box<dyn Version>]>>,
     unverified: bool,
+    /// Whether deps.dev answered for every version the refactor actions may write.
+    offers_checked: bool,
 }
 
 impl FetchedVersions {
@@ -969,6 +995,12 @@ impl FetchedVersions {
         self
     }
 
+    /// This answer, with whether deps.dev answered for the versions of the refactor actions.
+    pub(super) const fn with_offers_checked(mut self, offers_checked: bool) -> Self {
+        self.offers_checked = offers_checked;
+        self
+    }
+
     /// The live version list, when the registry answered with one.
     pub(super) const fn live(&self) -> Option<&Arc<[Box<dyn Version>]>> {
         self.live.as_ref()
@@ -980,14 +1012,17 @@ impl FetchedVersions {
             InteractiveFetch::Live(list) => Self {
                 live: Some(list),
                 unverified: false,
+                offers_checked: true,
             },
             InteractiveFetch::Degraded(NoLiveList::Failed) => Self {
                 live: None,
                 unverified: false,
+                offers_checked: true,
             },
             InteractiveFetch::Degraded(NoLiveList::Unverified) => Self {
                 live: None,
                 unverified: true,
+                offers_checked: true,
             },
         }
     }
@@ -1028,6 +1063,7 @@ async fn fetch_fix_versions<R: Registry + ?Sized>(
         return FetchedVersions {
             live: None,
             unverified: false,
+            offers_checked: true,
         };
     }
     FetchedVersions::from_interactive(
@@ -1045,6 +1081,122 @@ async fn fetch_fix_versions<R: Registry + ?Sized>(
         )
         .await,
     )
+}
+
+/// The versions an "Update to X" action may list: the registry's answer as hover and
+/// `codeAction` both show it, with the index of its own latest pick.
+fn display_items<P, F, R>(
+    parse_result: &P,
+    dep: &P::Dep,
+    versions: &VersionData<'_>,
+    registry: &R,
+    registry_versions: &[Box<dyn Version>],
+    formatter: &F,
+) -> (Option<usize>, Vec<crate::completion::VersionDisplayItem>)
+where
+    P: TypedParseResult,
+    F: DependencyFormatter<Dep = P::Dep>,
+    R: Registry + ?Sized,
+{
+    // Same registry-delegated pick hover's `live_latest_idx` uses (see
+    // `prepare_version_display_items`'s doc comment) — not a re-derived `is_stable()` scan.
+    // Threads `parse_result`'s own `SelectionContext` (e.g. Composer's
+    // `minimum-stability`, #1433) so this action never disagrees with hover/diagnostics
+    // about what "latest" means for the same dependency.
+    let key = PackageKey::new(dep.name(), formatter);
+    let cached_latest = versions.cached_for(&key).map(|cached| &cached.latest);
+    let latest_idx = registry
+        .prepare_selection_for(
+            registry_versions,
+            cached_latest.map_or(&[][..], std::slice::from_ref),
+        )
+        .select(
+            0..registry_versions.len(),
+            &crate::existence_wildcard_req(),
+            &parse_result.selection_context(),
+        );
+    let items =
+        crate::completion::prepare_version_display_items(registry_versions, dep.name(), latest_idx);
+    (latest_idx, items)
+}
+
+/// The GOSSIP lookup of every version an update action for one dependency may write, run before
+/// the gates that judge them. Shared by hover's footer and `codeAction`.
+pub(super) struct OfferLookup {
+    lookup: GossipVersionLookup,
+    wanted: Vec<(NormalizedName, ConcreteVersion)>,
+}
+
+/// What an [`OfferLookup`] found.
+#[derive(Default)]
+pub(super) struct OfferedFindings {
+    findings: GossipFindingsMap,
+    /// Whether deps.dev answered for every version asked about.
+    pub(super) answered: bool,
+}
+
+impl OfferedFindings {
+    /// `known` with what was just found recorded over it.
+    pub(super) fn over(self, known: Option<&GossipFindingsMap>) -> GossipFindingsMap {
+        let mut findings = known.cloned().unwrap_or_default();
+        merge_gossip_findings(&mut findings, self.findings);
+        findings
+    }
+}
+
+impl OfferLookup {
+    /// `None` when no release-age window applies or GOSSIP may not be asked about `dep`.
+    pub(super) fn new<P, F, R>(
+        parse_result: &P,
+        dep: &P::Dep,
+        versions: VersionData<'_>,
+        freshness: crate::freshness::FreshnessSettings,
+        live: Option<&[Box<dyn Version>]>,
+        registry: &R,
+        formatter: &F,
+    ) -> Option<Self>
+    where
+        P: TypedParseResult,
+        F: DependencyFormatter<Dep = P::Dep>,
+        R: Registry + ?Sized,
+    {
+        if !freshness.is_enabled() {
+            return None;
+        }
+        let lookup = GossipVersionLookup::new(
+            versions.ecosystem?,
+            parse_result,
+            formatter,
+            versions.network,
+            versions.gossip_client,
+        )?;
+        let key = PackageKey::new(dep.name(), formatter);
+        let listed = live
+            .map(|live| display_items(parse_result, dep, &versions, registry, live, formatter).1);
+        // The cached latest is what the unsatisfiable-requirement fix writes.
+        let wanted: Vec<_> = listed
+            .into_iter()
+            .flatten()
+            .map(|item| item.version)
+            .chain(
+                versions
+                    .cached_for(&key)
+                    .map(|cached| cached.latest.clone()),
+            )
+            .map(|version| (key.normalized().clone(), version))
+            .collect();
+        (!wanted.is_empty()).then_some(Self { lookup, wanted })
+    }
+
+    /// Asks deps.dev, waiting at most `GOSSIP_WAIT_BUDGET`.
+    pub(super) async fn run(self) -> OfferedFindings {
+        let deadline = tokio::time::Instant::now() + super::hover::GOSSIP_WAIT_BUDGET;
+        let findings = self.lookup.fetch(&self.wanted, deadline).await;
+        OfferedFindings {
+            answered: self.lookup.is_answered(&self.wanted),
+            findings,
+        }
+    }
 }
 
 /// What [`push_refactor_actions`] needs to know about the targeted dependency.
@@ -1109,8 +1261,6 @@ where
     F: DependencyFormatter<Dep = P::Dep>,
     R: Registry + ?Sized,
 {
-    use crate::completion::prepare_version_display_items;
-
     let RefactorContext {
         parse_result,
         dep,
@@ -1126,24 +1276,14 @@ where
     // below.
     let latest_vuln_keys = super::hover::vuln_keys_for(parse_result, versions, formatter);
 
-    // Same registry-delegated pick hover's `live_latest_idx` uses (see
-    // `prepare_version_display_items`'s doc comment) — not a re-derived `is_stable()` scan.
-    // Threads `parse_result`'s own `SelectionContext` (e.g. Composer's
-    // `minimum-stability`, #1433) so this action never disagrees with hover/diagnostics
-    // about what "latest" means for the same dependency.
-    let cached_latest = versions.cached_for(&key).map(|cached| &cached.latest);
-    let latest_idx = registry
-        .prepare_selection_for(
-            registry_versions,
-            cached_latest.map_or(&[][..], std::slice::from_ref),
-        )
-        .select(
-            0..registry_versions.len(),
-            &crate::existence_wildcard_req(),
-            &parse_result.selection_context(),
-        );
-    let mut display_items =
-        prepare_version_display_items(registry_versions, dep.name(), latest_idx);
+    let (latest_idx, mut display_items) = display_items(
+        parse_result,
+        dep,
+        versions,
+        registry,
+        registry_versions,
+        formatter,
+    );
     let in_use = versions.ecosystem.and_then(|ecosystem| {
         super::resolve_in_use_version(
             dep,
@@ -3548,7 +3688,8 @@ mod tests {
                     PublishTime::from_unix_secs(i64::MAX / 2),
                     GossipRiskLevel::High,
                 )),
-            ),
+            )
+            .into(),
         )]);
         let resolved = HashMap::new();
         let registry = FixedVersionRegistry {
@@ -5061,6 +5202,7 @@ mod tests {
                     missing_publish_time: None,
                     publish_times: std::sync::Arc::from(Vec::new()),
                     prereleases: std::sync::Arc::from(Vec::new()),
+                    judged_builds: Arc::default(),
                 },
             );
             m

@@ -26,7 +26,7 @@ use crate::{CachedVersionsMap, ConcreteVersion, NormalizedName, PackageKey, Vers
 /// assert_eq!(BuildVariant::new("android"), BuildVariant::new("android"));
 /// assert_eq!(BuildVariant::new("android").to_string(), "android");
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BuildVariant(&'static str);
 
 impl BuildVariant {
@@ -46,7 +46,8 @@ impl fmt::Display for BuildVariant {
 impl PackageVersions {
     /// The entry as a declaration of `declared` reads it.
     ///
-    /// Where `declared` names a build that [`Self::latest`] is not of, `latest` is the newest
+    /// An entry the fetch judged for that build ([`Self::with_judged_build`]) is read as it is.
+    /// Otherwise, where `declared` names a build that [`Self::latest`] is not of, `latest` is the newest
     /// stable release of that build, so an update never switches the build (#2721, #2722).
     /// Releases naming no build fit every declaration. Release-age candidates are those searched
     /// for the declared build where the entry has such a list
@@ -85,6 +86,9 @@ impl PackageVersions {
         formatter: &F,
     ) -> Option<Self> {
         let wanted = formatter.build_variant(declared.as_str())?;
+        if let Some((_, judged)) = self.judged_builds().find(|(build, _)| *build == wanted) {
+            return Some(judged.clone());
+        }
         let build = |version: &ConcreteVersion| formatter.build_variant(version.as_str());
         let fits = |version: &ConcreteVersion| build(version).is_none_or(|build| build == wanted);
         let searched = self.cooldown_candidates.of_build(wanted);
@@ -343,6 +347,16 @@ mod tests {
     fn latest_stays_in_the_declared_build() {
         let versions = entry("3-b", &["3-b", "3-a", "2-b", "2-a"]);
         for (declared, expected) in [("1-a", "3-a"), ("1-b", "3-b"), ("1", "3-b")] {
+            assert_eq!(latest_for(&versions, declared), expected, "{declared}");
+        }
+    }
+
+    #[test]
+    fn a_judged_build_is_read_instead_of_a_derived_one() {
+        let versions = entry("3-b", &["3-b", "3-a", "2-a"])
+            .with_judged_build(BuildVariant::new("a"), entry("2-a", &["3-b", "3-a", "2-a"]));
+
+        for (declared, expected) in [("1-a", "2-a"), ("1-b", "3-b"), ("1", "3-b")] {
             assert_eq!(latest_for(&versions, declared), expected, "{declared}");
         }
     }

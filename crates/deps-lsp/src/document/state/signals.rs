@@ -11,9 +11,10 @@
 use deps_core::osv::{CandidateStatusMap, LatestStatusMap, VulnerabilityMap};
 use deps_core::policy_config::{CheckState, OsvChecks};
 use deps_core::{
-    CachedVersionsMap, DependencyOutcomes, GossipFindings, NormalizedName, ResolvedCandidatesMap,
-    ResolvedVersionsMap, TyposquatSignal, VersionData,
+    CachedVersionsMap, DependencyOutcomes, GossipFindingsMap, NormalizedName, ParsedManifest,
+    ResolvedCandidatesMap, ResolvedVersionsMap, TyposquatSignal, VersionData,
 };
+use deps_engine::classify::gossip::SettleDocument;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +22,16 @@ use super::super::diff::{OrphanedKeys, RegistryBaseline};
 use super::super::osv_scan::OsvScanPlan;
 use super::super::typosquat::TyposquatGate;
 use super::ResolvedGeneration;
+
+/// How many times a document's GOSSIP findings have changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FindingsGeneration(u64);
+
+impl FindingsGeneration {
+    pub(crate) const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
 
 /// The per-package signal maps for a single document, plus the resolved-versions
 /// generation counter (issues #1477/#1471).
@@ -162,23 +173,16 @@ pub struct PackageSignals {
     /// [`TyposquatGate`]'s own `refresh_from`/`clear_if_stale`/`PartialEq` all treat `None` as
     /// interchangeable with `Some(<empty set>)`, exactly reproducing the pre-#1468 behavior.
     pub(crate) typosquat_checked_names: TyposquatGate,
-    /// GOSSIP-sourced cooldown/low-usage findings per declared dependency (issue #1456,
-    /// spec 072), keyed by normalized package name — mirrors [`Self::typosquats`]'s
-    /// exact shape and rationale. Populated by `document::gossip_prefetch::run_gossip_prefetch`
-    /// (see `DocumentState::merge_gossip_findings`), whose single call per prefetch cycle combines
-    /// the per-package `DepsDevClient` memo's hits with this document's own
-    /// `GetFindingsBatch` results for memo-misses — a name already claimed by another
-    /// concurrent prefetch (elsewhere) is skipped this round rather than joined, so it
-    /// lands here on that *other* prefetch's own commit or this document's next trigger,
-    /// not necessarily this one (security/impl-critic review, corrects an earlier design
-    /// note that claimed a true three-way join). A mid-fetch content change no longer drops
-    /// the whole result (security/impl-critic S1) — the result is filtered down to names
-    /// still declared in the document's current content and merged. Read synchronously into
-    /// `deps_core::VersionData::gossip_prefetch` by `handlers::hover`/`handlers::diagnostics`,
-    /// never fetched inline on either generation path. Empty until the prefetch completes
-    /// or when `policy.gossip.enabled` is `false`; carried across document edits by
-    /// `preserve_cache` so the signal doesn't flicker off on every keystroke.
-    pub gossip_findings: HashMap<NormalizedName, GossipFindings>,
+    /// deps.dev GOSSIP findings per dependency and version (spec 072), merged in by
+    /// `document::gossip_settle` after each registry fetch and read by hover, diagnostics and
+    /// code actions, which never fetch them on those paths. Empty while
+    /// `policy.gossip.enabled` is `false`; carried across document edits by `preserve_cache`.
+    pub gossip_findings: GossipFindingsMap,
+    /// Counts the merges that changed [`Self::gossip_findings`].
+    pub(crate) gossip_generation: FindingsGeneration,
+    /// The [`Self::gossip_generation`] the committed [`Self::fallback_status`] was checked
+    /// against. Both live here, so an edit that carries the findings carries them too.
+    pub(crate) gossip_checked_generation: FindingsGeneration,
     /// Requirements each package had when its registry outcome last committed (issue #1987);
     /// see [`RegistryBaseline`]. Carried across edits by `preserve_cache`, pruned with the
     /// package by [`Self::prune_removed`].
@@ -208,6 +212,8 @@ impl std::fmt::Debug for PackageSignals {
             typosquats,
             typosquat_checked_names,
             gossip_findings,
+            gossip_generation,
+            gossip_checked_generation,
             registry_baseline,
         } = self;
         f.debug_struct("PackageSignals")
@@ -230,6 +236,8 @@ impl std::fmt::Debug for PackageSignals {
                 &typosquat_checked_names.len(),
             )
             .field("gossip_findings_count", &gossip_findings.len())
+            .field("gossip_generation", gossip_generation)
+            .field("gossip_checked_generation", gossip_checked_generation)
             .field("registry_baseline_count", &registry_baseline.len())
             .field("yanked_versions_count", &outcomes.yanked_count())
             .field("deprecations_count", &outcomes.deprecation_count())
@@ -249,7 +257,7 @@ impl Default for PackageSignals {
     /// type would be exactly the arbitrary-value escape hatch it exists to forbid).
     fn default() -> Self {
         Self {
-            cached_versions: HashMap::new(),
+            cached_versions: CachedVersionsMap::new(),
             resolved_versions: HashMap::new(),
             resolved_version_candidates: Arc::default(),
             resolved_versions_generation: ResolvedGeneration::INITIAL,
@@ -262,7 +270,9 @@ impl Default for PackageSignals {
             licenses: HashMap::new(),
             typosquats: HashMap::new(),
             typosquat_checked_names: TyposquatGate::default(),
-            gossip_findings: HashMap::new(),
+            gossip_findings: GossipFindingsMap::new(),
+            gossip_generation: FindingsGeneration::default(),
+            gossip_checked_generation: FindingsGeneration::default(),
             registry_baseline: RegistryBaseline::default(),
         }
     }
@@ -298,6 +308,8 @@ impl PackageSignals {
             typosquats,
             typosquat_checked_names: _,
             gossip_findings,
+            gossip_generation: _,
+            gossip_checked_generation: _,
             registry_baseline,
         } = self;
         registry_baseline.invalidate(orphaned.as_slice());
@@ -315,6 +327,11 @@ impl PackageSignals {
             fallback_status.retain(|key, _| !key.is_for_name(removed_dep));
             outcomes.remove(removed_dep);
         }
+    }
+
+    /// Whether findings changed since the last OSV check of the versions verdicts name.
+    pub(crate) fn has_unchecked_gossip_findings(&self) -> bool {
+        self.gossip_generation != self.gossip_checked_generation
     }
 
     /// Starts building an owned, opt-in-per-dimension [`SignalsSnapshot`] of this
@@ -389,7 +406,7 @@ pub(crate) struct SignalsSnapshotBuilder<'a> {
     outcomes: Option<DependencyOutcomes>,
     licenses: Option<HashMap<NormalizedName, Vec<String>>>,
     typosquats: Option<HashMap<NormalizedName, TyposquatSignal>>,
-    gossip: Option<HashMap<NormalizedName, GossipFindings>>,
+    gossip: Option<GossipFindingsMap>,
 }
 
 impl SignalsSnapshotBuilder<'_> {
@@ -494,7 +511,7 @@ impl SignalsSnapshotBuilder<'_> {
     pub(crate) fn with_gossip_prefetch(mut self, visibility: PrefetchVisibility) -> Self {
         self.gossip = Some(match visibility {
             PrefetchVisibility::Render => self.signals.gossip_findings.clone(),
-            PrefetchVisibility::Suppress => HashMap::new(),
+            PrefetchVisibility::Suppress => GossipFindingsMap::new(),
         });
         self
     }
@@ -551,7 +568,7 @@ pub(crate) struct SignalsSnapshot {
     outcomes: Option<DependencyOutcomes>,
     licenses: Option<HashMap<NormalizedName, Vec<String>>>,
     typosquats: Option<HashMap<NormalizedName, TyposquatSignal>>,
-    gossip: Option<HashMap<NormalizedName, GossipFindings>>,
+    gossip: Option<GossipFindingsMap>,
 }
 
 impl SignalsSnapshot {
@@ -590,6 +607,27 @@ impl SignalsSnapshot {
             data = data.with_gossip_prefetch(gossip);
         }
         data
+    }
+
+    /// The snapshot's version data as settling judges it, `None` when it was built without the
+    /// lock file's candidates.
+    pub(crate) fn settle_document<'a>(
+        &'a self,
+        manifest: &'a dyn ParsedManifest,
+    ) -> Option<SettleDocument<'a>> {
+        Some(SettleDocument {
+            manifest,
+            cached_versions: &self.cached,
+            resolved_versions: &self.resolved,
+            resolved_version_candidates: self.candidates.as_deref()?,
+        })
+    }
+
+    /// Records `findings` over the snapshot's own, when it was built with any.
+    pub(crate) fn merge_gossip_findings(&mut self, findings: GossipFindingsMap) {
+        if let Some(gossip) = &mut self.gossip {
+            deps_core::merge_gossip_findings(gossip, findings);
+        }
     }
 }
 

@@ -5423,7 +5423,8 @@ mod tests {
                     deps_core::PublishTime::from_unix_secs(10_000 + 1_000),
                     deps_core::GossipRiskLevel::High,
                 )),
-            ),
+            )
+            .into(),
         );
         analysis.gossip_findings = gossip;
 

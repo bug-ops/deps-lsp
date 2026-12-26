@@ -7,7 +7,11 @@
 //! `scorecard.version`, ...) never needs a struct field here (spec §5,
 //! Out of Scope).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::NormalizedName;
 
 /// Parsed subset of `GET /v3/systems/{system}/packages/{name}/versions/{version}`.
 #[derive(Deserialize)]
@@ -131,16 +135,6 @@ pub(super) struct DependentsWire {
     pub(super) dependent_count: u64,
 }
 
-/// One [`GossipFindingsWire`] entry's `packageKey` — identity only, mirrors
-/// [`SimilarPackageKeyWire`]'s shape (a distinct wire struct since deps.dev's GOSSIP
-/// endpoints use the same field name for a different purpose than the typosquat
-/// endpoint's candidate identity).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GossipPackageKeyWire {
-    pub(super) name: String,
-}
-
 /// The `GetFindings`/`GetFindingsBatch` findings payload for one package or version (issue
 /// #1456, spec 072) — declares only the two fields this feature actually reads.
 ///
@@ -170,28 +164,38 @@ pub(super) struct GossipFindingsWire {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GossipFindingsBatchRequestWire<'a> {
-    pub(super) requests: &'a [GossipBatchRequestWire<'a>],
+    pub(super) requests: &'a [GossipRequestKeyWire],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) page_token: Option<&'a str>,
 }
 
-/// One `requests[]` entry of [`GossipFindingsBatchRequestWire`] — package-scoped only (see
-/// [`super::DepsDevClient::gossip_findings_batch`]'s doc for why).
-#[derive(Serialize)]
+/// One `requests[]` entry of [`GossipFindingsBatchRequestWire`], and its echo in
+/// `responses[].request`: the package-scoped `packageKey` form or the version-scoped
+/// `versionKey` form.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GossipBatchRequestWire<'a> {
-    pub(super) package_key: GossipPackageKeyRefWire<'a>,
+pub(super) enum GossipRequestKeyWire {
+    PackageKey(GossipPackageKeyWire),
+    VersionKey(GossipVersionRequestKeyWire),
 }
 
-/// A borrowed `packageKey` for one outbound [`GossipBatchRequestWire`] — `system` is
-/// deps.dev's uppercase system name (`"NPM"`, not `"npm"`; live-verified 2026-09-26: the
-/// batch endpoint's JSON body rejects a lowercase value with 400, unlike the path-segment
-/// `system` every other deps.dev call in this module uses).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GossipPackageKeyRefWire<'a> {
-    pub(super) system: &'a str,
-    pub(super) name: &'a str,
+/// A `packageKey` — `system` is deps.dev's uppercase system name (`"NPM"`, not `"npm"`;
+/// live-verified 2026-09-26: the batch endpoint's JSON body rejects a lowercase value with
+/// 400, unlike the path-segment `system` every other deps.dev call in this module uses).
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct GossipPackageKeyWire {
+    #[serde(default)]
+    pub(super) system: String,
+    pub(super) name: String,
+}
+
+/// A `versionKey`, with `system` as in [`GossipPackageKeyWire`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct GossipVersionRequestKeyWire {
+    #[serde(default)]
+    pub(super) system: String,
+    pub(super) name: String,
+    pub(super) version: String,
 }
 
 /// Top-level `POST /v3alpha/findingsbatch` response (issue #1456, spec 072 §5),
@@ -215,18 +219,8 @@ pub(super) struct GossipBatchResponseEntryWire {
     /// The uncanonicalized request this entry answers — read instead of assuming
     /// response order matches request order, since deps.dev's own docs only guarantee
     /// this field echoes the request, not that ordering is preserved.
-    pub(super) request: GossipBatchRequestEchoWire,
+    pub(super) request: GossipRequestKeyWire,
     pub(super) findings: GossipFindingsWire,
-}
-
-/// The `responses[].request` echo of one [`GossipBatchResponseEntryWire`] — package-scoped
-/// only, since [`super::DepsDevClient::gossip_findings_batch`] only ever sends
-/// `packageKey`-shaped requests (never `versionKey`-scoped ones, which are reserved for the
-/// version-scoped `GetFindings` call `gossip_findings_for_version` uses instead).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct GossipBatchRequestEchoWire {
-    pub(super) package_key: GossipPackageKeyWire,
 }
 
 /// One `GetFindingsBatch`/`GetFindings` response's `defaultVersion`/`requestedVersion`
@@ -526,4 +520,82 @@ pub struct GossipFindings {
     pub cooldown: Option<GossipCooldown>,
     /// This version's low-usage/slopsquatting-risk finding, if GOSSIP reported one.
     pub low_usage: Option<GossipLowUsage>,
+}
+
+/// The GOSSIP findings held for one package, at most one per version.
+///
+/// A reader can only ask for an exact version ([`Self::for_version`]), so findings computed for
+/// one release are never applied to another.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::PackageGossipFindings;
+/// use deps_core::test_util::stub_gossip_findings;
+///
+/// let mut findings = PackageGossipFindings::default();
+/// assert!(findings.record(stub_gossip_findings("1.0.0", None)));
+/// assert!(!findings.record(stub_gossip_findings("1.0.0", None)));
+/// assert!(findings.for_version("1.0.0").is_some());
+/// assert!(findings.for_version("2.0.0").is_none());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PackageGossipFindings(HashMap<String, GossipFindings>);
+
+impl PackageGossipFindings {
+    /// The finding recorded for exactly `version`.
+    #[must_use]
+    pub fn for_version(&self, version: &str) -> Option<&GossipFindings> {
+        self.0.get(version)
+    }
+
+    /// Records `findings` under its own version, keeping every other version. Returns whether
+    /// anything changed.
+    pub fn record(&mut self, findings: GossipFindings) -> bool {
+        match self.0.get(&findings.version) {
+            Some(known) if *known == findings => false,
+            _ => {
+                self.0.insert(findings.version.clone(), findings);
+                true
+            }
+        }
+    }
+
+    /// Records every finding of `other`. Returns whether anything changed.
+    pub fn merge(&mut self, other: Self) -> bool {
+        other
+            .0
+            .into_values()
+            .fold(false, |changed, findings| self.record(findings) | changed)
+    }
+}
+
+impl From<GossipFindings> for PackageGossipFindings {
+    fn from(findings: GossipFindings) -> Self {
+        Self(HashMap::from([(findings.version.clone(), findings)]))
+    }
+}
+
+/// GOSSIP findings per package, keyed by the ecosystem-normalized name.
+pub type GossipFindingsMap = HashMap<NormalizedName, PackageGossipFindings>;
+
+/// Records every finding of `from` in `into`. Returns whether anything changed.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::test_util::stub_gossip_findings;
+/// use deps_core::{GossipFindingsMap, NormalizedName, merge_gossip_findings};
+///
+/// let name = NormalizedName::for_test("left-pad");
+/// let found = GossipFindingsMap::from([(name, stub_gossip_findings("1.0.0", None).into())]);
+///
+/// let mut known = GossipFindingsMap::new();
+/// assert!(merge_gossip_findings(&mut known, found.clone()));
+/// assert!(!merge_gossip_findings(&mut known, found));
+/// ```
+pub fn merge_gossip_findings(into: &mut GossipFindingsMap, from: GossipFindingsMap) -> bool {
+    from.into_iter().fold(false, |changed, (name, findings)| {
+        into.entry(name).or_default().merge(findings) | changed
+    })
 }

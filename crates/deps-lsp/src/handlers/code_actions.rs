@@ -81,12 +81,16 @@ pub async fn handle_code_actions(
         return vec![];
     };
     let advisory_exemptions = state.advisory_exemptions();
-    let version_data = snapshot
+    let mut version_data = snapshot
         .version_data()
         .with_ecosystem(ecosystem_id)
         .with_network(network)
         .with_interactive_fetch_gate(&state.interactive_fetch)
         .with_advisory_exemptions(&advisory_exemptions);
+    // Offered versions are asked about before they are offered (spec 072 FR-006).
+    if gossip_visibility == PrefetchVisibility::Render {
+        version_data = version_data.with_gossip_client(&state.deps_dev);
+    }
     let mut actions = manifest
         .generate_code_actions(position, &domain_uri, version_data, freshness, &content)
         .await;

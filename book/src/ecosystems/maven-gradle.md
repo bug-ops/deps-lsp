@@ -505,6 +505,10 @@ already use is kept: with `31.1-android` declared, the latest version is `33.8.0
 - A package declared with both builds gets the newest release of each declaration's own build.
 - Without a lock file, a declaration without a suffix next to an `-android` one follows the
   registry's own latest release.
+- A range names the build of its upper bound when that bound is closed:
+  `[31.1-android,33.7.2-android]` keeps `-android`. A range with an open upper bound, such as
+  `[31.1-android,33.7.2-android)`, names no build, so its "newer version" message can name the
+  latest of the other build.
 
 Security fixes keep a build too, but choose it differently: it comes from the declared version, or
 from the registry's latest release if that names none, never from the lock file. See

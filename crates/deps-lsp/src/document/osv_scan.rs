@@ -3,6 +3,7 @@
 //! verification.
 
 use super::commit_guard::AnalysisStamp;
+use super::gossip_settle::settle_and_check;
 use super::osv_fallback::{FallbackViewInputs, run_fallback_check};
 use super::state::{LicenseRefresh, ServerState};
 use deps_core::ConcreteVersion;
@@ -190,11 +191,12 @@ pub(crate) async fn run_osv_scan_phase_a(
 /// fetch of its own for phase A to run concurrently against, so this awaits phase A
 /// directly rather than spawning it as a separate task.
 ///
-/// No-op if phase A finds nothing to report (see [`run_osv_scan_phase_a`]'s return
-/// contract).
+/// Settles GOSSIP findings alongside, since the versions in use moved. Phase A is skipped
+/// while OSV checks are inactive.
 pub(crate) async fn rescan_after_resolved_version_change(
     uri: &Uri,
     state: &Arc<ServerState>,
+    client: &tower_lsp_server::Client,
     ecosystem: &Arc<dyn Ecosystem>,
     fetch_timeout: FetchTimeout,
 ) {
@@ -206,26 +208,19 @@ pub(crate) async fn rescan_after_resolved_version_change(
     // shared `INITIAL` value before this runs — phase A snapshots whatever the document holds
     // when it starts, so a commit against a freshly reopened, still-`INITIAL` document is
     // self-consistent, not a bug.
-    let Some(phase_a_result) = run_osv_scan_phase_a(
-        uri.clone(),
-        Arc::clone(state),
-        Arc::clone(ecosystem),
-        fetch_timeout,
-    )
-    .await
-    else {
-        return;
+    let phase_a = async {
+        if !state.osv_checks().is_active() {
+            return None;
+        }
+        run_osv_scan_phase_a(
+            uri.clone(),
+            Arc::clone(state),
+            Arc::clone(ecosystem),
+            fetch_timeout,
+        )
+        .await
     };
-
-    run_osv_phase_b_and_commit(
-        uri,
-        state,
-        ecosystem.ecosystem_id(),
-        ecosystem.formatter(),
-        fetch_timeout,
-        phase_a_result,
-    )
-    .await;
+    settle_and_check(uri, state, client, ecosystem, fetch_timeout, phase_a).await;
 }
 
 /// Whether the [`OsvScanPlan`] rebuilt from `doc`'s current state differs from the one its last
@@ -518,6 +513,7 @@ pub(crate) async fn run_osv_phase_b_and_commit(
         fix_target_registry,
         vuln_keys,
         fallback_inputs,
+        gossip_generation,
     ) = {
         let Some(doc) = state.get_document(uri) else {
             return;
@@ -566,6 +562,7 @@ pub(crate) async fn run_osv_phase_b_and_commit(
                 resolved_version_candidates: Arc::clone(&doc.signals.resolved_version_candidates),
                 gossip_findings: doc.signals.gossip_findings.clone(),
             },
+            doc.signals.gossip_generation,
         )
     };
 
@@ -626,6 +623,7 @@ pub(crate) async fn run_osv_phase_b_and_commit(
                 doc.signals.osv_scan_plan = result.scan_plan;
                 doc.update_latest_status(latest_status);
                 doc.update_fallback_status(fallback_status.unwrap_or_default());
+                doc.signals.gossip_checked_generation = gossip_generation;
                 false
             }
             Err(why) => {

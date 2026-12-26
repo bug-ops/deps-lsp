@@ -82,7 +82,8 @@ impl FixTargetRegistry {
 /// let parsed = stub_document(stub_parse_result(1));
 /// let vuln_keys = parsed.vulnerability_keys(&HashMap::new(), None);
 /// // Nothing cached: the snapshot is empty and no fix target is steered.
-/// let registry = fix_target_registry(parsed.as_ref(), &vuln_keys, &HashMap::new());
+/// let registry =
+///     fix_target_registry(parsed.as_ref(), &vuln_keys, &deps_core::CachedVersionsMap::new());
 /// assert!(registry.is_empty());
 /// ```
 #[must_use]
@@ -497,7 +498,7 @@ fn classify_dep_for_check_targets<'a>(
 /// use std::collections::HashMap;
 ///
 /// let parsed = stub_document(stub_parse_result(1));
-/// let mut cached_versions = HashMap::new();
+/// let mut cached_versions = deps_core::CachedVersionsMap::new();
 /// cached_versions.insert(
 ///     NormalizedName::for_test("dep-0"),
 ///     PackageVersions::latest_only("2.0.0"),
@@ -2643,7 +2644,7 @@ mod tests {
         fn awaiting_name_fixture() -> (
             Box<dyn deps_core::ParsedManifest>,
             deps_core::osv::VulnKeys,
-            HashMap<NormalizedName, PackageVersions>,
+            deps_core::CachedVersionsMap,
         ) {
             let parse_result = MockParseResult {
                 deps: vec![MockDep {
@@ -3004,14 +3005,14 @@ mod tests {
             document.vulnerability_keys(&HashMap::new(), None)
         }
 
-        fn gha_like_fixture() -> (MockParseResult, HashMap<NormalizedName, PackageVersions>) {
+        fn gha_like_fixture() -> (MockParseResult, deps_core::CachedVersionsMap) {
             let parse_result = MockParseResult {
                 deps: vec![MockDep {
                     name: PackageName::new("gha-action"),
                     source: DependencySource::Registry,
                 }],
             };
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             cached_versions.insert(
                 NormalizedName::for_test("gha-action"),
                 PackageVersions::latest_only("v4.8.0"),
@@ -3052,6 +3053,51 @@ mod tests {
                 .map(|s| s.display_version().as_str())
                 .collect();
             assert_eq!(siblings, ["v4.9.0"]);
+        }
+
+        #[cfg(feature = "gradle")]
+        #[test]
+        fn build_latest_check_targets_checks_each_build_against_its_own_latest() {
+            use crate::setup::{GradleFormatter, parse_gradle};
+            use deps_core::BuildVariant;
+
+            let content = "dependencies {\n    implementation 'com.google.guava:guava:33.0.0-jre'\n    \
+                           testImplementation 'com.google.guava:guava:32.0.0-android'\n}\n";
+            let uri = deps_core::test_util::test_uri("/test/build.gradle");
+            let document = stub_document_with(
+                parse_gradle(content, &uri).expect("valid build script"),
+                GradleFormatter,
+                EcosystemId::Gradle,
+            );
+            let name = NormalizedName::for_test("com.google.guava:guava");
+            let versions = [("jre", "33.4.0-jre"), ("android", "33.4.0-android")]
+                .into_iter()
+                .fold(
+                    PackageVersions::latest_only("33.4.0-jre"),
+                    |versions, (build, latest)| {
+                        versions.with_judged_build(
+                            BuildVariant::new(build),
+                            PackageVersions::latest_only(latest),
+                        )
+                    },
+                );
+            let cached_versions = HashMap::from([(name, versions)]);
+            let vuln_keys = vuln_keys_for(document.as_ref());
+
+            let (targets, structural) = build_latest_check_targets(
+                document.as_ref(),
+                &cached_versions,
+                &vuln_keys,
+                &no_tags(),
+            );
+
+            assert!(structural.is_empty(), "{structural:?}");
+            let mut checked: Vec<_> = targets
+                .iter()
+                .map(|target| target.display_version.as_str())
+                .collect();
+            checked.sort_unstable();
+            assert_eq!(checked, ["33.4.0-android", "33.4.0-jre"]);
         }
 
         /// #1769: a truncated tag list marks the candidate target's sibling list incomplete.
@@ -3190,7 +3236,7 @@ mod tests {
 
             let (targets, structural) = build_latest_check_targets(
                 document.as_ref(),
-                &HashMap::new(),
+                &deps_core::CachedVersionsMap::new(),
                 &vuln_keys,
                 &no_tags(),
             );
@@ -3245,13 +3291,13 @@ mod tests {
                 );
                 let (_, latest) = build_latest_check_targets(
                     document.as_ref(),
-                    &HashMap::new(),
+                    &deps_core::CachedVersionsMap::new(),
                     &vuln_keys,
                     &no_tags(),
                 );
                 let (_, candidate) = build_candidate_check_targets(
                     document.as_ref(),
-                    &HashMap::new(),
+                    &deps_core::CachedVersionsMap::new(),
                     &vuln_keys,
                     &no_tags(),
                 );
@@ -3292,7 +3338,7 @@ mod tests {
 
             let (rounds, structural) = build_candidate_check_targets(
                 document.as_ref(),
-                &HashMap::new(),
+                &deps_core::CachedVersionsMap::new(),
                 &vuln_keys,
                 &no_tags(),
             );
@@ -3320,7 +3366,7 @@ mod tests {
             let document =
                 stub_document_with(parse_result, UnmappableNameFormatter, EcosystemId::Cargo);
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             cached_versions.insert(
                 NormalizedName::for_test("jsr-pinned"),
                 PackageVersions::latest_only("1.0.0"),
@@ -3356,7 +3402,7 @@ mod tests {
                 EcosystemId::Go,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let cached_versions = HashMap::from([(
+            let cached_versions = deps_core::CachedVersionsMap::from([(
                 NormalizedName::for_test("github.com/gin-gonic/gin"),
                 PackageVersions::latest_only("v1.11.0"),
             )]);
@@ -3402,7 +3448,7 @@ mod tests {
                 EcosystemId::Cargo,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             cached_versions.insert(
                 NormalizedName::for_test("lodash"),
                 PackageVersions::latest_only("4.17.21"),
@@ -3432,7 +3478,7 @@ mod tests {
                 EcosystemId::Cargo,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             let available: Arc<[ConcreteVersion]> = Arc::from(vec![
                 ConcreteVersion::new("2.0.0"),
                 ConcreteVersion::new("1.0.0"),
@@ -3472,7 +3518,7 @@ mod tests {
                 EcosystemId::Cargo,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             cached_versions.insert(
                 NormalizedName::for_test("dup"),
                 PackageVersions::latest_only("2.0.0"),
@@ -3510,7 +3556,7 @@ mod tests {
                 EcosystemId::Cargo,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             for (name, newest) in [("dup", "2.0.0"), ("other", "3.0.0")] {
                 let available: Arc<[ConcreteVersion]> =
                     Arc::from(vec![ConcreteVersion::new(newest)]);
@@ -3554,7 +3600,7 @@ mod tests {
                 EcosystemId::Cargo,
             );
             let vuln_keys = vuln_keys_for(document.as_ref());
-            let mut cached_versions = HashMap::new();
+            let mut cached_versions = deps_core::CachedVersionsMap::new();
             let available: Arc<[ConcreteVersion]> = Arc::from(vec![
                 ConcreteVersion::new("3.0.0"),
                 ConcreteVersion::new("2.0.0"),
@@ -3992,7 +4038,10 @@ mod tests {
             parsed.for_each_formatted_dependency(&mut |bound| {
                 let (dep, formatter) = (bound.dependency(), bound.formatter());
                 let package = deps_core::PackageKey::new(dep.name(), formatter);
-                let cached = HashMap::from([(package.normalized().clone(), versions.clone())]);
+                let cached = deps_core::CachedVersionsMap::from([(
+                    package.normalized().clone(),
+                    versions.clone(),
+                )]);
                 let registry = fix_target_registry(parsed.as_ref(), &vuln_keys, &cached);
                 let key = deps_core::osv::vuln_key_for(dep, Some(&vuln_keys), formatter);
                 let names = HashMap::from([(

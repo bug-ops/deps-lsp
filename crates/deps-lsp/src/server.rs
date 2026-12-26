@@ -8,8 +8,8 @@ use crate::document::{
     change_task_triggers, handle_document_change_for_open, handle_document_open,
     refresh_with_timeout, reload_resolved_versions, rescan_after_resolved_version_change,
     run_license_prefetch, spawn_cold_start_cleanup, spawn_supervised, tracked_ecosystem,
-    trigger_gossip_prefetch_for_open_documents, trigger_license_prefetch_for_open_documents,
-    trigger_osv_rescan_for_open_documents, trigger_typosquat_prefetch_for_open_documents,
+    trigger_license_prefetch_for_open_documents, trigger_rescan_for_open_documents,
+    trigger_typosquat_prefetch_for_open_documents,
 };
 use crate::file_watcher;
 use crate::handlers::code_lens::{UpdateAllInput, UpdateAllPolicy, update_all_edits};
@@ -1263,7 +1263,8 @@ impl Backend {
             doc.bump_resolved_generation(self.state.next_resolved_versions_generation());
         }
 
-        if needs_osv_rescan || needs_license_refresh {
+        let needs_gossip_settle = resolved_changed && self.state.gossip_checks().is_active();
+        if needs_osv_rescan || needs_gossip_settle || needs_license_refresh {
             // A detached `tokio::spawn`, deliberately NOT `spawn_background_task`
             // (issue #1395 critic N1): that shared per-URI task slot is also owned by
             // the open/edit path's own registry-fetch + `set_loaded` task
@@ -1310,10 +1311,11 @@ impl Backend {
                     let license_ecosystem = Arc::clone(&ecosystem_impl);
                     tokio::join!(
                         async {
-                            if needs_osv_rescan {
+                            if needs_osv_rescan || needs_gossip_settle {
                                 rescan_after_resolved_version_change(
                                     &rescan_uri,
                                     &state,
+                                    &client,
                                     &ecosystem_impl,
                                     snapshot.fetch_timeout,
                                 )
@@ -1796,7 +1798,8 @@ impl LanguageServer for Backend {
         // Issue #1456, spec 072: same rationale, for GOSSIP's opt-in flag.
         let gossip_checks = effects.gossip_checks;
         let was_gossip_checks = self.state.gossip_checks();
-        let gossip_trigger_fetch_timeout = config.policy.cache.fetch_timeout;
+        // A freshness change moves which versions a release-age verdict rests on.
+        let freshness_changed = effects.freshness != self.state.freshness();
         // Issue #1517 critique S5: same rationale, for the OSV latest-check's effective
         // (`vulnerabilities_enabled && !offline`) state — neither flag alone is a
         // parse-affecting change (`config::reparse_scope`), so without this trigger an
@@ -1804,7 +1807,7 @@ impl LanguageServer for Backend {
         // the toggle until its next edit or reopen.
         let osv_checks = effects.osv_checks;
         let was_osv_checks = self.state.osv_checks();
-        let osv_trigger_fetch_timeout = config.policy.cache.fetch_timeout;
+        let rescan_trigger_fetch_timeout = config.policy.cache.fetch_timeout;
         // Issue #1831: tier-3 license pre-fetch is skipped under an empty policy (#1407), so
         // an already-open document needs a catch-up on the empty->non-empty transition.
         let previous_license_policy = self.state.license_policy();
@@ -1847,23 +1850,17 @@ impl LanguageServer for Backend {
             )
             .await;
         }
-        // Issue #1456, spec 072: same rationale, for GOSSIP's opt-in flag.
-        if gossip_checks.activated_since(was_gossip_checks) {
-            trigger_gossip_prefetch_for_open_documents(
+        // Issue #1517 critique S5 and spec 072: same rationale, for the OSV latest-check's
+        // effective state and GOSSIP.
+        if osv_checks.activated_since(was_osv_checks)
+            || gossip_checks.activated_since(was_gossip_checks)
+            || (gossip_checks.is_active() && freshness_changed)
+        {
+            trigger_rescan_for_open_documents(
                 &self.state,
                 &self.client,
                 Arc::clone(&self.config),
-                gossip_trigger_fetch_timeout,
-            )
-            .await;
-        }
-        // Issue #1517 critique S5: same rationale, for the OSV latest-check's effective state.
-        if osv_checks.activated_since(was_osv_checks) {
-            trigger_osv_rescan_for_open_documents(
-                &self.state,
-                &self.client,
-                Arc::clone(&self.config),
-                osv_trigger_fetch_timeout,
+                rescan_trigger_fetch_timeout,
             )
             .await;
         }
@@ -2347,15 +2344,22 @@ impl Backend {
     /// time. Applying them goes through [`Self::apply_batch_edit`], which refuses a plan the
     /// document has moved past.
     async fn execute_update_all_outdated(&self, uri: Uri, scope: UpdateScope) {
-        let policy = UpdateAllPolicy::from_config(&*self.config.read().await);
-        let Some(input) = UpdateAllInput::read(&self.state, &uri, policy).map(Arc::new) else {
+        let (policy, fetch_timeout) = {
+            let config = self.config.read().await;
+            (
+                UpdateAllPolicy::from_config(&config),
+                config.policy.cache.fetch_timeout,
+            )
+        };
+        let Some(mut input) = UpdateAllInput::read(&self.state, &uri, policy) else {
             self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
                 .await;
             return;
         };
 
+        input.look_up_gossip(&self.state, fetch_timeout).await;
         let version = input.version();
-        let Some(edits) = update_all_edits(input, scope).await else {
+        let Some(edits) = update_all_edits(Arc::new(input), scope).await else {
             self.warn_bulk_refused(BulkCommand::UpdateAllOutdated, BulkRefusal::NotReady)
                 .await;
             return;
@@ -2734,9 +2738,23 @@ mod tests {
         tower_lsp_server::LspService<Backend>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
+        answering_client_over(ServerState::new(), capabilities).await
+    }
+
+    /// [`answering_client`] over a prepared `state`.
+    #[cfg(any(feature = "cargo", all(not(windows), feature = "github-actions")))]
+    async fn answering_client_over(
+        state: ServerState,
+        capabilities: tower_lsp_server::ls_types::ClientCapabilities,
+    ) -> (
+        tower_lsp_server::LspService<Backend>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
         use futures::{SinkExt as _, StreamExt as _};
         use tower::Service as _;
-        let (mut service, socket) = tower_lsp_server::LspService::build(Backend::new).finish();
+        let (mut service, socket) =
+            tower_lsp_server::LspService::build(|client| Backend::with_state(client, state))
+                .finish();
         let (mut requests, mut responses) = socket.split();
         let (seen, methods) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -5958,7 +5976,7 @@ let package = Package(
         /// opt-out feature's own default, unlike typosquat/gossip's opt-in `false`), track a
         /// disable, and track a re-enable — the transition
         /// `did_change_configuration` actually watches for before triggering
-        /// `trigger_osv_rescan_for_open_documents`.
+        /// `trigger_rescan_for_open_documents`.
         #[tokio::test]
         async fn test_did_change_configuration_tracks_osv_checks_transitions() {
             let (service, _socket) = tower_lsp_server::LspService::build(Backend::new).finish();
@@ -6952,6 +6970,94 @@ let package = Package(
             );
             verify_latest(&mut doc_state, "serde", "2.0.0");
             doc_state
+        }
+
+        /// Runs "update all" on a document that has not settled, against a deps.dev that answers
+        /// every findings batch with `status` and, when it succeeds, an active cooldown.
+        /// Returns what the client saw for each of the `runs` commands.
+        async fn update_all_before_settling(status: usize, runs: usize) -> Vec<String> {
+            let mut server = mockito::Server::new_async().await;
+            let batch = server
+                .mock("POST", "/v3alpha/findingsbatch")
+                .with_status(status)
+                .with_body_from_request(active_cooldown)
+                .expect(1)
+                .create_async()
+                .await;
+            let mut state = ServerState::new();
+            state.deps_dev = Arc::new(deps_core::DepsDevClient::for_test(
+                Arc::new(deps_core::HttpCache::new()),
+                server.url(),
+            ));
+            state.set_gossip_enabled(true);
+            let (service, mut methods) = answering_client_over(state, Default::default()).await;
+            let backend = service.inner();
+            backend.config.write().await.policy.gossip =
+                deps_core::policy_config::GossipConfig::new().with_enabled(true);
+            let url = deps_core::test_util::test_uri("/test/Cargo.toml");
+            let uri = crate::lsp_types_interop::to_lsp_uri(&url);
+            let doc_state = outdated_serde_document(backend, &url).await;
+            backend.state.update_document(uri.clone(), doc_state);
+
+            let mut seen = Vec::new();
+            for _ in 0..runs {
+                assert_eq!(
+                    backend.execute_command(command_params(&uri)).await,
+                    Ok(None)
+                );
+                seen.push(methods.recv().await.expect("a message from the server"));
+            }
+
+            batch.assert_async().await;
+            assert!(
+                backend
+                    .state
+                    .get_document(&uri)
+                    .unwrap()
+                    .signals
+                    .gossip_findings
+                    .is_empty(),
+                "the command records nothing in the document"
+            );
+            seen
+        }
+
+        /// Answers every asked version with a cooldown that is still running.
+        fn active_cooldown(request: &mockito::Request) -> Vec<u8> {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().expect("body")).expect("JSON body");
+            let responses: Vec<serde_json::Value> = body["requests"]
+                .as_array()
+                .expect("requests")
+                .iter()
+                .map(|asked| {
+                    serde_json::json!({
+                        "request": asked,
+                        "findings": {"requestedVersion": {
+                            "versionKey": asked["versionKey"],
+                            "cooldownEnd": "2999-01-01T00:00:00Z",
+                        }},
+                    })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({"responses": responses})).expect("serializable")
+        }
+
+        /// A version deps.dev holds is not written before the document settles, and a memoized
+        /// answer is not asked for again.
+        #[tokio::test]
+        async fn update_all_asks_before_it_writes() {
+            let held = "deps-lsp: no outdated dependencies to update";
+
+            assert_eq!(update_all_before_settling(200, 2).await, [held, held]);
+        }
+
+        #[tokio::test]
+        async fn update_all_applies_the_local_window_when_deps_dev_fails() {
+            assert_eq!(
+                update_all_before_settling(500, 1).await,
+                ["workspace/applyEdit"]
+            );
         }
 
         /// #2211: a `didChange` that is received but still parsing leaves the committed version
