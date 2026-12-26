@@ -32,6 +32,26 @@ filter = """
 """
 threads-required = "num-test-threads"
 
+# #2691: these compare the run times of two input sizes (`assert_scaling`), so parallel tests in
+# the same run skew them; each runs alone.
+[[profile.default.overrides]]
+filter = """
+package(deps-core) & ( \
+    test(=library_docs::sanitize::tests::nested_containers_and_brackets_stay_linear) \
+    | test(=library_docs::sanitize::tests::many_form_end_tags_over_many_names_stay_linear) \
+    | test(=render_markdown_deep_nesting_stays_linear) \
+    | test(=render_many_form_end_tags_over_many_names_stays_linear) \
+    | test(=matched_spans::tests::large_disjoint_flood_stays_fast) \
+    | test(=edit::tests::steer_past_deprecated_tests::large_flagged_lists_are_filtered_in_linear_time) \
+    | test(=lsp_helpers::git_ref::tests::test_locate_value_span_bounded_scan_stays_fast_on_a_huge_line) \
+    | test(=lsp_helpers::git_ref::tests::test_locate_value_span_many_fallback_scans_on_one_huge_line_stay_bounded) \
+    | test(=lsp_helpers::git_ref::tests::test_marker_byte_offset_ascii_fast_path_stays_linear_on_a_huge_single_line) \
+    | test(=lsp_helpers::git_ref::tests::test_marker_byte_offset_non_ascii_line_cache_stays_fast_on_a_huge_single_line) \
+    | test(=lsp_helpers::tests::test_byte_offset_to_position_minified_line_stays_fast) \
+    | test(=lsp_helpers::tests::test_byte_offset_to_position_non_ascii_line_cache_stays_fast_on_a_huge_single_line))
+"""
+threads-required = "num-test-threads"
+
 [profile.ci]
 retries = 2
 fail-fast = true

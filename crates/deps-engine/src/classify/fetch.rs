@@ -9,6 +9,7 @@
 //! must not know about (issue #1059).
 
 use crate::progress::ProgressSender;
+use deps_core::BuildVariant;
 use deps_core::ConcreteVersion;
 use deps_core::Deprecation;
 use deps_core::ErrorOrigin;
@@ -1370,7 +1371,7 @@ enum InUseFloor {
 }
 
 /// Shared by [`fetch_and_classify_package`]'s GOSSIP floor-protected filter and
-/// [`compute_cooldown_candidates`]'s own floor (issue #1551 finding 2). Both agree on
+/// [`search_cooldown_candidates`]'s own floor (issue #1551 finding 2). Both agree on
 /// `Absent`/`Located`, but deliberately diverge on `Unlocatable { newest_located: Some(_) }`
 /// (spec 076 FR-018): the GOSSIP filter still floors at `newest_located`, while
 /// `compute_cooldown_candidates` fails closed to no fallback at all — stricter than silently
@@ -1407,13 +1408,13 @@ fn in_use_floor(
 
 /// Collects the versions that may stand in for `latest` while a release-age window holds it.
 ///
-/// Each entry is the ecosystem's own pick ([`Registry::prepare_selection_for`]) among the
-/// versions older than the previous one, so prereleases and the like are ranked by the
-/// ecosystem's rules rather than by list position. Windows (GOSSIP included) are judged at read
-/// time, not here. The search stops, marking the list truncated, at an ecosystem-unsafe pick (no
-/// retry, spec 075 FR-001), at an undated pick, at [`MAX_COOLDOWN_CANDIDATES`] entries, or when
-/// an in-use version cannot be placed in the list. Nothing is collected when `latest` is not an
-/// element of `versions` (Go pseudo-versions).
+/// Where the versions in use name different builds ([`Registry::build_variant`]), each build, and
+/// the pins naming none, are searched down to their own newest pin (#2729). Each build gets its
+/// own list, with its own end and cap ([`CooldownCandidates::with_builds`]). The package-wide
+/// list, which declarations naming no build read, is the search of the pins naming none, else the
+/// merge of the build searches ([`merge_build_searches`]). Nothing is collected when `latest` is
+/// not an element of `versions` (Go pseudo-versions), or when an in-use version cannot be placed
+/// in the list.
 fn compute_cooldown_candidates(
     registry: &dyn Registry,
     versions: &[Box<dyn Version>],
@@ -1425,30 +1426,171 @@ fn compute_cooldown_candidates(
     let Some(latest_at) = versions.iter().position(|v| v.version_string() == latest) else {
         return CooldownCandidates::default();
     };
+    if matches!(
+        in_use_floor(registry, in_use_versions, versions),
+        InUseFloor::Unlocatable { .. }
+    ) {
+        return CooldownCandidates::default();
+    }
+    let search = |in_use: &[ConcreteVersion]| {
+        search_cooldown_candidates(
+            registry,
+            versions,
+            latest_at,
+            in_use,
+            wildcard_req,
+            selection_context,
+        )
+    };
+
+    let mut builds: Vec<(Option<BuildVariant>, Vec<ConcreteVersion>)> = Vec::new();
+    for version in in_use_versions {
+        let build = registry.build_variant(version);
+        match builds.iter_mut().find(|(known, _)| *known == build) {
+            Some((_, pins)) => pins.push(version.clone()),
+            None => builds.push((build, vec![version.clone()])),
+        }
+    }
+    if builds.len() <= 1 {
+        return search(in_use_versions).into_list();
+    }
+    let mut unnamed = None;
+    let mut named = Vec::new();
+    for (build, pins) in builds {
+        match build {
+            Some(build) => named.push((build, search(&pins))),
+            None => unnamed = Some(search(&pins)),
+        }
+    }
+    let per_build = named
+        .iter()
+        .map(|(build, found)| (*build, found.of_build(registry, *build)))
+        .collect();
+    unnamed
+        .map_or_else(
+            || merge_build_searches(registry, named),
+            CandidateSearch::into_list,
+        )
+        .with_builds(per_build)
+}
+
+/// Merges the per-build searches of [`compute_cooldown_candidates`], newest first.
+///
+/// A release of a build is taken from that build's search. A release naming no build fits every
+/// declaration, so it is kept only above the point every search reached.
+fn merge_build_searches(
+    registry: &dyn Registry,
+    searches: Vec<(BuildVariant, CandidateSearch)>,
+) -> CooldownCandidates {
+    let shared_reach = searches.iter().map(|(_, s)| s.reach).min().unwrap_or(0);
+    let mut end = CandidatesEnd::Exhausted;
+    let mut entries: Vec<(usize, CooldownFallback)> = Vec::new();
+    for (searched, search) in searches {
+        if search.end == CandidatesEnd::Truncated {
+            end = CandidatesEnd::Truncated;
+        }
+        for (at, entry) in search.entries {
+            match registry.build_variant(&entry.version) {
+                Some(build) if build == searched => {}
+                Some(_) => continue,
+                None if at < shared_reach => {}
+                // Below some build's pin, so dropping it leaves the list incomplete.
+                None => {
+                    end = CandidatesEnd::Truncated;
+                    continue;
+                }
+            }
+            entries.push((at, entry));
+        }
+    }
+    entries.sort_by_key(|(at, _)| *at);
+    entries.dedup_by(|(_, a), (_, b)| a.version == b.version);
+    CooldownCandidates::new(entries.into_iter().map(|(_, entry)| entry).collect(), end)
+}
+
+/// One search of [`search_cooldown_candidates`].
+struct CandidateSearch {
+    /// Candidates with their position in the version list, newest first.
+    entries: Vec<(usize, CooldownFallback)>,
+    /// The position the search stopped at: everything before it was considered.
+    reach: usize,
+    end: CandidatesEnd,
+}
+
+impl CandidateSearch {
+    /// Everything this search found.
+    fn into_list(self) -> CooldownCandidates {
+        CooldownCandidates::new(
+            self.entries.into_iter().map(|(_, entry)| entry).collect(),
+            self.end,
+        )
+    }
+
+    /// What this search offers a declaration of `build`: its releases and those naming none.
+    fn of_build(&self, registry: &dyn Registry, build: BuildVariant) -> CooldownCandidates {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                registry
+                    .build_variant(&entry.version)
+                    .is_none_or(|named| named == build)
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        CooldownCandidates::new(entries, self.end)
+    }
+}
+
+/// Searches the versions older than `latest` and newer than every entry of `in_use`.
+///
+/// Each entry is the ecosystem's own pick ([`Registry::prepare_selection_for`]) among the
+/// versions older than the previous one, so prereleases and the like are ranked by the
+/// ecosystem's rules rather than by list position. Windows (GOSSIP included) are judged at read
+/// time, not here. The search stops, marking the result truncated, at an ecosystem-unsafe pick
+/// (no retry, spec 075 FR-001), at an undated pick, or at [`MAX_COOLDOWN_CANDIDATES`] entries.
+fn search_cooldown_candidates(
+    registry: &dyn Registry,
+    versions: &[Box<dyn Version>],
+    latest_at: usize,
+    in_use: &[ConcreteVersion],
+    wildcard_req: &VersionReq,
+    selection_context: deps_core::SelectionContext,
+) -> CandidateSearch {
+    let mut entries: Vec<(usize, CooldownFallback)> = Vec::new();
+    let stopped = |entries, reach, end| CandidateSearch {
+        entries,
+        reach,
+        end,
+    };
+    let Some(latest) = versions.get(latest_at) else {
+        return stopped(entries, 0, CandidatesEnd::Truncated);
+    };
     // Entries must stay strictly newer than the version in use (spec 076 FR-018).
-    let end = match in_use_floor(registry, in_use_versions, versions) {
+    let end = match in_use_floor(registry, in_use, versions) {
         InUseFloor::Located(floor) => floor,
         InUseFloor::Absent => versions.len(),
-        InUseFloor::Unlocatable { .. } => return CooldownCandidates::default(),
+        InUseFloor::Unlocatable { .. } => return stopped(entries, 0, CandidatesEnd::Truncated),
     };
-    let latest_is_prerelease = versions.get(latest_at).is_some_and(|v| v.is_prerelease());
+    let latest_is_prerelease = latest.is_prerelease();
 
-    let mut entries: Vec<CooldownFallback> = Vec::new();
+    let latest = latest.version_string();
     let mut next = latest_at + 1;
     let mut previous = latest;
-    let selection = registry.prepare_selection_for(versions, in_use_versions);
+    let selection = registry.prepare_selection_for(versions, in_use);
     // Bounds every turn, duplicates included: each one scans the rest of the list.
     for _ in 0..2 * MAX_COOLDOWN_CANDIDATES {
         let Some(rest) = versions.get(next..end).filter(|rest| !rest.is_empty()) else {
-            return CooldownCandidates::new(entries, CandidatesEnd::Exhausted);
+            return stopped(entries, end, CandidatesEnd::Exhausted);
         };
         let Some(pick) = selection.select(next..end, wildcard_req, &selection_context) else {
-            return CooldownCandidates::new(entries, CandidatesEnd::Exhausted);
+            return stopped(entries, end, CandidatesEnd::Exhausted);
         };
         let Some(candidate) = rest.get(pick) else {
-            return CooldownCandidates::new(entries, CandidatesEnd::Truncated);
+            return stopped(entries, next, CandidatesEnd::Truncated);
         };
-        next += pick + 1;
+        let at = next + pick;
+        next = at + 1;
         let version = candidate.version_string();
         // A list may repeat a version string; each is offered once.
         if version == previous || version == latest {
@@ -1457,15 +1599,15 @@ fn compute_cooldown_candidates(
         let safe = !candidate.removal_status().blocks_resolution()
             && (!candidate.is_prerelease() || latest_is_prerelease);
         let Some(published_at) = candidate.published_at().filter(|_| safe) else {
-            return CooldownCandidates::new(entries, CandidatesEnd::Truncated);
+            return stopped(entries, at, CandidatesEnd::Truncated);
         };
         if entries.len() == MAX_COOLDOWN_CANDIDATES {
-            return CooldownCandidates::new(entries, CandidatesEnd::Truncated);
+            return stopped(entries, at, CandidatesEnd::Truncated);
         }
-        entries.push(CooldownFallback::new(version.clone(), published_at));
+        entries.push((at, CooldownFallback::new(version.clone(), published_at)));
         previous = version;
     }
-    CooldownCandidates::new(entries, CandidatesEnd::Truncated)
+    stopped(entries, next, CandidatesEnd::Truncated)
 }
 
 /// Applies a completed fetch's yanked/fetch-failure findings to `outcomes`.

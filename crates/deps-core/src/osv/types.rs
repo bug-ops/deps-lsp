@@ -1989,12 +1989,10 @@ impl DependencyVulnerabilities {
     /// OSV's real advisory count, so the "+N more advisories" hint stays accurate even when
     /// [`Self::advisories`] itself holds more than `ADVISORY_DISPLAY_CAP` entries.
     ///
-    /// The sort is deliberate, not cosmetic (#1422 S1): [`Self::advisories`] is populated by a
-    /// concurrent, `buffer_unordered` record fetch (`crate::osv::OsvClient::fetch_records`), so
-    /// its item order is completion order, not OSV's reported order — a bare `take` would make
-    /// which advisories get shown vary run-to-run, and could hide a `Malicious`/`Critical`
-    /// advisory behind a lower-severity one that merely finished fetching first. Sorting here
-    /// makes the displayed set both stable and always the most severe subset available.
+    /// The sort is deliberate, not cosmetic (#1422 S1): [`Self::advisories`] is not ordered by
+    /// severity, so a bare `take` could hide a `Malicious`/`Critical` advisory behind a
+    /// lower-severity one. Sorting here makes the displayed set both stable and always the most
+    /// severe subset available.
     ///
     /// # Examples
     ///
@@ -3627,6 +3625,10 @@ impl FromIterator<OsvVulnStub> for BatchStubs {
                 StubId::Invalid => stubs.invalid += 1,
             }
         }
+        // OSV lists by id, which would let the record cap cut `MAL-` behind `GHSA-`.
+        stubs
+            .valid
+            .sort_by_key(|stub| !super::severity::is_confirmed_malware(stub.id.as_str(), &[]));
         stubs
     }
 }
@@ -4238,11 +4240,10 @@ mod advisories_for_display_tests {
         }
     }
 
-    /// #1422 S1 regression: `advisories.items()` reflects `fetch_records`'
-    /// `buffer_unordered` completion order, not severity or OSV's reported order — a bare
+    /// #1422 S1 regression: `advisories.items()` is not in severity order, so a bare
     /// `take(ADVISORY_DISPLAY_CAP)` could show only low-severity advisories while hiding a
-    /// `Critical`/`Malicious` one that merely finished fetching last. `advisories_for_display`
-    /// must always surface the most severe subset, regardless of input order.
+    /// `Critical`/`Malicious` one listed last. `advisories_for_display` must always surface the
+    /// most severe subset, regardless of input order.
     #[test]
     fn returns_the_most_severe_subset_regardless_of_input_order() {
         // Deliberately out of severity order and larger than ADVISORY_DISPLAY_CAP (5):

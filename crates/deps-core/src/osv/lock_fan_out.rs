@@ -16,7 +16,7 @@ use std::sync::Arc;
 use super::types::{
     Advisory, AlternativeCoverage, Capped, DependencyVulnerabilities, MatchOrigin, MatchedTags,
     OsvId, OsvPackageName, OsvVersion, ScanOutcome, ScanTarget, SiblingMatches, SkipReason,
-    TotalBound, VulnKey, VulnerabilityMap,
+    TotalBound, VulnKey, VulnSeverity, VulnerabilityMap,
 };
 use super::{LockPresence, MAX_ADVISORY_RECORDS, MAX_LOCK_ALTERNATIVES};
 use crate::ConcreteVersion;
@@ -305,6 +305,7 @@ fn union_advisories(
     }
 
     let total = advisories.len() + unfetched;
+    advisories.sort_by_key(|advisory| advisory.severity != VulnSeverity::Malicious);
     advisories.truncate(MAX_ADVISORY_RECORDS);
 
     let mut matches = SiblingMatches::new(primary_version.clone());
@@ -328,7 +329,7 @@ fn union_advisories(
 mod tests {
     use super::*;
     use crate::osv::types::OsvVulnRecord;
-    use crate::osv::{AffectsVersion, OsvEcosystem, OsvPackageName, OsvQueryName, VulnSeverity};
+    use crate::osv::{AffectsVersion, OsvEcosystem, OsvPackageName, OsvQueryName};
     use std::assert_matches;
 
     fn vulnerable(ids: &[&str]) -> ScanOutcome {
@@ -397,6 +398,29 @@ mod tests {
 
     fn names(tags: &MatchedTags) -> Vec<&str> {
         tags.iter().map(ConcreteVersion::as_str).collect()
+    }
+
+    #[test]
+    fn a_union_past_the_record_cap_keeps_confirmed_malware() {
+        let listed: Vec<String> = (0..MAX_ADVISORY_RECORDS)
+            .map(|i| format!("ADV-{i:02}"))
+            .collect();
+        let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+        let malware = Advisory::new(
+            "MAL-1".to_string(),
+            "2023-01-01T00:00:00Z".into(),
+            VulnSeverity::Malicious,
+        )
+        .unwrap();
+        let malware = ScanOutcome::Vulnerable(DependencyVulnerabilities::new(Capped::new(
+            vec![Arc::new(malware)],
+            1,
+        )));
+
+        let outcome = merged(vulnerable(&listed), vec![("1.2.5", malware)], false);
+
+        assert!(ids(&outcome).contains(&"MAL-1"));
+        assert_eq!(dv(&outcome).advisories.total(), MAX_ADVISORY_RECORDS + 1);
     }
 
     #[test]

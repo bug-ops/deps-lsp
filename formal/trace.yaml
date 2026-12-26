@@ -184,6 +184,7 @@ requirements:
       - Deps.Spec.composerExclusion_witness
       - Deps.Spec.composerDocumented_witness
       - Deps.Spec.composerClause_witness
+      - Deps.Spec.composerWildcard_witness
       - Deps.Spec.composerExclusionWhen_witness
       - Deps.Spec.composerUpToDate_witness
       - Deps.Spec.heuristic_witness

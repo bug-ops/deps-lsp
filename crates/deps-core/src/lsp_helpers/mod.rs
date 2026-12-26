@@ -271,8 +271,12 @@ pub enum CandidatesEnd {
 /// The versions older than `latest` that may stand in for it while it is held.
 ///
 /// Computed at fetch time and judged at read time by [`cooldown_disposition`]. Entries are
-/// newest-first, distinct, strictly older than `latest`, above the in-use floor and dated. The
-/// default value is empty and [`CandidatesEnd::Truncated`], which proves nothing.
+/// newest-first, distinct, strictly older than `latest`, above the in-use floor of their build
+/// flavour and dated. The default value is empty and [`CandidatesEnd::Truncated`], which proves
+/// nothing.
+///
+/// Where the versions in use name different builds, [`Self::with_builds`] adds a list per build,
+/// so that one build's end and cap do not decide another's verdict.
 ///
 /// # Examples
 ///
@@ -292,6 +296,7 @@ pub enum CandidatesEnd {
 pub struct CooldownCandidates {
     entries: Arc<[CooldownFallback]>,
     end: CandidatesEnd,
+    builds: Arc<[(BuildVariant, Self)]>,
 }
 
 impl CooldownCandidates {
@@ -308,7 +313,37 @@ impl CooldownCandidates {
         Self {
             entries: entries.into(),
             end,
+            builds: Arc::default(),
         }
+    }
+
+    /// Adds the lists searched for single builds.
+    ///
+    /// A declaration naming one of these builds reads its list instead of this one
+    /// ([`PackageVersions::for_declaration`]); every other reader keeps reading this one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::BuildVariant;
+    /// use deps_core::lsp_helpers::{CandidatesEnd, CooldownCandidates};
+    ///
+    /// let android = CooldownCandidates::new(Vec::new(), CandidatesEnd::Exhausted);
+    /// let list = CooldownCandidates::default()
+    ///     .with_builds(vec![(BuildVariant::new("android"), android)]);
+    /// assert_eq!(list.end(), CandidatesEnd::Truncated);
+    /// ```
+    #[must_use]
+    pub fn with_builds(mut self, builds: Vec<(BuildVariant, Self)>) -> Self {
+        self.builds = builds.into();
+        self
+    }
+
+    /// The list searched for `build` alone, if any.
+    pub(crate) fn of_build(&self, build: BuildVariant) -> Option<&Self> {
+        self.builds
+            .iter()
+            .find_map(|(known, list)| (*known == build).then_some(list))
     }
 
     /// The candidates, newest first.

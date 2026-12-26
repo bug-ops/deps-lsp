@@ -378,15 +378,20 @@ def parseComparator (clause : Str) : Option (Op × Str × Option Stability) :=
     let written := stripFlag (trim rest)
     (op, stripV (trim written.1), written.2)
 
-/-- `strip_term_affixes`; `none` is the wildcard. A comparator keeps its stability flag. -/
+/-- `ANY_NUMERIC_VERSION`: every version but a named branch. -/
+def anyNumericVersion : Str := ['>', '=', '0', '.', '0', '.', '0', '.', '0', '-', 'd', 'e', 'v']
+
+/-- `strip_term_affixes`; `none` is match-all: empty, or a bare `*`, `x` or `X`. Any other
+all-wildcard spelling is `anyNumericVersion`. A comparator keeps its stability flag. -/
 def stripAffixes (term : Str) : Option Str :=
-  let term := trim term
-  let term := if (stripV term).isEmpty then term else stripV term
+  let written := trim term
+  let term := if (stripV written).isEmpty then written else stripV written
   if (parseComparator term).isSome then some term
   else
-    let term := trim (stripFlag term).1
-    if term.isEmpty || (splitOnP (· == '.') term).all Heuristic.isWildcard then none
-    else some term
+    let core := trim (stripFlag term).1
+    if core.isEmpty || (term == written && Heuristic.isWildcard core) then none
+    else if (splitOnP (· == '.') core).all Heuristic.isWildcard then some anyNumericVersion
+    else some core
 
 /-- `wildcard_prefix`: the clause without its trailing wildcard segments. -/
 def wildcardPrefix (clause : Str) : Option Str :=

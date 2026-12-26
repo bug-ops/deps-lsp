@@ -288,17 +288,21 @@ impl ComposerRequirement {
     }
 }
 
+/// What `composer/semver` reads every all-wildcard spelling but a bare one as: any version,
+/// named branches excepted.
+const ANY_NUMERIC_VERSION: &str = ">=0.0.0.0-dev";
+
 /// Strips a leading `v`/`V` and a trailing `@stability` flag from one term or OR-branch,
-/// returning `None` for the wildcard sentinel (empty, or only wildcard segments such as `*`, `x`
-/// or `*.*`). The flag of a comparator stays, as it qualifies the bound (see
-/// [`Comparator::bound`]).
+/// returning `None` for the match-all sentinel (empty, or a bare `*`, `x` or `X`). Other
+/// wildcard spellings (`v*`, `*.*`, `x.x`) become [`ANY_NUMERIC_VERSION`] (#2725). The flag of a
+/// comparator stays, as it qualifies the bound (see [`Comparator::bound`]).
 fn strip_term_affixes(term: &str) -> Option<&str> {
     let term = term.trim();
     // Only strip when it leaves something behind — a bare "v"/"V" term must fall through
     // to the exact/partial match, not collapse to "" and hit the wildcard guard below.
-    let term = match term.strip_prefix(['v', 'V']) {
-        Some(rest) if !rest.is_empty() => rest,
-        _ => term,
+    let (term, had_v) = match term.strip_prefix(['v', 'V']) {
+        Some(rest) if !rest.is_empty() => (rest, true),
+        _ => (term, false),
     };
     if parse_comparator(term).is_some() {
         return Some(term);
@@ -307,8 +311,10 @@ fn strip_term_affixes(term: &str) -> Option<&str> {
     // part of the numeric core (#424).
     let (term, _stability_flag) = strip_stability_flag(term);
     let term = term.trim();
-    if term.is_empty() || term.split('.').all(is_wildcard_segment) {
+    if term.is_empty() || (!had_v && is_wildcard_segment(term)) {
         None
+    } else if term.split('.').all(is_wildcard_segment) {
+        Some(ANY_NUMERIC_VERSION)
     } else {
         Some(term)
     }
@@ -757,7 +763,7 @@ fn walk_requirement<L: RequirementLeaf>(leaf: &L, version: &str, requirement: &s
 /// individually exclude anything) — an `all()` fold would miss this, since the range clauses
 /// never explicitly exclude anything on their own (fix-cycle #1571 M2).
 trait RequirementLeaf {
-    /// Result for an empty or `*` (wildcard) clause.
+    /// Result for an empty or bare `*` (match-all) clause.
     fn on_wildcard(&self) -> bool;
 
     /// Evaluates one clause with no `||` and no multi-token AND group left to split.
@@ -1072,7 +1078,7 @@ fn clause_bound(clause: &str) -> Option<VersionRange<String>> {
 /// clause (non-narrowing, see [`clause_bound`]'s doc) and bails out entirely (`?`) on any other
 /// unrecognized clause shape.
 ///
-/// Returns `None` when no clause contributed a bound (an all-`!=`/wildcard/unrecognized-clause
+/// Returns `None` when no clause contributed a bound (an all-`!=`/bare-wildcard/unrecognized-clause
 /// branch — functionally inert either way for [`or_gap_branches`]'s gap detection, so
 /// omitting it from the `branches` list is equivalent to the alternative of keeping it with no
 /// edges) or, via [`range_from_edges`], `Some(VersionRange::Empty)` when the intersected bound
@@ -1113,7 +1119,7 @@ fn intersect_clause_bounds<'a>(
 ) -> Option<VersionRange<String>> {
     let compare_owned = |a: &String, b: &String| compare_versions(a, b);
     for part in parts {
-        // Strips as `walk_requirement` does per clause; a wildcard does not narrow the branch.
+        // Strips as `walk_requirement` does per clause; only a match-all one is skipped here.
         let Some(part) = strip_term_affixes(part) else {
             continue;
         };
@@ -1136,8 +1142,9 @@ fn intersect_clause_bounds<'a>(
 /// mirroring `deps-npm`'s `NodeSemverGrammar`, which compiles its OR branches at construction.
 ///
 /// Returns `None` when the requirement has no `||`/`|` alternation or has a blank branch (a
-/// malformed shape that fails closed). A wildcard branch, or one whose bound [`branch_bound`]
-/// cannot characterize (caret/tilde — see [`clause_bound`]'s doc), is filtered out of the list.
+/// malformed shape that fails closed). A match-all branch (a bare `*`, `x` or `X`), or one whose
+/// bound [`branch_bound`] cannot characterize (caret/tilde — see [`clause_bound`]'s doc), is
+/// filtered out of the list.
 fn or_gap_branches(requirement: &str) -> Option<Vec<VersionRange<String>>> {
     let requirement = strip_references(requirement);
     if !requirement.contains('|') {
@@ -2237,6 +2244,53 @@ mod tests {
             &ConcreteVersion::new("1.1.0"),
             &VersionReq::new("1.0.*")
         ));
+    }
+
+    /// #2725: only a bare wildcard matches a named branch; `v*` and `*.*` are
+    /// `>=0.0.0.0-dev` to `composer/semver`.
+    #[test]
+    fn test_only_a_bare_wildcard_admits_named_branches() {
+        let f = ComposerFormatter;
+        let admits = |version: &str, requirement: &str| {
+            f.version_satisfies_requirement(
+                &ConcreteVersion::new(version),
+                &VersionReq::new(requirement),
+            )
+        };
+        for bare in ["*", "x", "X", "*@dev", "@dev", "* || 1.0"] {
+            assert!(admits("dev-master", bare), "{bare}");
+        }
+        for numeric in [
+            "v*",
+            "V*",
+            "vx",
+            "*.*",
+            "x.x",
+            "x.*",
+            "X.*",
+            "v*.*",
+            "*.x.*",
+            "v*@dev",
+            "*.*@beta",
+            "*.* || 1.0",
+            "1.0 | v*",
+            "*.*, !=1.5.0",
+            "v* !=1.5.0",
+        ] {
+            assert!(!admits("dev-master", numeric), "{numeric}");
+            for release in ["0.0.0", "1.0.0-dev", "1.0.0", "v99.1", "2.x-dev"] {
+                assert!(admits(release, numeric), "{numeric} vs {release}");
+            }
+            assert_eq!(
+                f.requirement_status(
+                    &VersionReq::new(numeric),
+                    &ConcreteVersion::new("dev-master")
+                ),
+                RequirementStatus::Outdated,
+                "{numeric}"
+            );
+            assert!(!composer_explicitly_excludes("3.0.0", numeric), "{numeric}");
+        }
     }
 
     #[test]

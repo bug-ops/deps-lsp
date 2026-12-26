@@ -1453,6 +1453,13 @@ impl deps_core::Registry for MavenCentralRegistry {
         ))
     }
 
+    fn build_variant(
+        &self,
+        version: &deps_core::ConcreteVersion,
+    ) -> Option<deps_core::BuildVariant> {
+        crate::flavour::build_variant(version.as_str())
+    }
+
     // Maven Central has no retraction concept (`types.rs:98`) — `removal_status`
     // uses the trait's default `Available`. Also covers Gradle, whose `registry()`
     // returns its own instance of this same `MavenCentralRegistry` type (#233).
@@ -2762,6 +2769,49 @@ mod tests {
             ],
             Some("1.4.0"),
         );
+    }
+
+    /// #2706, spec 111 section 4.1: a moved release breaks the newest-first premise of VORD-004,
+    /// so `latest_satisfying` answers in list order. A change of these answers changes the spec.
+    #[test]
+    fn test_latest_satisfying_on_a_list_with_a_moved_release() {
+        use deps_core::lsp_helpers::{LatestSatisfying, PackageVersions, latest_satisfying};
+        use deps_core::{ConcreteVersion, Registry, SelectionContext, Version, VersionReq};
+
+        let mut versions = ["2.0.0", "1.5.0", "1.0.0"]
+            .map(|version| MavenVersion {
+                version: version.into(),
+                published_at: None,
+            })
+            .to_vec();
+        move_release_to_front(&mut versions, Some("1.5.0"));
+        let available: Vec<ConcreteVersion> = versions
+            .iter()
+            .map(|v| ConcreteVersion::new(v.version.as_str()))
+            .collect();
+        let boxed: Vec<Box<dyn Version>> = versions
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn Version>)
+            .collect();
+        let latest = MavenCentralRegistry::new(Arc::new(HttpCache::new()))
+            .select_latest_matching(&boxed, &VersionReq::new("*"), &SelectionContext::none())
+            .expect("non-empty list must select an index");
+        assert_eq!(latest, 0);
+        let versions = PackageVersions::new(available[latest].clone(), available.into());
+        let pick = |requirement: &str, in_use: Option<&str>| {
+            latest_satisfying(
+                &crate::formatter::MavenFormatter,
+                &VersionReq::new(requirement),
+                &versions,
+                in_use.map(ConcreteVersion::new).as_ref(),
+            )
+        };
+        let listed = |version: &str| LatestSatisfying::Listed(ConcreteVersion::new(version));
+
+        assert_eq!(pick("[1.0.0,)", None), listed("1.5.0"));
+        assert_eq!(pick("[1.0.0,)", Some("2.0.0")), listed("1.5.0"));
+        assert_eq!(pick("[2.0.0,)", None), listed("2.0.0"));
+        assert_eq!(pick("[3.0.0,)", None), LatestSatisfying::NoneListed);
     }
 
     /// #340: `<release>` names a prerelease (`8.0.0.Beta1`-shaped scenario), but a stable

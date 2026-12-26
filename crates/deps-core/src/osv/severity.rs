@@ -53,6 +53,11 @@ fn is_informational_value(value: &serde_json::Value) -> bool {
         .is_some_and(|s| s.trim() == "unmaintained")
 }
 
+/// Whether the id or an alias carries OSV's `MAL-` prefix, see [`VulnSeverity::Malicious`].
+pub(super) fn is_confirmed_malware(id: &str, aliases: &[String]) -> bool {
+    id.starts_with("MAL-") || aliases.iter().any(|alias| alias.starts_with("MAL-"))
+}
+
 /// Classifies a record's severity, first hit wins:
 ///
 /// 0. `id`, or any entry in `aliases`, carries OSV's `MAL-` prefix ->
@@ -109,7 +114,7 @@ pub(super) fn classify(
     osv_name: &OsvPackageName,
     osv_eco: OsvEcosystem,
 ) -> VulnSeverity {
-    if id.starts_with("MAL-") || aliases.iter().any(|alias| alias.starts_with("MAL-")) {
+    if is_confirmed_malware(id, aliases) {
         return VulnSeverity::Malicious;
     }
 

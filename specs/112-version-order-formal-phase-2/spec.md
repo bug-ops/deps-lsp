@@ -26,7 +26,7 @@ tests (L0); the requirements below are stated in Lean (L1) and, after a human ap
 statements, proved (L2). The formalisation itself changes no comparator or matcher result; where a
 later fix did, the statements describe the fixed code.
 
-**Out of scope**: any Rust fix; `Pep440Matcher` in `deps-core` (no production caller); the
+**Out of scope**: any Rust fix; the
 registry clients' sorts; parsers beyond what a requirement needs; OSV; LSP plumbing.
 
 ## 2. User story
@@ -181,8 +181,8 @@ or `<>` qualifies a version with no suffix or a `stable` one (`<2.0@beta` compar
 `pl` or `p` suffix sorts above the release, so `1.0.0` does not admit `1.0.0-patch`. Build metadata
 is ignored, and numeric components have no size limit. A numeric branch `a.b.x-dev` sorts at the top
 of its series, as `a.b.9999999.9999999-dev`. A named branch (`dev-master`) lies inside no comparator
-other than `!=` and inside no range; besides `!=`, only a requirement made of wildcards alone (`*`, `*.*`, `v*`)
-admits it.
+other than `!=` and inside no range; besides `!=`, only a bare `*`, `x` or `X`, or a `@flag` alone, admits it. Every other spelling
+made of wildcards alone (`v*`, `*.*`, `x.x`) is `>=0.0.0.0-dev` (#2725).
 
 Composer exclusion: a version is explicitly excluded only when the requirement does not admit it,
 so a `!=` in one `|` branch excludes nothing that another branch admits. A version can also be
@@ -261,7 +261,7 @@ narrows the premise or is marked "stated", **and** adds a row; never only the fi
 | Ecosystem | Not guaranteed |
 |---|---|
 | Composer | AND, OR, tilde, wildcard, hyphen and exact forms and the two-comparator ranges are stated for stable candidates only; `>`, `>=`, `!=` and `^a.b.c` for every version text; `<=` and `<` for every version text, admitting only one that starts with a digit after its `v`, so no named branch |
-| Composer | stated: a requirement made of wildcards alone (`*`, `*.*`, `x.x`, `v*`) admits a named branch such as `dev-master` |
+| Composer | stated: a bare `*`, `x` or `X` admits a named branch such as `dev-master`; `v*`, `*.*` and `x.x` are `>=0.0.0.0-dev` and do not (#2725) |
 | Composer | a bound with a pre-release or stability suffix, or with a leading `v`, is outside the documented forms |
 | Composer | the denotation covers canonical text only: AND as one space or `,`, OR as ` \|\| `, no `@flag` alone as a clause; spaced operators (`>= 1.0`), a single `\|` and hyphen ranges inside a longer text are not covered |
 | Composer | the denotation covers at most one leading `v` on the candidate (`vv1.0` satisfies `1.0 \|\| 2.0`, not `1.0`) |
@@ -301,7 +301,6 @@ narrows the premise or is marked "stated", **and** adds a row; never only the fi
 
 | Choice | Effect |
 |---|---|
-| `Pep440Matcher` (`deps-core`) is not modelled | the production path is `deps-pypi` with `pep440_rs`, which is modelled |
 | The Composer in-use version chosen without a lock file is not modelled | covered by Rust tests only |
 | Build metadata is parsed but not compared in `Model/Semver.lean` | Go rejects a version with it; Swift drops it |
 | O4 premises | section 4.2: not guaranteed for Go, Swift registries, and Gradle with a moved `<release>` |

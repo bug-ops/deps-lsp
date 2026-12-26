@@ -1540,6 +1540,8 @@ fn caret_admits_up_to_date(
     requirement: &str,
     caret_bound: CaretBound,
 ) -> Option<bool> {
+    // TODO(#2732): whitespace before `^` skips this branch; trimming needs the Lean heuristic
+    // model (formal/Deps/Model/Heuristic.lean) changed with it.
     let req = requirement.strip_prefix('^')?.trim_start();
     if req.contains(|c: char| {
         c.is_whitespace() || matches!(c, '|' | '<' | '>' | '=' | '~' | '^' | ',')
@@ -1992,7 +1994,7 @@ pub trait RequirementResolution: Send + Sync {
     /// overrides that method, not this one.
     ///
     /// The default ignores a leading `v` on the version and on a caret, tilde, plain or `=`
-    /// operand (#2686).
+    /// operand (#2686), and whitespace after that operator or around the requirement (#2726).
     ///
     /// Takes a [`BoundedVersionReq`]: [`RequirementGate::version_satisfies_requirement`] — the
     /// entry point callers use — reports an oversized requirement `false` before this hook is
@@ -2002,7 +2004,7 @@ pub trait RequirementResolution: Send + Sync {
         version: &ConcreteVersion,
         requirement: BoundedVersionReq<'_>,
     ) -> bool {
-        let requirement = requirement.as_str();
+        let requirement = requirement.as_str().trim();
         let version = version.as_str();
         // Caret allows changes that don't modify the left-most non-zero component, but never
         // below the requirement's own minor/patch floor: ^1.5 -> [1.5.0, 2.0.0), ^0.2 ->
@@ -2011,7 +2013,7 @@ pub trait RequirementResolution: Send + Sync {
         if let Some(req) = requirement.strip_prefix('^') {
             // Collapses a prerelease/build-suffixed requirement floor (`^1.5.0-beta.1`) to its
             // numeric core, the same simplification applied to candidates (#1637).
-            let req_parts = caret_components(req);
+            let req_parts = caret_components(req.trim_start());
             let ver_parts = caret_components(version);
 
             // Must have same major version — an `x`/`X`/`*` major component (e.g. `^x.5.0`,
@@ -2049,7 +2051,7 @@ pub trait RequirementResolution: Send + Sync {
         // Tilde allows patch-level changes: ~2.0 -> 2.0.x, ~2.0.1 -> 2.0.x where x >= 1
         if let Some(req) = requirement.strip_prefix('~') {
             return tilde_admits_version(
-                crate::github::normalize_tag(req),
+                crate::github::normalize_tag(req.trim_start()),
                 crate::github::normalize_tag(version),
             );
         }
@@ -2065,7 +2067,9 @@ pub trait RequirementResolution: Send + Sync {
         let version = crate::github::normalize_tag(version);
         let pinned = requirement
             .strip_prefix('=')
-            .map_or(requirement, crate::github::normalize_tag);
+            .map_or(requirement, |operand| {
+                crate::github::normalize_tag(operand.trim_start())
+            });
         let req_parts: Vec<&str> = requirement.split('.').collect();
         let is_partial_version = req_parts.len() <= 2;
         let version_core = split_patch_component(version).0;
@@ -4203,6 +4207,62 @@ mod tests {
                 ),
                 expected,
                 "{requirement} vs {version}"
+            );
+        }
+    }
+
+    /// #2726: whitespace after the operator, or around the requirement, changes no verdict.
+    #[test]
+    fn test_version_satisfies_requirement_ignores_operator_spacing() {
+        for (operator, operand, version, expected) in [
+            ("^", "1.5.0", "1.5.3", true),
+            ("^", "1.5.0", "1.4.9", false),
+            ("^", "1.5.0", "2.0.0", false),
+            ("^", "v1.5.0", "1.5.3", true),
+            ("~", "1.5.0", "1.5.3", true),
+            ("~", "v1.2.3", "1.2.5", true),
+            ("~", "1.2.3", "1.3.0", false),
+            ("=", "v1.2.3", "1.2.3", true),
+            ("=", "1.2.3", "1.2.3", true),
+            ("=", "1.2.3", "1.2.4", false),
+            ("", "1.2.3", "1.2.3", true),
+            ("", "1.2", "1.2.5", true),
+            ("", "1.x", "2.0.0", false),
+        ] {
+            for requirement in [
+                format!("{operator}{operand}"),
+                format!("{operator} {operand}"),
+                format!("{operator}\t  {operand}"),
+                format!("  {operator}{operand}  "),
+            ] {
+                assert_eq!(
+                    MOCK_FORMATTER.version_satisfies_requirement(
+                        &ConcreteVersion::new(version),
+                        &VersionReq::new(&requirement)
+                    ),
+                    expected,
+                    "{requirement:?} vs {version}"
+                );
+            }
+        }
+    }
+
+    /// #2726: the up-to-date verdict ignores the same spacing.
+    #[test]
+    fn test_requirement_status_ignores_operator_spacing() {
+        for (requirement, latest, expected) in [
+            ("^1.5.0", "1.4.9", RequirementStatus::UpToDate),
+            ("^ 1.5.0", "1.4.9", RequirementStatus::UpToDate),
+            ("~ 1.5.0", "1.5.3", RequirementStatus::UpToDate),
+            ("= 1.5.0", "1.5.3", RequirementStatus::Outdated),
+        ] {
+            assert_eq!(
+                MOCK_FORMATTER.requirement_status(
+                    &VersionReq::new(requirement),
+                    &ConcreteVersion::new(latest)
+                ),
+                expected,
+                "{requirement:?} vs {latest}"
             );
         }
     }

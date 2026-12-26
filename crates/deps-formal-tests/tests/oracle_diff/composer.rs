@@ -192,6 +192,23 @@ pub(crate) const REGRESSIONS: &[(&str, &str)] = &[
         "requirement",
         r#"{"ecosystem": "composer", "requirement": "1.x-dev", "version": "1.x-dev"}"#,
     ),
+    // #2725: only a bare wildcard matches a named branch
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "v*", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "*.*", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "x.x", "version": "dev-master"}"#,
+    ),
+    (
+        "requirement",
+        r#"{"ecosystem": "composer", "requirement": "*", "version": "dev-master"}"#,
+    ),
     // #2710: components of any width
     (
         "compare",

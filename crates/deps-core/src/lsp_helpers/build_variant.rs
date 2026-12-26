@@ -48,7 +48,9 @@ impl PackageVersions {
     ///
     /// Where `declared` names a build that [`Self::latest`] is not of, `latest` is the newest
     /// stable release of that build, so an update never switches the build (#2721, #2722).
-    /// Releases naming no build fit every declaration. Release-age candidates and a GOSSIP
+    /// Releases naming no build fit every declaration. Release-age candidates are those searched
+    /// for the declared build where the entry has such a list
+    /// ([`CooldownCandidates::with_builds`]). Candidates and a GOSSIP
     /// exclusion of another build are dropped, also where `latest` already fits, and the
     /// version GOSSIP excluded is never picked. The entry is borrowed unchanged when nothing
     /// has to change, or when `latest` is of another build and no stable release of the
@@ -85,24 +87,22 @@ impl PackageVersions {
         let wanted = formatter.build_variant(declared.as_str())?;
         let build = |version: &ConcreteVersion| formatter.build_variant(version.as_str());
         let fits = |version: &ConcreteVersion| build(version).is_none_or(|build| build == wanted);
-        let candidates = || {
-            self.cooldown_candidates
-                .entries()
-                .iter()
-                .filter(|entry| fits(&entry.version))
-        };
+        let searched = self.cooldown_candidates.of_build(wanted);
+        let list = searched.unwrap_or(&self.cooldown_candidates);
+        let candidates = || list.entries().iter().filter(|entry| fits(&entry.version));
         let excluded = self.gossip_excluded_version.as_ref();
         let excluded_of_build = || excluded.filter(|version| fits(version)).cloned();
         if fits(&self.latest) {
-            if excluded.is_none_or(fits)
-                && candidates().count() == self.cooldown_candidates.entries().len()
+            if searched.is_none()
+                && excluded.is_none_or(fits)
+                && candidates().count() == list.entries().len()
             {
                 return None;
             }
             return Some(Self {
                 cooldown_candidates: CooldownCandidates::new(
                     candidates().cloned().collect(),
-                    self.cooldown_candidates.end(),
+                    list.end(),
                 ),
                 gossip_excluded_version: excluded_of_build(),
                 ..self.clone()
@@ -396,6 +396,24 @@ mod tests {
         let read = versions.for_declaration(Some(&VersionReq::new("1-b")), &Suffixed);
 
         assert_eq!(read.gossip_excluded_version, Some("4-b".into()));
+    }
+
+    #[test]
+    fn a_build_with_its_own_list_reads_it_and_its_end() {
+        let list = |versions: &[&str], end| {
+            CooldownCandidates::new(versions.iter().map(|v| candidate(v)).collect(), end)
+        };
+        let versions = entry("3-b", &["3-b", "3-a", "2-b", "2-a"]).with_cooldown_candidates(
+            list(&["3-a"], CandidatesEnd::Truncated).with_builds(vec![(
+                BuildVariant::new("b"),
+                list(&["2-b"], CandidatesEnd::Exhausted),
+            )]),
+        );
+
+        let read = versions.for_declaration(Some(&VersionReq::new("1-b")), &Suffixed);
+
+        assert_eq!(offered(&read), ["2-b"]);
+        assert_eq!(read.cooldown_candidates.end(), CandidatesEnd::Exhausted);
     }
 
     #[test]

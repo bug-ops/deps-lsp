@@ -111,7 +111,7 @@ jobs:
         env:
           PROPTEST_CASES: "20000"
 
-  # No checkout here: this job holds `issues: write`, and the other jobs run project proof code.
+  # A separate job: it holds `issues: write` and runs no project code, unlike the proof jobs.
   report-failure:
     name: report-failure
     needs: [formal-build, formal-verify, formal-diff]
@@ -122,25 +122,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
       - name: File or update tracking issue on failure
         run: |
-          # Exported: `gh --jq` takes no `--arg`, so the filter reads it through `env`.
-          export title="formal: scheduled verification run failed"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           body="Scheduled formal verification run ${run_url} failed or was cancelled.
 
           Job results: formal-build \`${BUILD_RESULT}\`, formal-verify \`${VERIFY_RESULT}\`, formal-diff \`${DIFF_RESULT}\`.
 
           This workflow (\`.github/workflows/formal.yml\`) rebuilds and verifies the Lean proofs nightly and runs the differential tests with more cases than on pull requests. See the run log: a \`formal-diff\` failure can be a divergence between the Rust code and the Lean model."
-          # The search is fuzzy, so only an exact title match counts as the existing issue.
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "in:title \"${title}\"" --state open --json number,title --jq 'map(select(.title == env.title)) | .[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --label bug --label testing-infra --label P2
-          fi
+          bash .github/scripts/tracking-issue.sh "formal: scheduled verification run failed" "$body" bug P2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_RESULT: ${{ needs.formal-build.result }}

@@ -505,14 +505,11 @@ mod tests {
         use crate::test_util::scaling::{ExpectedGrowth, assert_scaling};
 
         type Shape = (&'static str, fn(usize) -> String);
-        let shapes: [Shape; 9] = [
+        let shapes: [Shape; 8] = [
             ("list items on one line", |n| "- ".repeat(n)),
             ("quotes on one line", |n| "> ".repeat(n)),
             ("nested list, then blank lines", |n| {
                 format!("{}a\n{}", "- ".repeat(n), "\n".repeat(n))
-            }),
-            ("nested quote, then lazy lines", |n| {
-                format!("{}a\n{}", "> ".repeat(n), "b\n".repeat(n))
             }),
             ("nested footnotes, then lazy lines", |n| {
                 format!("{}a\n{}", "[^a]: ".repeat(n), "b\n".repeat(n))

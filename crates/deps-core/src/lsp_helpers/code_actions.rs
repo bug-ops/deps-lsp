@@ -4207,7 +4207,7 @@ mod tests {
 
     #[test]
     fn test_opt_in_comparator_versions_skips_upper_bounds() {
-        let cases: [(&str, &[&str]); 9] = [
+        let cases: [(&str, &[&str]); 16] = [
             ("<2.0.0-0", &[]),
             ("<=2.0.0-rc.1", &[]),
             ("!=1.0.0-rc1", &[]),
@@ -4217,6 +4217,15 @@ mod tests {
             ("1.0.0 - 2.0.0-rc.1", &["1.0.0"]),
             ("~> 1.0.0.beta1", &["1.0.0.beta1"]),
             ("^1 || >= 2.0.0-beta", &["1", "2.0.0-beta"]),
+            // #2727: clauses written without whitespace read like the spaced ones.
+            (">=2.0.0-dev<3.0.0", &["2.0.0-dev"]),
+            ("<3.0.0>=2.0.0-dev", &["2.0.0-dev"]),
+            ("<=3.0.0>2.0.0-dev", &["2.0.0-dev"]),
+            ("<2.0.0^1.0.0-rc.1", &["1.0.0-rc.1"]),
+            (">=1.0.0-a<2.0.0-rc.1!=1.5.0-b", &["1.0.0-a"]),
+            // A PEP 440 epoch and Gradle's `!!` are not operators.
+            (">=1!2.0rc1<3", &["1!2.0rc1"]),
+            ("1.0.0-rc1!!", &["1.0.0-rc1!!"]),
         ];
         for (requirement, expected) in cases {
             assert_eq!(

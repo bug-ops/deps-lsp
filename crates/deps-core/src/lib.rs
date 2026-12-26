@@ -360,10 +360,7 @@ pub use selection::{
 pub use swr_store::{Recency, Refreshed, SwrPolicy, SwrRead, SwrStore, Upserted};
 pub use tag_index_refresh::{ParseInputKey, RefreshEvent, RefreshEvents, RefreshSender};
 pub use typed_boundary::{ParsedView, TypedParseResult};
-pub use version_matcher::{
-    Pep440Matcher, SemverMatcher, VersionRequirementMatcher, extract_pypi_min_version,
-    normalize_and_parse_version, normalize_operator_spacing,
-};
+pub use version_matcher::normalize_operator_spacing;
 
 /// Re-exported so a caller of [`yaml_scalar_string`] can name `yaml_rust2::Yaml` without
 /// depending on `yaml-rust2` directly — see the "API stability" section above for the
