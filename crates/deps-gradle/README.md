@@ -32,7 +32,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-gradle = "8.0"
+deps-gradle = "9.0"
 ```
 
 > [!IMPORTANT]

@@ -385,6 +385,8 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-014 | THE SYSTEM SHALL NOT read, log, or transmit any embedded URL userinfo (`user:pass@`) or any other credential-shaped value from a `GOPROXY` entry — parsing SHALL reject (per FR-009) rather than strip-and-proceed, so no code path ever holds a credential value in memory. Any warning naming a rejected entry SHALL use a redacted form (userinfo replaced with a fixed marker), matching PyPI's FR-011 (033) precedent | must — security-blocking |
 | FR-015 | THE SYSTEM SHALL document `$GOENV` staleness as a known limitation (edits take effect on next reparse of the affected `go.mod`) rather than add a dedicated file watcher, mirroring Cargo's FR-013, npm's FR-016, and PyPI's FR-012 resolution | must — the choice itself, not a specific mechanism, is mandatory |
 | FR-016 | Package-name search/completion for a dependency resolved to a non-default `GOPROXY` chain or `GOPRIVATE`-routed `direct` SHALL no-op rather than error or query `proxy.golang.org`, mirroring 032's FR-011 and 033's FR-014 | must |
+| FR-017 | Added later: a module that is private, or whose routing cannot be determined, SHALL NOT be sent to the public proxy by name-only lookups either (#2599, PR #2609, [[110-mcp-library-docs/spec]]) | must |
+| FR-018 | Added later: a version whose `go.mod` declares a module path other than the required one SHALL NOT be offered by code actions or written by `update` (#2595, #2618, #2630; PRs #2628, #2638, #2661) | must |
 
 ## 4. Non-Functional Requirements
 

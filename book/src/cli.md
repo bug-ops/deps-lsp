@@ -43,15 +43,15 @@ vars — see [GitHub Action](github-action.md)), so running `deps-cli` directly 
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:9 check
 ```
 
 Mount the directory you want to scan at `/workspace`, then pass any normal `deps-cli`
 subcommand and flags after `check` — table output by default, or `--format json`/
 `--format sarif` as described under [Output formats](#output-formats). The image is
 Alpine-based, built for `linux/amd64` and `linux/arm64`, and tagged `latest`, major (`X`),
-minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:8` tracks the
-latest `8.x.y` release. The GitHub Action itself pins an image digest instead (see
+minor (`X.Y`), and exact (`X.Y.Z`) — `ghcr.io/bug-ops/deps-lsp-github-action:9` tracks the
+latest `9.x.y` release. The GitHub Action itself pins an image digest instead (see
 [Image tags](github-action.md#image-tags-and-supply-chain-hardening)).
 
 ## Usage
@@ -134,7 +134,7 @@ subcommands. Paths default to the current directory when none are given to `chec
 
 `--fail-on` takes a comma-separated list of: `outdated`, `yanked`, `vulnerable`,
 `unsatisfiable`, `mutable-ref`, `sha-comment-mismatch`, `unknown-ref`, `license`, `deprecated`,
-`quarantined`, `other`. It defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted;
+`quarantined`, `unchecked`, `other`. It defaults to `vulnerable,yanked,unsatisfiable,quarantined` when omitted;
 an explicit `--fail-on` replaces that default list rather than extending it. `quarantined` selects
 packages whose registry reports a quarantine status (such as PyPI's PEP 792 `quarantined`
 `project-status`), and is included in the default policy. `sha-comment-mismatch` selects SHA pins
@@ -471,8 +471,8 @@ only.
 
 `[gossip] enabled = true` is honored by `check` and `update` when loaded from an explicit
 `--config` (see [deps.dev GOSSIP signals](cross-ecosystem/gossip-signals.md)); an auto-discovered
-`deps.toml` has it reset to `false`. With it on, one manifest can take several batch requests to
-deps.dev, because a held release leads to a question about older ones. `[typosquat]` has no effect in `deps-cli` at all: the
+`deps.toml` has it reset to `false`. With it on, package names and version numbers are sent to
+deps.dev, and one manifest can take several batch requests, because a held release leads to a question about older ones. `[typosquat]` has no effect in `deps-cli` at all: the
 typosquat diagnostic is `deps-lsp` only, and a non-default `[typosquat]` section prints a
 "has no effect" warning even for an explicit `--config`.
 

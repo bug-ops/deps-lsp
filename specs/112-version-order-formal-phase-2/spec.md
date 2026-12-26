@@ -5,7 +5,7 @@ tags:
   - spec
   - formal
 created: 2026-12-24
-status: draft
+status: approved
 related:
   - "[[MOC-specs]]"
   - "[[constitution]]"
@@ -373,6 +373,6 @@ THEN no theorem depends on sorry or on an axiom outside propext, Classical.choic
 
 ## 11. Success criteria
 
-- [ ] VORD-006 to VORD-012 approved by a human and proved without `sorry`.
-- [ ] VORD-001 to VORD-005 approved again with the new digest.
-- [ ] `formal` jobs green, 5000 cases per op on pull requests, 20000 nightly.
+- [x] VORD-006 to VORD-012 approved by a human and proved without `sorry`.
+- [x] VORD-001 to VORD-005 approved again with the new digest.
+- [x] `formal` jobs green, 5000 cases per op on pull requests, 20000 nightly.

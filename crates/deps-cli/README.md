@@ -131,7 +131,7 @@ the Action's own `check --format sarif` contract, so override it to run `deps-cl
 
 ```bash
 docker run --rm -v "$PWD:/workspace" -w /workspace \
-  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:8 check
+  --entrypoint deps-cli ghcr.io/bug-ops/deps-lsp-github-action:9 check
 ```
 
 `linux/amd64` and `linux/arm64` only. Tags: `latest`, `X`, `X.Y`, `X.Y.Z` — see
@@ -147,11 +147,12 @@ cargo install --path crates/deps-cli
 
 ### As a workspace dependency
 
-To drive the `check` pipeline programmatically:
+To drive the `check` pipeline programmatically (the `runtime` and `update::run` modules and
+`report::inspect_manifest`):
 
 ```toml
 [dependencies]
-deps-cli = "8.0"
+deps-cli = "9.0"
 ```
 
 > [!IMPORTANT]
@@ -353,7 +354,7 @@ a Docker-based action. It writes a SARIF file but does not upload it — wire
 tag rather than `@main` — see the action's own README for why:
 
 ```yaml
-- uses: bug-ops/deps-lsp/crates/github-action@v8.0.0
+- uses: bug-ops/deps-lsp/crates/github-action@v9.0.0
   id: deps-check
   with:
     fail-on: vulnerable,yanked,unsatisfiable,quarantined
@@ -397,7 +398,7 @@ mutable_ref_pin_enabled = true
 cooldown_secs = 259200 # 3 days, Dependabot's default
 
 [gossip]
-enabled = false # opt-in deps.dev cooldown signals; explicit --config only
+enabled = false # opt-in deps.dev cooldown signals (sends names and versions); explicit --config only
 
 [update]
 ignore = [{ name = "tokio", update_types = ["major"] }] # honored only via --config

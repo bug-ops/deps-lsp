@@ -12,6 +12,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
+- **Documentation source** — the `nuspec` module reads a release's metadata for `deps-mcp`'s `library_docs`
 - **XML parsing** — Parse `PackageReference` (`Include` and `Update`, attribute and child-element form, plus `VersionOverride` and unconditional `Remove` demotion), `PackageVersion`, `GlobalPackageReference`, `PackageDownload` and `packages.config` entries with byte-accurate position tracking via the `quick-xml` SAX reader
 - **Import following** — literal relative and `$(MSBuildThisFileDirectory)` `.props`/`.targets` imports are checked; imports that cannot be followed are reported as not checked, and editing an imported file refreshes the importing project
 - **Conditional versions** — with a conditional `<Version>` child and several candidates, every candidate is a dependency scanned for vulnerabilities; empty, undecodable or `$(Property)` candidates collapse into one "not checked" entry; without a conditional child the last `<Version>` decides; items with several candidates are flagged per candidate but never rewritten by bulk updates (use the per-position quick fix)
@@ -34,7 +35,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-nuget = "8.0"
+deps-nuget = "9.0"
 ```
 
 ## Usage

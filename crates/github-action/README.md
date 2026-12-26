@@ -17,7 +17,7 @@ after it in your own workflow.
 > the image tag instead (see below).
 
 > [!TIP]
-> Pin `uses:` to a released tag (e.g. `@v8.0.0`) rather than `@main` — `main` is a mutable ref,
+> Pin `uses:` to a released tag (e.g. `@v9.0.0`) rather than `@main` — `main` is a mutable ref,
 > so a workflow pinned to it re-runs whatever is currently on that branch, including unreviewed
 > or in-progress changes. Check the [releases page](https://github.com/bug-ops/deps-lsp/releases)
 > for the latest tag.
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: bug-ops/deps-lsp/crates/github-action@v8.0.0
+      - uses: bug-ops/deps-lsp/crates/github-action@v9.0.0
         id: deps-check
         with:
           fail-on: vulnerable,yanked,unsatisfiable
@@ -64,8 +64,8 @@ to reference the action by tag directly, then opens a pull request against `main
 `action.yml` at the newly published image's digest. A maintainer needs to review and merge that
 PR (checks don't run automatically on a PR opened by the default `GITHUB_TOKEN`, so it isn't
 merged automatically) for the action's own reference to catch up to the release. As a result,
-`action.yml` at a release tag still pins the previous release's image: `@v8.0.0` runs image 7.0.0.
-To run image 8.0.0 through the action, pin `uses:` to the full SHA of the `main` commit that
+`action.yml` at a release tag still pins the previous release's image: `@v9.0.0` runs image 8.0.0.
+To run image 9.0.0 through the action, pin `uses:` to the full SHA of the `main` commit that
 repoints the digest to it.
 
 Every image is scanned with [Trivy](https://github.com/aquasecurity/trivy) for CRITICAL/HIGH

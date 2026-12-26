@@ -3,6 +3,8 @@
 Before submitting a PR for a new ecosystem:
 
 - [ ] Error types with conversions to `deps_core::DepsError`
+- [ ] `recognises_bounded_requirement` overridden, so unknown requirement syntax is never rewritten
+  or reported outdated
 - [ ] Every public type prefixed with `<Ecosystem>` (`NpmDependency`, not `Dependency`) — see
       Step 3
 - [ ] Types implementing `Dependency` and `Version` traits (with `source()` method)

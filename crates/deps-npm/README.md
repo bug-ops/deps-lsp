@@ -29,7 +29,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-npm = "8.0"
+deps-npm = "9.0"
 ```
 
 > [!IMPORTANT]

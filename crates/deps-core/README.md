@@ -24,6 +24,8 @@ This crate provides the shared infrastructure used by all ecosystem-specific cra
 - **`interval::VersionRange`, `lsp_helpers::BoundedVersionReq` and `MatchedSpans`** — shared bounded-interval requirement matching and oversized-requirement gating, so every ecosystem rejects unsatisfiable or pathological ranges the same way
 - **`policy_config::{GossipConfig, TyposquatConfig}`** — opt-in deps.dev GOSSIP-signal and typosquat-similarity settings (both default off), plus shared `MAX_COOLDOWN` / `FETCH_TIMEOUT_CEILING` constants
 - **Advisory exemptions** — operator-controlled exemption entries replace a matching advisory with an `advisory-exempted` notice (`DiagnosticKind::AdvisoryExempted`); confirmed malware is never exemptible
+- **`library_docs` and `packagist` modules** — version-exact library documentation (types, structured-source parsers and the sanitising text pipeline) and Packagist minified-metadata expansion, shared by the Composer client and `library_docs`
+- **`search_gate` module** — `SearchGate` decides whether typed text may reach a public package search; only its `PublicQuery` is accepted by `Registry::search`
 - **`LockFileProvider` trait** — Abstract lock file parsing for resolved versions, including `locate_lockfile_with_gaps` (`LockfileLocation`) and `load_resolved_versions_with_gaps` (`LockfileOutcome`)
 - **Generic LSP handlers** — `generate_inlay_hints`, `generate_hover`, `generate_code_actions`, `generate_diagnostics_from_cache`, `collect_update_all_edits` (scoped by `UpdateScope`), and `update_all_lens`, taking a bundled `VersionData` (cached + resolved version maps) to avoid swapping same-typed arguments at call sites
 - **`collect_update_all_edits`** — batch `TextEdit`s bringing every safely-editable outdated dependency to latest, shared across all ecosystems; guards against rewriting a `version_range` that isn't actually the version literal (`IndirectVersion`, `NameSpan`, property references, DSL variables, catalog aliases, synthesized range bounds)
@@ -47,7 +49,7 @@ This crate provides the shared infrastructure used by all ecosystem-specific cra
 
 ```toml
 [dependencies]
-deps-core = "8.0"
+deps-core = "9.0"
 ```
 
 > [!IMPORTANT]

@@ -129,6 +129,22 @@ would be a fabricated stub existing only to pass this check) and `deps-deno`/`de
 single struct the check's assumptions fit) are exempt, with the exact reasoning in
 `deps_core::Registry`'s own doc.
 
+## Requirement Recognition and Package Search
+
+- `RequirementGate::recognise_requirement` returns a `RecognisedRequirement` or `None`; the render
+  methods that take the declared requirement text accept only the former (see
+  [Step 8](step-8-formatter.md#requirement-recognition)).
+- `Registry::search` and `complete_package_names_generic` take a `&PublicQuery`, which only a
+  `SearchGate` produces. `completions` receives the `&SearchGate`, so a name that routing keeps off
+  the public registry is never searched there.
+
+## Version Order and Formal Model
+
+Version ordering and range matching of Maven, NuGet, Bundler, Composer, Go, Gradle, Dart, Swift and
+PEP 440 are modelled in Lean 4 under `formal/`. A change to that behaviour must keep the model and
+its differential tests in step, see
+[Formal verification](https://github.com/bug-ops/deps-lsp/blob/main/CONTRIBUTING.md#formal-verification).
+
 ## Parse & Invalid-Declaration Budgets (`DependencyBudget` / `InvalidDeclarationBudget`)
 
 Parsers bound retained dependencies with `DependencyBudget::new(MAX_DEPENDENCIES_PER_DOCUMENT)` and

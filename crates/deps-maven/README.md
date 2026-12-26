@@ -12,6 +12,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ## Features
 
+- **Documentation source** — the `pom` module reads the published POM for `deps-mcp`'s `library_docs`
 - **XML parsing** — Parse `pom.xml` with byte-accurate position tracking via the `quick-xml` SAX reader
 - **Dependency sections** — Handle `<dependencies>`, `<dependencyManagement>`, `<parent>` coordinates (`${project.parent.*}` and `${pom.*}`), and `<build><plugins>` blocks, including plugin `<dependencies>`; a `<plugin>` without `<groupId>` is checked under `org.apache.maven.plugins`, and entity/CDATA coordinates are read
 - **Skipped-declaration warnings** — a malformed declaration or a wrong-typed dependency section is reported as a warning instead of being dropped silently
@@ -26,7 +27,7 @@ This crate is part of the [deps-lsp](https://github.com/bug-ops/deps-lsp) worksp
 
 ```toml
 [dependencies]
-deps-maven = "8.0"
+deps-maven = "9.0"
 ```
 
 > [!IMPORTANT]
