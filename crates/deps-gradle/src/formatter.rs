@@ -406,7 +406,12 @@ impl DiagnosticMessages for GradleFormatter {}
 
 impl DiagnosticPolicy for GradleFormatter {}
 
-impl SourcePolicy for GradleFormatter {}
+impl SourcePolicy for GradleFormatter {
+    /// The operator's mirror (#2669) is the only alternate source a Gradle dependency gets.
+    fn resolves_alternate_registry(&self) -> bool {
+        true
+    }
+}
 
 impl OsvNaming for GradleFormatter {
     /// Gradle resolves Maven artifacts, so it picks their builds as Maven does.

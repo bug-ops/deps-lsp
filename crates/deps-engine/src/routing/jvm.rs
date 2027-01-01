@@ -713,11 +713,24 @@ fn is_script(name: &str) -> bool {
         || name.ends_with(".gradle.kts")
 }
 
-pub(super) fn gradle_operator(oracle: &RoutingOracle) -> Finding {
-    GRADLE_VARIABLES
-        .into_iter()
-        .chain(JVM_VARIABLES)
-        .find_map(|name| judged(oracle, name, gradle_options))
+/// Where Gradle's default repositories are moved: to the mirror the operator names for this tool,
+/// which stands for whatever init scripts and JVM options say, else away from the public registry.
+pub(super) fn gradle_route(oracle: &RoutingOracle) -> OperatorRoute {
+    route_of(gradle_operator(oracle), || {
+        OperatorIndex::from_env(oracle.env.as_ref(), IndexVariable::GradleMirror)
+    })
+}
+
+/// The first of the mirror variable, the JVM options and the init scripts that speaks against the
+/// public repositories.
+fn gradle_operator(oracle: &RoutingOracle) -> Finding {
+    judged(oracle, IndexVariable::GradleMirror.name(), |_| Evidence::Rerouted)
+        .or_else(|| {
+            GRADLE_VARIABLES
+                .into_iter()
+                .chain(JVM_VARIABLES)
+                .find_map(|name| judged(oracle, name, gradle_options))
+        })
         .or_else(|| finding(OperatorSetting::GradleInitScript, init_scripts(oracle)))
 }
 
@@ -1081,5 +1094,80 @@ mod tests {
                 "{variable}"
             );
         }
+    }
+
+    const MIRROR_VARIABLE: &str = "DEPS_LSP_GRADLE_MIRROR";
+
+    fn gradle_route_with(variables: &[(&str, &str)], init: Option<&str>) -> OperatorRoute {
+        let [user, system] = [(); 2].map(|()| tempfile::tempdir().expect("temp dir"));
+        if let Some(init) = init {
+            let dir = user.path().join(".gradle/init.d");
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(dir.join("mirror.gradle"), init).expect("file");
+        }
+        let env = variables.iter().fold(MapEnv::new(), |env, (name, value)| {
+            env.with_var(name, value)
+        });
+        let home = OperatorPath::for_test(user.path().to_path_buf());
+        let oracle = RoutingOracle::new(PathBuf::new(), Some(home), Arc::new(env))
+            .with_system_root(system.path().to_path_buf());
+        gradle_route(&oracle)
+    }
+
+    const INIT: &str =
+        "allprojects { repositories { maven { url 'https://other.corp.invalid/m' } } }";
+
+    #[test]
+    fn the_gradle_mirror_variable_stands_for_init_scripts_and_jvm_options() {
+        let route = gradle_route_with(
+            &[
+                (MIRROR_VARIABLE, "https://mirror.corp.invalid/maven2/"),
+                ("GRADLE_OPTS", "-Dgradle.user.home=/x"),
+            ],
+            Some(INIT),
+        );
+
+        let OperatorRoute::Index(index) = route else {
+            panic!("{route:?}");
+        };
+        assert_eq!(index.expose_url(), "https://mirror.corp.invalid/maven2");
+        assert_eq!(index.reaches().collect::<Vec<_>>(), [IndexReach::Every]);
+        assert_eq!(index.setting(), &variable(MIRROR_VARIABLE));
+    }
+
+    #[test]
+    fn an_unusable_gradle_mirror_keeps_packages_off_every_repository() {
+        for value in [
+            "http://mirror.corp.invalid/maven2",
+            "not a url",
+            "https://127.0.0.1/maven2",
+            "https://169.254.169.254/maven2",
+            "https://mirror.corp.invalid/maven2?token=x",
+            "${MIRROR}",
+        ] {
+            assert_eq!(
+                gradle_route_with(&[(MIRROR_VARIABLE, value)], None),
+                OperatorRoute::NotPublic(variable(MIRROR_VARIABLE)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_mirror_variable_init_scripts_speak() {
+        for variables in [&[][..], &[(MIRROR_VARIABLE, "")]] {
+            assert_eq!(gradle_route_with(variables, None), OperatorRoute::Default);
+            assert_eq!(
+                gradle_route_with(variables, Some(INIT)),
+                OperatorRoute::NotPublic(OperatorSetting::GradleInitScript)
+            );
+        }
+    }
+
+    #[test]
+    fn the_gradle_mirror_variable_is_private_to_the_oracle_and_leaves_maven_alone() {
+        let mirror = "https://mirror.corp.invalid/maven2";
+        assert!(private(EcosystemId::Gradle, MIRROR_VARIABLE, mirror));
+        assert!(!private(EcosystemId::Maven, MIRROR_VARIABLE, mirror));
     }
 }

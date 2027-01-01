@@ -753,13 +753,13 @@ pub fn process_operator_routes(env: Arc<dyn EnvSource + Send + Sync>) -> Operato
 impl OperatorRouting for OperatorConfig {
     fn judge(&self, ecosystem: EcosystemId, project: Option<&Path>) -> OperatorRoute {
         let oracle = &self.oracle;
-        let found = match ecosystem {
-            EcosystemId::Pypi => return python::route(oracle, project),
-            EcosystemId::Dart => return packages::dart_route(oracle),
-            EcosystemId::Bundler => return packages::bundler_route(oracle, project),
-            EcosystemId::Composer => return packages::composer_route(oracle, project),
-            EcosystemId::Maven => return jvm::maven_route(oracle, project),
-            EcosystemId::Gradle => jvm::gradle_operator(oracle),
+        match ecosystem {
+            EcosystemId::Pypi => python::route(oracle, project),
+            EcosystemId::Dart => packages::dart_route(oracle),
+            EcosystemId::Bundler => packages::bundler_route(oracle, project),
+            EcosystemId::Composer => packages::composer_route(oracle, project),
+            EcosystemId::Maven => jvm::maven_route(oracle, project),
+            EcosystemId::Gradle => jvm::gradle_route(oracle),
             // The Cargo, npm, Deno and NuGet parsers read the operator's configuration
             // themselves, Go applies `GOPRIVATE` and `GOPROXY` at lookup, and the others have
             // no setting that moves their registry.
@@ -771,9 +771,8 @@ impl OperatorRouting for OperatorConfig {
             | EcosystemId::Swift
             | EcosystemId::GithubActions
             | EcosystemId::GitlabCi
-            | EcosystemId::PreCommit => None,
-        };
-        route_of(found, || None)
+            | EcosystemId::PreCommit => OperatorRoute::Default,
+        }
     }
 }
 

@@ -50,6 +50,8 @@ An operator-owned file is one located through the user's home directory or an **
 - **FR-009**: Cargo shall classify an index URL by FR-001 against the URLs declared in `$CARGO_HOME/config.toml` (`[registries]` and `[source]` sparse terminals) and in every `CARGO_REGISTRIES_*_INDEX` variable of the process environment, whichever file, alias or manifest field named the URL. The operator set does not depend on the manifest being parsed. A relative `CARGO_HOME` is not operator-owned.
 - **FR-010**: Cargo shall decide a registry credential separately from egress, and bind it to a URL the operator declared: a token declared with a `$CARGO_HOME` registry or a `CARGO_REGISTRIES_*` variable is sent to that URL, whichever alias, `[source]` chain or manifest field names it, and to no other URL. Where two aliases give one URL different tokens, the alias that sorts first wins. The outcome shall not depend on registration order or on which manifest is parsed.
 
+- **FR-012**: The operator declarations of the operator-index tier include `DEPS_LSP_GRADLE_MIRROR`, which only this project reads ([[033-pypi-private-index-support/spec#Amendment r7: Gradle mirror variable (#2669)|033 FR-033]]).
+
 ## 3. Decisions and residual risks
 
 - **Accepted relaxation (S3)**: an operator-declared host that resolves to a private address becomes reachable under `public_only`. The operator wrote the URL; the rule makes that provenance impossible for a repository to plant.

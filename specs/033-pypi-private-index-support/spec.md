@@ -528,6 +528,14 @@ Approved by the user. No credential is read or sent.
 
 Project-level files (`.bundle/config`, `.mvn`, a virtualenv `pip.conf`), Gradle init scripts, pip and uv extra indexes and authenticated indexes stay unresolved.
 
+## Amendment r7: Gradle mirror variable (#2669)
+
+Gradle has no variable for a mirror, and init scripts are code this project does not interpret, so the operator names the mirror for this tool alone. No credential is read or sent by this amendment.
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-033 | `deps-lsp` and `deps-cli` SHALL read `DEPS_LSP_GRADLE_MIRROR`. A value that passes FR-017 names the mirror of every Gradle dependency of a default repository, Google and Plugin Portal coordinates included: versions come from the mirror, and no public repository, licence, advisory or deps.dev request names such a dependency. It stands for whatever init scripts and JVM options say (superseding r6's exclusion of init scripts for these dependencies). A set value that does not pass keeps them unresolved with a notice naming the variable. Repositories a build declares itself are judged as before. No `deps.toml` key and no LSP option takes this value. For `deps-mcp` a set variable is a reroute: nothing is requested ([[109-mcp-server/spec#FR-020\|109 FR-020]]) | must, security |
+
 ## 10. See Also
 
 - [[constitution]] — project principles (not yet created for this project; cross-check against `.claude/rules/*.md` instead)

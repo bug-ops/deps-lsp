@@ -158,6 +158,9 @@ pub enum IndexVariable {
     PubHostedUrl,
     /// `MAVEN_REPO_CENTRAL`.
     MavenRepoCentral,
+    /// `DEPS_LSP_GRADLE_MIRROR`, which only this tool reads: Gradle itself has no variable for a
+    /// mirror (#2669).
+    GradleMirror,
 }
 
 impl IndexVariable {
@@ -181,14 +184,17 @@ impl IndexVariable {
             Self::PipenvPypiMirror => "PIPENV_PYPI_MIRROR",
             Self::PubHostedUrl => "PUB_HOSTED_URL",
             Self::MavenRepoCentral => "MAVEN_REPO_CENTRAL",
+            Self::GradleMirror => "DEPS_LSP_GRADLE_MIRROR",
         }
     }
 
     const fn reach(self) -> IndexReach {
         match self {
-            Self::PipIndexUrl | Self::UvIndexUrl | Self::UvDefaultIndex | Self::PubHostedUrl => {
-                IndexReach::Every
-            }
+            Self::PipIndexUrl
+            | Self::UvIndexUrl
+            | Self::UvDefaultIndex
+            | Self::PubHostedUrl
+            | Self::GradleMirror => IndexReach::Every,
             Self::MavenRepoCentral => IndexReach::CentralRepository,
             Self::PdmPypiUrl => IndexReach::Pdm,
             Self::PipenvPypiMirror => IndexReach::Pipenv,
@@ -203,7 +209,8 @@ impl IndexVariable {
             | Self::PdmPypiUrl
             | Self::PipenvPypiMirror
             | Self::PubHostedUrl
-            | Self::MavenRepoCentral => |value| vec![value.trim()],
+            | Self::MavenRepoCentral
+            | Self::GradleMirror => |value| vec![value.trim()],
             Self::UvDefaultIndex => |value| vec![without_index_name(value.trim())],
         }
     }

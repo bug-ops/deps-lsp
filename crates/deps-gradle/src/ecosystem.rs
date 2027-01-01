@@ -73,7 +73,8 @@ impl GradleEcosystem {
     }
 
     /// Keeps packages the operator's settings reroute away from the public registry: parsed
-    /// registry dependencies become unresolved when `routes` says so (#2614).
+    /// registry dependencies become unresolved when `routes` says so (#2614), or are looked up at
+    /// the mirror it names (#2669).
     #[must_use]
     pub fn with_operator_routing(
         mut self,
@@ -399,10 +400,11 @@ impl TypedEcosystem for GradleEcosystem {
                 &self.settings_catalogs,
                 self.remote_scripts.get(),
             )?;
-            self.operator_routes.apply(
+            self.operator_routes.apply_with_index(
                 deps_core::EcosystemId::Gradle,
                 uri,
                 result.dependencies.iter_mut().map(|dep| &mut dep.source),
+                |index, reporter| self.registry.register_operator_index(index, reporter),
             );
             Ok(result)
         })
@@ -682,6 +684,59 @@ dependencies {
         );
         assert!(ecosystem.watched_config_changed(std::path::Path::new("/work/gradle.properties")));
         assert!(!ecosystem.watched_config_changed(std::path::Path::new("/work/Unread.kt")));
+    }
+
+    /// A mirrored dependency leaves the public repositories and their licence and advisory lookups.
+    #[tokio::test]
+    async fn operator_mirror_takes_the_registry_dependencies_off_the_public_repositories() {
+        use deps_core::net_policy::MapEnv;
+        use deps_core::operator_routing::{
+            IndexVariable, OperatorIndex, OperatorRoute, OperatorRoutes, OperatorRouting,
+        };
+
+        #[derive(Debug)]
+        struct Mirrored;
+
+        impl OperatorRouting for Mirrored {
+            fn judge(
+                &self,
+                _: deps_core::EcosystemId,
+                _: Option<&std::path::Path>,
+            ) -> OperatorRoute {
+                let env = MapEnv::new()
+                    .with_var("DEPS_LSP_GRADLE_MIRROR", "https://mirror.corp.invalid/maven2");
+                let index = OperatorIndex::from_env(&env, IndexVariable::GradleMirror);
+                OperatorRoute::Index(index.unwrap())
+            }
+        }
+
+        let routes = OperatorRoutes::new(Arc::new(Mirrored)).with_index_queries();
+        let ecosystem = GradleEcosystem::new(make_cache()).with_operator_routing(routes);
+        let content = "dependencies { implementation 'com.corp:zzcorp:1.0.0' }\n";
+        let uri = deps_core::test_util::test_uri("/project/build.gradle");
+
+        let parsed = ecosystem.parse(content, &uri).await.unwrap();
+
+        let source = &parsed.dependencies[0].source;
+        let formatter = deps_core::Ecosystem::formatter(&ecosystem);
+        assert!(
+            !formatter.source_is_public_registry_content(source),
+            "{source:?}"
+        );
+        assert!(formatter.can_resolve_source(source), "{source:?}");
+        let endpoint = deps_core::Registry::endpoint_for(
+            ecosystem.registry.as_ref(),
+            &deps_core::PackageName::new("com.corp:zzcorp"),
+            source,
+        );
+        assert_ne!(
+            endpoint,
+            deps_core::Registry::endpoint_for(
+                ecosystem.registry.as_ref(),
+                &deps_core::PackageName::new("com.corp:zzcorp"),
+                &deps_core::parser::DependencySource::Registry,
+            )
+        );
     }
 
     #[tokio::test]
