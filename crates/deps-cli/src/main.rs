@@ -85,6 +85,7 @@ fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersiste
 
 /// The directories of the `checked` paths, out of which no login is read and no program run.
 fn checked_folders(checked: &[PathBuf]) -> WorkspaceFolders {
+    // ASSUMPTION: the checked paths are the workspace, there being no folder to open.
     let folder = |path: &PathBuf| {
         if path.is_dir() {
             return path.clone();

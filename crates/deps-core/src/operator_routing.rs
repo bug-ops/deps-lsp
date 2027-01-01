@@ -20,9 +20,13 @@ pub mod endpoint;
 mod keyring;
 mod login;
 pub mod pip_files;
+mod search;
 
 pub use access::{LoginPrompts, WorkspaceFolders};
 pub use login::{AuthenticatePolicy, CredentialSources, KeyringUse, ToolLogin};
+pub use search::{
+    ExtraEntry, ExtraIndexVariable, IndexSearch, MAX_SEARCH_MEMBERS, PublicIndex, SearchOrder,
+};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
@@ -122,6 +126,8 @@ pub enum OperatorRoute {
     NotPublic(OperatorSetting),
     /// The settings replace the default index with this one and do nothing else.
     Index(OperatorIndex),
+    /// The settings have several indexes searched for each package, and do nothing else.
+    Search(IndexSearch),
 }
 
 impl OperatorRoute {
@@ -142,6 +148,7 @@ impl OperatorRoute {
             Self::Default => None,
             Self::NotPublic(setting) => Some(setting),
             Self::Index(index) => Some(index.setting()),
+            Self::Search(search) => Some(search.setting()),
         }
     }
 }
@@ -1394,8 +1401,8 @@ impl OperatorRoutes {
 
     /// Where `ecosystem`'s packages go, as [`OperatorRouting::judge`] says it. Without
     /// [`Self::with_index_queries`], an [`OperatorRoute::Index`] is answered as
-    /// [`OperatorRoute::NotPublic`] with its setting, and so is one with a login in its URL
-    /// unless the handle has [`Self::with_full_index_access`].
+    /// [`OperatorRoute::NotPublic`] with its setting. Without [`Self::with_full_index_access`],
+    /// so are one with a login in its URL and every [`OperatorRoute::Search`].
     ///
     /// Blocking: it reads files.
     #[must_use]
@@ -1417,6 +1424,12 @@ impl OperatorRoutes {
                 }
                 IndexQueries::Anonymous => OperatorRoute::Index(index.anonymous()),
                 IndexQueries::WithLogins(_) => OperatorRoute::Index(index),
+            },
+            OperatorRoute::Search(search) => match &self.index_queries {
+                IndexQueries::Withheld | IndexQueries::Anonymous => {
+                    OperatorRoute::NotPublic(search.setting().clone())
+                }
+                IndexQueries::WithLogins(_) => OperatorRoute::Search(search),
             },
             route @ (OperatorRoute::Default | OperatorRoute::NotPublic(_)) => route,
         }
@@ -1577,7 +1590,8 @@ impl OperatorRoutes {
     /// Like [`Self::apply`], for an ecosystem that looks packages up at an operator's index:
     /// under an [`OperatorRoute::Index`] the registry sources become the
     /// [`DependencySource::AlternateRegistry`] that `register` answers with for that index.
-    /// When it answers `None` they become unresolved, as under any other reroute.
+    /// When it answers `None`, and under an [`OperatorRoute::Search`], they become
+    /// unresolved, as under any other reroute.
     ///
     /// Blocking: it reads files.
     ///
@@ -1619,7 +1633,7 @@ impl OperatorRoutes {
         };
         let key = match &route {
             OperatorRoute::Index(index) => register(index, self.index_reporter(ecosystem, index)),
-            OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) | OperatorRoute::Search(_) => None,
         };
         let moved = if let Some(index) = key {
             DependencySource::AlternateRegistry {

@@ -127,6 +127,17 @@ fn sets_nothing(content: &str) -> bool {
         .all(|line| line.is_empty() || line.starts_with('#'))
 }
 
+/// What a netrc that cannot be read does to a request.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) enum UnreadableNetrc {
+    /// The index is asked without a login, as pip and uv do.
+    #[default]
+    AskWithout,
+    /// No request is made: the answer of an index in a search decides whether the next one
+    /// hears the name.
+    Refuse,
+}
+
 /// The logins of one index and where to look for them.
 #[derive(Clone)]
 pub(super) struct IndexCredentials {
@@ -135,6 +146,7 @@ pub(super) struct IndexCredentials {
     sources: CredentialSources,
     /// Without it nothing is sent.
     access: Option<LoginAccess>,
+    pub(super) unreadable_netrc: UnreadableNetrc,
 }
 
 /// The URL may hold a secret in its path.
@@ -151,6 +163,7 @@ impl IndexCredentials {
             own: index.own_login().cloned(),
             sources: index.sources().clone(),
             access,
+            unreadable_netrc: UnreadableNetrc::default(),
         }
     }
 
@@ -269,7 +282,10 @@ impl IndexCredentials {
         let netrc_unavailable = match self.netrc(access) {
             NetrcAnswer::Login(login) => return Ok(Sent::Netrc(login).into()),
             NetrcAnswer::Missing => false,
-            NetrcAnswer::Unavailable => true,
+            NetrcAnswer::Unavailable => match self.unreadable_netrc {
+                UnreadableNetrc::AskWithout => true,
+                UnreadableNetrc::Refuse => return Err(Refusal::LoginUnavailable),
+            },
         };
         let mut found = self.held(access, None);
         let required = self.sources.authenticate == AuthenticatePolicy::Always;
@@ -300,7 +316,7 @@ impl IndexCredentials {
                 let user = key.user.as_ref().map(Redacted::expose_secret);
                 self.ask(access, user).await?
             }
-            // A login the operator wrote out is final.
+            // ASSUMPTION: a login the operator wrote out is final, so no other source replaces it.
             Sent::Netrc(_) => None,
             Sent::Own(login) if login.has_password() => None,
             Sent::Own(_) | Sent::Nothing => match self.sources.keyring {
@@ -507,6 +523,7 @@ mod tests {
                 env = env.with_var("NETRC", &text(netrc));
             }
             IndexCredentials {
+                unreadable_netrc: UnreadableNetrc::default(),
                 url,
                 own: None,
                 sources: CredentialSources::in_home(Some(&self.home()))
@@ -623,6 +640,25 @@ mod tests {
         let (result, refusal) = lookup(&credentials, &HttpCache::new(), &url).await;
 
         assert!(result.is_err());
+        assert_eq!(refusal, Some(Refusal::LoginUnavailable));
+        index.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_index_of_a_uv_search_is_not_asked_while_its_login_is_unknown() {
+        let machine = Machine::new();
+        machine.folders.set(vec![machine.path("project")]);
+        let netrc = machine.path("project/netrc");
+        std::fs::write(&netrc, "default login u password p\n").unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let index = server.mock("GET", "/simple").expect(0).create_async().await;
+        let url = format!("{}/simple", server.url());
+        let mut credentials = machine.credentials(url.clone(), Some(&netrc));
+        credentials.unreadable_netrc = UnreadableNetrc::Refuse;
+
+        let (result, refusal) = lookup(&credentials, &HttpCache::new(), &url).await;
+
+        assert_eq!(result.unwrap_err().http_status(), Some(401));
         assert_eq!(refusal, Some(Refusal::LoginUnavailable));
         index.assert_async().await;
     }

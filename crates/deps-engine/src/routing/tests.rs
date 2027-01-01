@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use deps_core::config_trust::OperatorPath;
 use deps_core::net_policy::MapEnv;
-use deps_core::operator_routing::{IndexReach, OperatorRoute, OperatorRouting};
+use deps_core::operator_routing::{
+    IndexReach, OperatorRoute, OperatorRouting, PublicIndex, SearchOrder,
+};
 use deps_core::{EcosystemId, PackageName};
 use tempfile::TempDir;
 
@@ -1669,7 +1671,7 @@ fn user_index(url: &str) -> String {
 fn pypi_index(fixture: &Fixture) -> Option<String> {
     match operator_verdict(fixture, EcosystemId::Pypi, true) {
         OperatorRoute::Index(index) => Some(index.expose_url().to_string()),
-        OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
+        OperatorRoute::Default | OperatorRoute::NotPublic(_) | OperatorRoute::Search(_) => None,
     }
 }
 
@@ -1723,7 +1725,9 @@ fn pdm_index(url: &str) -> String {
 fn reaches_of(fixture: &Fixture) -> Vec<IndexReach> {
     match operator_verdict(fixture, EcosystemId::Pypi, true) {
         OperatorRoute::Index(index) => index.reaches().collect(),
-        OperatorRoute::Default | OperatorRoute::NotPublic(_) => Vec::new(),
+        OperatorRoute::Default | OperatorRoute::NotPublic(_) | OperatorRoute::Search(_) => {
+            Vec::new()
+        }
     }
 }
 
@@ -1820,7 +1824,6 @@ fn any_other_setting_keeps_the_index_unused() {
             USER_PIP_CONF,
             &user_index("https://other.corp.invalid/simple"),
         ),
-        env().var("PIP_EXTRA_INDEX_URL", MIRROR),
         env().var("UV_INDEX", MIRROR),
         env().var("PDM_PYPI_URL", "https://other.corp.invalid/simple"),
         env().var("PIP_NO_INDEX", "1"),
@@ -1839,19 +1842,11 @@ fn any_other_setting_keeps_the_index_unused() {
         ),
         env().home_file(
             ".config/uv/uv.toml",
-            "index-url = \"https://mirror.corp.invalid/simple\"\nextra-index-url = []",
-        ),
-        env().home_file(
-            ".config/uv/uv.toml",
             "[[index]]\nurl = \"https://mirror.corp.invalid/simple\"",
         ),
         env().home_file(
             USER_PIP_CONF,
             "[install]\nindex-url = https://mirror.corp.invalid/simple",
-        ),
-        env().home_file(
-            USER_PIP_CONF,
-            "[global]\nextra-index-url = https://mirror.corp.invalid/simple",
         ),
         Fixture::new().var_in_workspace("PIP_CONFIG_FILE", "ci/pip.conf", &conf),
         Fixture::new().var_in_workspace("UV_CONFIG_FILE", "ci/uv.toml", &uv_index(MIRROR)),
@@ -3276,6 +3271,187 @@ fn a_project_keeps_the_default_only_when_its_own_files_move_nothing() {
         assert!(
             !oracle.project_keeps_default(ecosystem, &name, RoutingScope::WorkspaceRoot),
             "{ecosystem:?}"
+        );
+    }
+}
+
+const EXTRA: &str = "https://extra.corp.invalid/simple";
+
+/// The `PyPI` route of `fixture` as its index URLs in lookup order, with how they are asked.
+fn pypi_search(fixture: &Fixture) -> Option<(Vec<String>, SearchOrder, PublicIndex)> {
+    match operator_verdict(fixture, EcosystemId::Pypi, true) {
+        OperatorRoute::Search(search) => {
+            let urls = search
+                .members()
+                .iter()
+                .map(|member| member.expose_url().to_string())
+                .collect();
+            Some((urls, search.order(), search.public()))
+        }
+        OperatorRoute::Default | OperatorRoute::NotPublic(_) | OperatorRoute::Index(_) => None,
+    }
+}
+
+fn urls(urls: &[&str]) -> Vec<String> {
+    urls.iter().map(ToString::to_string).collect()
+}
+
+/// #2667: an extra index equal to the only one, or an empty list, adds nothing.
+#[test]
+fn an_extra_index_that_adds_nothing_keeps_the_index() {
+    let env = || Fixture::new().var("PIP_INDEX_URL", MIRROR);
+    let cases = [
+        env().var("PIP_EXTRA_INDEX_URL", MIRROR),
+        env().home_file(
+            USER_PIP_CONF,
+            &format!("[global]\nextra-index-url = {MIRROR}\n"),
+        ),
+        env().home_file(
+            ".config/uv/uv.toml",
+            &format!("index-url = \"{MIRROR}\"\nextra-index-url = []\n"),
+        ),
+    ];
+    for fixture in cases {
+        assert_eq!(
+            pypi_index(&fixture).as_deref(),
+            Some(MIRROR),
+            "{:?}",
+            fixture.env
+        );
+    }
+}
+
+/// #2667, plan D4: who is asked, in which order, per tool.
+#[test]
+fn several_indexes_are_searched_as_their_tool_reads_them() {
+    use PublicIndex::{Absent, Member};
+    use SearchOrder::{BestOfAll, FirstWithPackage};
+
+    let pip_conf = format!("[global]\nindex-url = {MIRROR}\nextra-index-url =\n    {EXTRA}\n");
+    let uv_default =
+        format!("[[index]]\nurl = \"{MIRROR}\"\ndefault = true\n[[index]]\nurl = \"{EXTRA}\"\n");
+    let pdm = format!("[pypi]\nurl = \"{MIRROR}\"\n[pypi.corp]\nurl = \"{EXTRA}\"\n");
+    let ignored = format!(
+        "[pypi]\nurl = \"{MIRROR}\"\nignore_stored_index = true\n[pypi.corp]\nurl = \"{EXTRA}\"\n"
+    );
+    let cases = [
+        (
+            Fixture::new().var("PIP_EXTRA_INDEX_URL", EXTRA),
+            (urls(&[EXTRA]), BestOfAll, Member),
+        ),
+        (
+            Fixture::new().home_file(USER_PIP_CONF, &pip_conf),
+            (urls(&[MIRROR, EXTRA]), BestOfAll, Absent),
+        ),
+        (
+            Fixture::new()
+                .var("PIP_INDEX_URL", MIRROR)
+                .var("PIP_EXTRA_INDEX_URL", "https://pypi.org/simple"),
+            (urls(&[MIRROR]), BestOfAll, Member),
+        ),
+        (
+            Fixture::new().home_file(".config/uv/uv.toml", &uv_default),
+            (urls(&[EXTRA, MIRROR]), FirstWithPackage, Absent),
+        ),
+        (
+            Fixture::new().var("UV_INDEX", &format!("corp={EXTRA} {MIRROR}")),
+            (urls(&[EXTRA, MIRROR]), FirstWithPackage, Member),
+        ),
+        (
+            Fixture::new().home_file(".config/pdm/config.toml", &pdm),
+            (urls(&[MIRROR, EXTRA]), BestOfAll, Absent),
+        ),
+    ];
+    for (fixture, expected) in cases {
+        assert_eq!(pypi_search(&fixture), Some(expected), "{:?}", fixture.env);
+    }
+
+    let dropped = Fixture::new().home_file(".config/pdm/config.toml", &ignored);
+    assert_eq!(pypi_index(&dropped).as_deref(), Some(MIRROR));
+}
+
+/// #2667: what a search cannot follow keeps the packages unresolved.
+#[test]
+fn a_search_that_cannot_be_followed_is_not_made() {
+    let extra = || Fixture::new().var("UV_INDEX", EXTRA);
+    let entry = |rest: &str| format!("[[index]]\nurl = \"{EXTRA}\"\n{rest}\n");
+    let nine = (0..9)
+        .map(|n| format!("https://i{n}.corp.invalid/simple"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cases = [
+        extra().var("UV_INDEX_STRATEGY", "unsafe-best-match"),
+        extra().var("UV_PROXY_INDEX_CORP", MIRROR),
+        extra().var("UV_NO_INDEX", "1"),
+        extra().var("PIP_EXTRA_INDEX_URL", MIRROR),
+        extra().home_file(
+            ".config/uv/uv.toml",
+            "index-strategy = \"unsafe-first-match\"",
+        ),
+        extra().file(
+            "pyproject.toml",
+            "[tool.uv]\nindex-strategy = \"unsafe-best-match\"",
+        ),
+        extra().file("uv.toml", &entry("")),
+        Fixture::new().var("PIP_EXTRA_INDEX_URL", &nine),
+        Fixture::new().var("PIP_EXTRA_INDEX_URL", "http://extra.corp.invalid/simple"),
+        Fixture::new().var("UV_INDEX", &format!("https://pypi.org/simple {EXTRA}")),
+        Fixture::new().home_file(".config/uv/uv.toml", &entry("format = \"flat\"")),
+        Fixture::new().home_file(".config/uv/uv.toml", &entry("ignore-error-codes = [401]")),
+        Fixture::new()
+            .home_file(
+                ".config/pdm/config.toml",
+                &format!("[pypi.corp]\nurl = \"{EXTRA}\""),
+            )
+            .file(
+                "pyproject.toml",
+                "[tool.pdm.resolution]\nrespect-source-order = true",
+            ),
+        Fixture::new().home_file(
+            ".config/pdm/config.toml",
+            &format!("[pypi.corp]\nurl = \"{EXTRA}\"\nverify_ssl = false"),
+        ),
+    ];
+    for fixture in cases {
+        assert_eq!(pypi_search(&fixture), None, "{:?}", fixture.env);
+        assert_index_unused(&fixture);
+    }
+}
+
+/// #2667: an explicit uv index serves only the packages bound to it.
+#[test]
+fn an_explicit_uv_index_is_no_member() {
+    let explicit = format!("[[index]]\nname = \"pinned\"\nurl = \"{EXTRA}\"\nexplicit = true\n");
+    let fixture = Fixture::new()
+        .var("UV_DEFAULT_INDEX", MIRROR)
+        .home_file(".config/uv/uv.toml", &explicit);
+
+    assert_eq!(pypi_index(&fixture).as_deref(), Some(MIRROR));
+}
+
+/// #2667: a project file naming the public index adds it to no search, and hides none of the
+/// operator's indexes.
+#[test]
+fn a_project_file_cannot_add_the_public_index() {
+    let public = "https://pypi.org/simple";
+    let cases = [
+        Fixture::new().var("PIP_INDEX_URL", MIRROR).file(
+            ".venv/pip.conf",
+            &format!("[global]\nextra-index-url = {public}\n"),
+        ),
+        Fixture::new()
+            .var("UV_INDEX_URL", MIRROR)
+            .file("uv.toml", &format!("extra-index-url = [\"{public}\"]\n")),
+        Fixture::new()
+            .var("PDM_PYPI_URL", MIRROR)
+            .file("pdm.toml", &format!("[pypi.mine]\nurl = \"{public}\"\n")),
+    ];
+    for fixture in cases {
+        assert_eq!(
+            pypi_index(&fixture).as_deref(),
+            Some(MIRROR),
+            "{:?}",
+            fixture.env
         );
     }
 }

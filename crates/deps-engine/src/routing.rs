@@ -170,10 +170,15 @@ const fn variable(name: &'static str) -> OperatorSetting {
 /// The route `found` amounts to: where a setting speaks against the public registry, the
 /// index `sole` finds those settings to replace it with, else nowhere public.
 fn route_of(found: Finding, sole: impl FnOnce() -> Option<OperatorIndex>) -> OperatorRoute {
+    route_to(found, || sole().map(OperatorRoute::Index))
+}
+
+/// [`route_of`] where `named` may name more than one index.
+fn route_to(found: Finding, named: impl FnOnce() -> Option<OperatorRoute>) -> OperatorRoute {
     let Some((setting, _)) = found else {
         return OperatorRoute::Default;
     };
-    sole().map_or(OperatorRoute::NotPublic(setting), OperatorRoute::Index)
+    named().unwrap_or(OperatorRoute::NotPublic(setting))
 }
 
 /// The one index all of `declared` name, `None` when there is none or they disagree.

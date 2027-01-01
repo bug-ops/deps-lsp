@@ -147,7 +147,7 @@ async fn test_check_index_403_is_anonymous_access_refusal() {
 async fn test_check_refused_index_settings_send_no_request() {
     let extra = [
         ("PIP_INDEX_URL", INDEX),
-        ("PIP_EXTRA_INDEX_URL", "https://extra.corp.invalid/simple"),
+        ("PIP_EXTRA_INDEX_URL", "http://extra.corp.invalid/simple"),
     ];
     let cases: [&[(&str, &str)]; 10] = [
         &[(

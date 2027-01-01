@@ -11,7 +11,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use url::Url;
 
-use super::credentials::{self, IndexCredentials};
+use super::credentials::{self, IndexCredentials, UnreadableNetrc};
 use super::{IndexReporter, OperatorIndex};
 use crate::net_policy::TrustedPrefix;
 use crate::redact::{RedactedUrl, with_hidden_url_paths};
@@ -56,6 +56,20 @@ impl OperatorEndpoint {
             credentials: Arc::new(IndexCredentials::new(index, reporter.access.clone())),
             reporter,
         })
+    }
+
+    /// This endpoint for an index whose miss sends the name on to the next one: it is not asked
+    /// at all while it is unknown whether a login applies to it.
+    #[must_use]
+    pub fn requiring_settled_login(mut self) -> Self {
+        Arc::make_mut(&mut self.credentials).unreadable_netrc = UnreadableNetrc::Refuse;
+        self
+    }
+
+    /// Records that the index gave no data for a package, for a lookup whose [`Self::observe`]
+    /// accepts any answer and judges them together.
+    pub fn report_no_data(&self) {
+        self.reporter.lookup(None).empty();
     }
 
     /// Fetches `url`, only from the index's origin, with the index's login when the

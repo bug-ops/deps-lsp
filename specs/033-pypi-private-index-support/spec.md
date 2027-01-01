@@ -551,6 +551,25 @@ Gradle has no variable for a mirror, and init scripts are code this project does
 | FR-040 | One process runs per service and user. No entry is asked again after 5 minutes, doubling to 1 hour; a refused unlock prompt is final until restart; after 5 processes in a row without an accepted login none starts until restart. Offline mode starts none | must |
 | FR-041 | A refusal notice SHALL tell apart credentials not found, credentials rejected and a login that could not be read, and in `deps-cli` name `PIP_KEYRING_PROVIDER=subprocess` when the default keyring use was skipped. `deps-mcp` sends no login and its requests are unchanged | must |
 
+## Amendment r9: several operator indexes (#2667)
+
+`deps-lsp` and `deps-cli` search the indexes the operator's settings add, as the tool reading them would. This supersedes, for these settings only, the "unresolved" lists of r5 and r6 that name `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL` and pip and uv extra indexes. Approved by the user.
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-042 | The members of a search SHALL be: pip, `index-url` and every `extra-index-url` (`PIP_EXTRA_INDEX_URL`, `[global]` in an operator-owned `pip.conf`), the highest-precedence level that sets the key; uv, `UV_INDEX`, `[[index]]`, `UV_EXTRA_INDEX_URL` and `extra-index-url`, lists concatenated higher precedence first, the default index last; PDM, `pypi.url` and the stored `pypi.<name>.url`, dropped by an operator-owned `pypi.ignore_stored_index = true`. The public index is a member unless a default index replaces it, or is listed again. One member with the public index replaced is the operator index of FR-016. Each member URL and login follows FR-017 and FR-034 to FR-040 | must, security |
+| FR-043 | A search of pip or PDM SHALL ask every member and take their versions together; a version on several indexes appears once and is yanked only if every one yanks it. A `404`, and an S3 `AccessDenied` `403` (#2380), is a member without the package; any other failure of any member ends the lookup with no versions. This deliberately differs from pip and PDM, which skip a failing index (approved by the user) | must, security |
+| FR-044 | A search of uv SHALL ask the members one after another and take the first that answers. The next member, the public index included, is asked only after a `404` to a request whose login was found or is known not to exist, and after a `403` from `download.pytorch.org`. A page without files is an answer. `401`, every other `403`, a server error, a timeout, a redirect off the origin, an unreadable page or an unavailable login (keyring running, failed, timed out or refused, unreadable netrc, `authenticate = "always"` without a login) ends the lookup | must, security |
+| FR-045 | `[[index]]` MAY hold `name`, `url`, `default`, `explicit`, `authenticate`, `publish-url`, `cache-control` and `format = "simple"`. An `explicit = true` index is neither a member nor a setting against the public index. Any other key or value keeps the packages unresolved | must, security |
+| FR-046 | Each tool whose settings say anything gives one route. Two operator indexes agree as under FR-016; two searches agree with the same members in the same order, asked the same way, with the public index the same; an index and a search never agree. Disagreement keeps the packages unresolved | must, security |
+| FR-047 | A search SHALL keep the packages unresolved with: more than 8 members; one URL with two logins; a member from a file that is not operator-owned; for uv a public entry before another member, `UV_PROXY_INDEX*` or an `index-strategy` other than `first-index` (variable, `uv.toml` or `pyproject.toml`); for PDM `respect-source-order = true` in the project or a stored index with other keys than `url`, `username`, `password` and `type = "index"`; and everything r5 and r6 keep unresolved | must, security |
+| FR-048 | A searched dependency moves as under FR-020, and FR-021 and FR-023 hold for it. `deps-mcp` does not search: several indexes are a reroute there ([[109-mcp-server/spec#FR-020\|109 FR-020]]) | must, security |
+
+> [!warning] Accepted limits
+> - `index-url` settings that disagree stay unresolved even where pip would take the one of higher precedence, as before this amendment.
+> - Files of one precedence level that set different `extra-index-url` values for pip keep the packages unresolved.
+> - While a private index of a pip or PDM search is unreachable, the public packages of the project are not checked either.
+
 ## 10. See Also
 
 - [[constitution]] — project principles (not yet created for this project; cross-check against `.claude/rules/*.md` instead)
