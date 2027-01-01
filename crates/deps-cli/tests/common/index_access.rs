@@ -32,6 +32,27 @@ pub(crate) fn page(versions: &[&str]) -> String {
     format!("<!DOCTYPE html><html><body>{links}</body></html>")
 }
 
+/// The same listing as the public index serves it: PEP 691 JSON, the only form read from it.
+pub(crate) fn public_page(versions: &[&str]) -> String {
+    let files: Vec<serde_json::Value> = versions
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "filename": format!("zzcorp-{v}.tar.gz"),
+                "url": format!("../../packages/zzcorp-{v}.tar.gz"),
+                "hashes": {},
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "meta": {"api-version": "1.1"},
+        "name": "zzcorp",
+        "versions": versions,
+        "files": files,
+    })
+    .to_string()
+}
+
 /// `path` answers `status` with `body` to a request whose `Authorization` matches `login`,
 /// exactly `hits` times when given, at least once otherwise.
 pub(crate) async fn answer(
@@ -42,11 +63,16 @@ pub(crate) async fn answer(
     body: &str,
     hits: Option<usize>,
 ) -> Mock {
+    let content_type = if path == PUBLIC_PAGE {
+        "application/vnd.pypi.simple.v1+json"
+    } else {
+        "text/html"
+    };
     let mock = server
         .mock("GET", path)
         .match_query(Matcher::Any)
         .with_status(status)
-        .with_header("content-type", "text/html")
+        .with_header("content-type", content_type)
         .with_body(body);
     // A header matcher of `Any` would require the header to be there.
     let mock = match login {
@@ -63,7 +89,12 @@ pub(crate) async fn answer(
 
 /// `path` lists `versions` to any request, which must come.
 pub(crate) async fn lists(server: &mut ServerGuard, path: &str, versions: &[&str]) -> Mock {
-    answer(server, path, Matcher::Any, 200, &page(versions), None).await
+    let body = if path == PUBLIC_PAGE {
+        public_page(versions)
+    } else {
+        page(versions)
+    };
+    answer(server, path, Matcher::Any, 200, &body, None).await
 }
 
 /// `path` must not be asked.

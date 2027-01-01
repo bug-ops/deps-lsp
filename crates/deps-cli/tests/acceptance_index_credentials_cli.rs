@@ -427,7 +427,7 @@ async fn test_check_public_pypi_url_with_userinfo_is_read_anonymously() {
         index_access::PUBLIC_PAGE,
         Matcher::Missing,
         200,
-        &page(&["1.0.0", "2.0.0"]),
+        &index_access::public_page(&["1.0.0", "2.0.0"]),
         None,
     )
     .await;
