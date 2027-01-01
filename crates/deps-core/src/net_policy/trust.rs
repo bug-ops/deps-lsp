@@ -158,6 +158,14 @@ impl OperatorRegistries {
         }
     }
 
+    /// The set holding `url`, which the caller read from the environment or an operator-owned
+    /// file and split the userinfo off.
+    pub(crate) fn declared_without_login(url: &str) -> Self {
+        Self {
+            urls: Self::canonical_urls([url]),
+        }
+    }
+
     /// Adds every URL `other` declares to this set.
     pub fn extend(&mut self, other: Self) {
         self.urls.extend(other.urls);

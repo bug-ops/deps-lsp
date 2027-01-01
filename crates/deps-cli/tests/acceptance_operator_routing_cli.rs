@@ -32,7 +32,7 @@ fn check(index_url: Option<&str>, args: &[&str]) -> Output {
 #[test]
 fn check_names_the_operator_setting_without_its_value() {
     let output = check(
-        Some("https://user:topsecret@pypi.corp.invalid/simple"),
+        Some("http://user:topsecret@pypi.corp.invalid/simple"),
         &["--fail-on", "unchecked"],
     );
 

@@ -10,7 +10,9 @@ use deps_core::lockfile::LockFileCache;
 use deps_core::lsp_helpers::InteractiveFetchGate;
 use deps_core::lsp_helpers::exemption::OperatorExemptions;
 use deps_core::net_policy::RegistryAccessPolicy;
-use deps_core::operator_routing::{OperatorNotice, OperatorRoutes};
+#[cfg(not(test))]
+use deps_core::operator_routing::LoginPrompts;
+use deps_core::operator_routing::{OperatorNotice, OperatorRoutes, WorkspaceFolders};
 use deps_core::osv::{OsvClient, VulnerabilityMap};
 use deps_core::policy_config::{
     AtomicToggle, CachePersistence, GossipChecks, GradleRemoteScriptsSetting, NativeCooldownMode,
@@ -1522,6 +1524,8 @@ pub struct ServerState {
     /// The client's workspace folders, fixed by `initialize`; they bound the lookups of
     /// content-aware manifest claims. Folders added later are not tracked.
     workspace_folders: OnceLock<Vec<std::path::PathBuf>>,
+    /// The same folders, for the routes to keep logins out of.
+    login_folders: WorkspaceFolders,
     search_settings: SearchSettings,
     /// Open documents no ecosystem handled although a declaring file could make one claim them,
     /// oldest first (#2180), with the editor's latest text; at most [`MAX_UNROUTED_OPENS`]
@@ -1699,15 +1703,16 @@ fn matching_watch_effect<'a>(
 }
 
 /// The settings of the user running the server, which its parsers judge the public registry by.
+/// A login is read only out of the reach of `folders`, the client's workspace.
 #[cfg(not(test))]
-fn process_operator_routes() -> OperatorRoutes {
+fn process_operator_routes(folders: WorkspaceFolders) -> OperatorRoutes {
     deps_engine::routing::process_operator_routes(Arc::new(deps_core::net_policy::ProcessEnv))
-        .with_index_queries()
+        .with_full_index_access(LoginPrompts::Answerable, folders)
 }
 
 /// Unit tests must not be judged by the settings of the machine they run on.
 #[cfg(test)]
-fn process_operator_routes() -> OperatorRoutes {
+fn process_operator_routes(_: WorkspaceFolders) -> OperatorRoutes {
     OperatorRoutes::default()
 }
 
@@ -1729,13 +1734,15 @@ impl ServerState {
     /// In this crate's unit-test builds the registry cache is memory-only.
     pub fn new() -> Self {
         let source = deps_core::net_policy::ProcessEnv;
-        Self::with_registry_environment(
+        let login_folders = WorkspaceFolders::default();
+        let mut state = Self::with_registry_environment(
             deps_core::net_policy::RegistryEnvironment::read(&source),
             PersistenceTarget::from_config(CachePersistence::default(), &source),
-            process_operator_routes(),
+            process_operator_routes(login_folders.clone()),
             process_search_settings(),
-        )
-        .detach_user_cache_in_tests()
+        );
+        state.login_folders = login_folders;
+        state.detach_user_cache_in_tests()
     }
 
     /// A state judged by `routes`, for tests of what the operator's settings report.
@@ -1866,6 +1873,7 @@ impl ServerState {
             license_policy: RwLock::new(Arc::new(LicensePolicy::default())),
             advisory_exemptions: OnceLock::new(),
             workspace_folders: OnceLock::new(),
+            login_folders: WorkspaceFolders::default(),
             unrouted_opens: std::sync::Mutex::default(),
             typosquat_checks: AtomicToggle::new(default_policy.typosquat_checks()),
             gossip_checks: AtomicToggle::new(default_policy.gossip_checks()),
@@ -2137,6 +2145,7 @@ impl ServerState {
 
     /// Fixes the client's workspace folders; only the first call takes effect.
     pub(crate) fn set_workspace_folders(&self, folders: Vec<std::path::PathBuf>) {
+        self.login_folders.set(folders.clone());
         let _ = self.workspace_folders.set(folders);
     }
 
@@ -3275,6 +3284,16 @@ mod open_epoch_tests;
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// #2666: the login search learns the workspace from the folders the client opened.
+    #[test]
+    fn opening_folders_tells_the_login_search_where_the_workspace_is() {
+        let state = ServerState::new();
+
+        state.set_workspace_folders(Vec::new());
+
+        assert!(!state.login_folders.set(Vec::new()), "already stored");
+    }
 
     /// #2481: removing a document ends exactly the tables whose lifetime is the document's.
     #[tokio::test]

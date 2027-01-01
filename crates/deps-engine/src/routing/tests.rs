@@ -1877,12 +1877,36 @@ fn a_user_config_also_listed_as_a_machine_one_keeps_the_index_unused() {
     assert_index_unused(&fixture);
 }
 
+/// #2666: the userinfo is split off the URL, and two different logins name no one index.
+#[test]
+fn a_login_in_the_url_is_no_part_of_the_index() {
+    let url = "https://user:secret@mirror.corp.invalid/simple";
+    for fixture in [
+        Fixture::new().var("PIP_INDEX_URL", url),
+        Fixture::new().home_file(USER_PIP_CONF, &user_index(url)),
+        Fixture::new()
+            .var("PIP_INDEX_URL", url)
+            .var("UV_INDEX_URL", "https://mirror.corp.invalid/simple"),
+    ] {
+        assert_eq!(
+            pypi_index(&fixture).as_deref(),
+            Some("https://mirror.corp.invalid/simple")
+        );
+    }
+
+    let disagreeing = Fixture::new().var("PIP_INDEX_URL", url).var(
+        "UV_INDEX_URL",
+        "https://other:secret@mirror.corp.invalid/simple",
+    );
+    assert_eq!(pypi_index(&disagreeing), None);
+}
+
 /// #2631: only a plain https URL on a host that can be a registry is used.
 #[test]
 fn an_unusable_url_is_not_an_index() {
     for url in [
         "http://mirror.corp.invalid/simple",
-        "https://user:secret@mirror.corp.invalid/simple",
+        "https://%ff@mirror.corp.invalid/simple",
         "https://mirror.corp.invalid/simple?token=1",
         "https://mirror.corp.invalid/simple#a",
         "https://mirror.corp.invalid/$TOKEN/simple",

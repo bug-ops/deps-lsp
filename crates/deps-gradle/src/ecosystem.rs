@@ -703,8 +703,10 @@ dependencies {
                 _: deps_core::EcosystemId,
                 _: Option<&std::path::Path>,
             ) -> OperatorRoute {
-                let env = MapEnv::new()
-                    .with_var("DEPS_LSP_GRADLE_MIRROR", "https://mirror.corp.invalid/maven2");
+                let env = MapEnv::new().with_var(
+                    "DEPS_LSP_GRADLE_MIRROR",
+                    "https://mirror.corp.invalid/maven2",
+                );
                 let index = OperatorIndex::from_env(&env, IndexVariable::GradleMirror);
                 OperatorRoute::Index(index.unwrap())
             }

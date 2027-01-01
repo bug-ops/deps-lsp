@@ -152,7 +152,7 @@ async fn test_check_refused_index_settings_send_no_request() {
     let cases: [&[(&str, &str)]; 10] = [
         &[(
             "PIP_INDEX_URL",
-            "https://u:hunter2secret@mirror.corp.invalid/simple",
+            "http://u:hunter2secret@mirror.corp.invalid/simple",
         )],
         &[("PIP_INDEX_URL", "http://mirror.corp.invalid/simple")],
         &[(

@@ -14,9 +14,17 @@
 //! A notice names only which setting is responsible. The only value kept is the URL inside an
 //! [`OperatorIndex`], which no `Debug` or `Display` output shows.
 
+mod access;
+mod credentials;
 pub mod endpoint;
+mod keyring;
+mod login;
 pub mod pip_files;
 
+pub use access::{LoginPrompts, WorkspaceFolders};
+pub use login::{AuthenticatePolicy, CredentialSources, KeyringUse, ToolLogin};
+
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +35,11 @@ use crate::config_trust::{OperatorEnvName, OperatorEnvValue, OperatorPath};
 use crate::lsp_helpers::truncate_for_diagnostic;
 use crate::net_policy::{EnvSource, OperatorRegistries, WorkspaceRegistryAccess, floor_block};
 use crate::redact::RedactedUrl;
+use crate::secret::auth_digest;
 use crate::{DependencySource, DepsError, EcosystemId, FetchDeadline};
+use access::LoginAccess;
+use credentials::Refusal;
+use login::IndexLogin;
 
 /// Requirements-file options that do not say where packages come from, `-r` and `-c` aside.
 ///
@@ -85,7 +97,8 @@ const PUBLIC_PYPI_INDEXES: [&str; 2] =
 /// ```
 #[must_use]
 pub fn is_public_pypi_index(value: &str) -> bool {
-    let url = without_index_name(value.trim()).trim_end_matches('/');
+    let url = without_userinfo(without_index_name(value.trim()));
+    let url = url.trim_end_matches('/');
     PUBLIC_PYPI_INDEXES
         .iter()
         .any(|public| url.eq_ignore_ascii_case(public))
@@ -188,6 +201,20 @@ impl IndexVariable {
         }
     }
 
+    /// Whether the tool reading the variable takes a login from the URL's userinfo.
+    const fn takes_url_login(self) -> bool {
+        match self {
+            Self::PipIndexUrl
+            | Self::UvIndexUrl
+            | Self::UvDefaultIndex
+            | Self::PdmPypiUrl
+            | Self::PipenvPypiMirror
+            | Self::MavenRepoCentral
+            | Self::GradleMirror => true,
+            Self::PubHostedUrl => false,
+        }
+    }
+
     const fn reach(self) -> IndexReach {
         match self {
             Self::PipIndexUrl
@@ -280,27 +307,45 @@ fn without_index_name(value: &str) -> &str {
     }
 }
 
-/// The normalized form of `raw` when it can be an operator's index: https without userinfo,
-/// query, fragment, `$` or whitespace, on a host that may be a registry.
-fn accepted_index_url(raw: &str) -> Option<String> {
+/// `value` without the userinfo of the URL it holds.
+fn without_userinfo(value: &str) -> Cow<'_, str> {
+    if !value.contains('@') {
+        return Cow::Borrowed(value);
+    }
+    let stripped = Url::parse(value).ok().and_then(|mut url| {
+        url.set_password(None).ok()?;
+        url.set_username("").ok()?;
+        Some(url)
+    });
+    stripped.map_or(Cow::Borrowed(value), |url| Cow::Owned(url.into()))
+}
+
+/// The normalized form of `raw` when it can be an operator's index, and the login of its
+/// userinfo split off it: https without query, fragment, `$` or whitespace, on a host that may
+/// be a registry.
+fn accepted_index_url(raw: &str) -> Option<(String, Option<IndexLogin>)> {
     if raw.contains('$') || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let url = Url::parse(raw).ok()?;
+    let mut url = Url::parse(raw).ok()?;
+    let login = IndexLogin::of_url(&url).ok()?;
+    if login.is_some() {
+        url.set_password(None).ok()?;
+        url.set_username("").ok()?;
+    }
     let acceptable = url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
         && floor_block(&url, WorkspaceRegistryAccess::All).is_none();
-    acceptable.then(|| url.as_str().trim_end_matches('/').to_owned())
+    acceptable.then(|| (url.as_str().trim_end_matches('/').to_owned(), login))
 }
 
 /// The index an operator's setting puts in the place of the public one.
 ///
 /// Built only from an environment variable or an operator-owned file, so a repository cannot
 /// name one. Its URL may hold a secret in the path: `Debug` leaves it out, and
-/// [`Self::expose_url`] is the only reading.
+/// [`Self::expose_url`] is the only reading. The userinfo of the URL is split off it and kept
+/// as the login.
 ///
 /// # Examples
 ///
@@ -313,6 +358,10 @@ fn accepted_index_url(raw: &str) -> Option<String> {
 /// assert_eq!(index.expose_url(), "https://pypi.corp.example/t0ken/simple");
 /// assert!(!format!("{index:?}").contains("t0ken"));
 ///
+/// let env = MapEnv::new().with_var("PIP_INDEX_URL", "https://ci:s3cret@pypi.corp.example/");
+/// let index = OperatorIndex::from_env(&env, IndexVariable::PipIndexUrl).unwrap();
+/// assert_eq!(index.expose_url(), "https://pypi.corp.example");
+///
 /// let env = MapEnv::new().with_var("PIP_INDEX_URL", "http://pypi.corp.example/simple");
 /// assert_eq!(OperatorIndex::from_env(&env, IndexVariable::PipIndexUrl), None);
 /// ```
@@ -322,6 +371,18 @@ pub struct OperatorIndex {
     registries: OperatorRegistries,
     url: String,
     reaches: BTreeSet<IndexReach>,
+    /// Boxed to keep [`OperatorRoute`] small.
+    logins: Box<Logins>,
+}
+
+/// What is known about the login of an index.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Logins {
+    /// The login of the URL's userinfo.
+    url: Option<IndexLogin>,
+    /// The login the tool's own settings give, used when the URL has none.
+    tool: Option<IndexLogin>,
+    sources: CredentialSources,
 }
 
 impl std::fmt::Debug for OperatorIndex {
@@ -334,18 +395,40 @@ impl std::fmt::Debug for OperatorIndex {
 
 impl OperatorIndex {
     /// The index `variable` of `env` names, `None` when it is unset or its value is not an
-    /// https URL without userinfo, query, fragment or `$`, on a host that can be a registry.
+    /// https URL without query, fragment or `$`, on a host that can be a registry. A
+    /// `PUB_HOSTED_URL` with userinfo is refused, as `pub` refuses it.
     #[must_use]
     pub fn from_env(env: &(impl EnvSource + ?Sized), variable: IndexVariable) -> Option<Self> {
         let name = OperatorEnvName::fixed(variable.name());
         let value = OperatorEnvValue::read(env, &name)?;
-        let url = accepted_index_url(variable.extractor()(value.as_str()).first()?)?;
-        Some(Self {
-            registries: OperatorRegistries::declared_by_env(&value, variable.extractor()),
-            setting: OperatorSetting::Variable(name),
+        let (url, login) = accepted_index_url(variable.extractor()(value.as_str()).first()?)?;
+        if login.is_some() && !variable.takes_url_login() {
+            return None;
+        }
+        Some(Self::declared(
+            OperatorSetting::Variable(name),
             url,
-            reaches: BTreeSet::from([variable.reach()]),
-        })
+            variable.reach(),
+            login,
+        ))
+    }
+
+    fn declared(
+        setting: OperatorSetting,
+        url: String,
+        reach: IndexReach,
+        url_login: Option<IndexLogin>,
+    ) -> Self {
+        Self {
+            registries: OperatorRegistries::declared_without_login(&url),
+            setting,
+            url,
+            reaches: BTreeSet::from([reach]),
+            logins: Box::new(Logins {
+                url: url_login,
+                ..Logins::default()
+            }),
+        }
     }
 
     /// The mirror the `BUNDLE_MIRROR__*` variable `name` of `env` names, under the rules of
@@ -369,13 +452,13 @@ impl OperatorIndex {
         name: &OperatorEnvName,
     ) -> Option<Self> {
         let value = OperatorEnvValue::read(env, name)?;
-        let url = accepted_index_url(value.as_str().trim())?;
-        Some(Self {
-            registries: OperatorRegistries::declared_by_env(&value, |value| vec![value.trim()]),
-            setting: OperatorSetting::BundleMirrorVariable,
+        let (url, login) = accepted_index_url(value.as_str().trim())?;
+        Some(Self::declared(
+            OperatorSetting::BundleMirrorVariable,
             url,
-            reaches: BTreeSet::from([IndexReach::Every]),
-        })
+            IndexReach::Every,
+            login,
+        ))
     }
 
     /// The index the operator-owned configuration `file` of kind `kind` names as `value`,
@@ -394,14 +477,104 @@ impl OperatorIndex {
     /// assert_eq!(index.setting(), &OperatorSetting::UvConfig);
     /// ```
     #[must_use]
-    pub fn from_file(file: &OperatorPath, kind: IndexFile, value: &str) -> Option<Self> {
-        let url = accepted_index_url(value.trim())?;
-        Some(Self {
-            registries: OperatorRegistries::declared_in(file, [value.trim()]),
-            setting: kind.setting(),
-            url,
-            reaches: BTreeSet::from([kind.reach()]),
-        })
+    pub fn from_file(_file: &OperatorPath, kind: IndexFile, value: &str) -> Option<Self> {
+        let (url, login) = accepted_index_url(value.trim())?;
+        Some(Self::declared(kind.setting(), url, kind.reach(), login))
+    }
+
+    /// This index with the login its tool's own settings give, which a login in the URL
+    /// overrides.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::config_trust::OperatorEnvName;
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{IndexVariable, OperatorIndex, ToolLogin};
+    ///
+    /// let env = MapEnv::new()
+    ///     .with_var("PDM_PYPI_URL", "https://pypi.corp.example/simple")
+    ///     .with_var("PDM_PYPI_PASSWORD", "s3cret");
+    /// let index = OperatorIndex::from_env(&env, IndexVariable::PdmPypiUrl).unwrap();
+    /// let login = ToolLogin::from_env(
+    ///     &env,
+    ///     &OperatorEnvName::fixed("PDM_PYPI_USERNAME"),
+    ///     &OperatorEnvName::fixed("PDM_PYPI_PASSWORD"),
+    /// );
+    /// assert_ne!(index.clone().with_tool_login(login), index);
+    /// ```
+    #[must_use]
+    pub fn with_tool_login(mut self, login: Option<ToolLogin>) -> Self {
+        self.logins.tool = self.logins.tool.or_else(|| login.map(|login| login.0));
+        self
+    }
+
+    /// This index, looking for a login in `sources` too when its URL and its tool's settings
+    /// give none that will do. Reads nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{CredentialSources, IndexVariable, OperatorIndex};
+    ///
+    /// let env = MapEnv::new().with_var("PIP_INDEX_URL", "https://pypi.corp.example/simple");
+    /// let index = OperatorIndex::from_env(&env, IndexVariable::PipIndexUrl).unwrap();
+    /// let sources = CredentialSources::in_home(None).with_netrc(&env);
+    /// let _ = index.with_credentials(sources);
+    /// ```
+    #[must_use]
+    pub fn with_credentials(mut self, sources: CredentialSources) -> Self {
+        self.logins.sources.combine(&sources);
+        self
+    }
+
+    /// The key a client for this index is registered under: it tells apart the logins and their
+    /// sources, and shows neither them nor the URL.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::net_policy::MapEnv;
+    /// use deps_core::operator_routing::{IndexVariable, OperatorIndex};
+    ///
+    /// let index = |url: &str| {
+    ///     let env = MapEnv::new().with_var("PIP_INDEX_URL", url);
+    ///     OperatorIndex::from_env(&env, IndexVariable::PipIndexUrl).unwrap()
+    /// };
+    /// let anonymous = index("https://pypi.corp.example").routing_key("pypi-operator");
+    /// let logged_in = index("https://ci:s3cret@pypi.corp.example").routing_key("pypi-operator");
+    /// assert_ne!(anonymous, logged_in);
+    /// assert!(!logged_in.contains("s3cret"));
+    /// ```
+    #[must_use]
+    pub fn routing_key(&self, namespace: &str) -> String {
+        let setting = self.setting.to_string();
+        let login = self
+            .own_login()
+            .and_then(|login| auth_digest(&self.url, Some(login.digest_input().expose_secret())))
+            .map(|digest| digest.to_string())
+            .unwrap_or_default();
+        let sources = self.logins.sources.fingerprint();
+        crate::hash_routing_key(
+            namespace,
+            [setting.as_str(), self.url.as_str(), &login, &sources].into_iter(),
+        )
+    }
+
+    /// The login its URL or its tool's settings give.
+    fn own_login(&self) -> Option<&IndexLogin> {
+        self.logins.url.as_ref().or(self.logins.tool.as_ref())
+    }
+
+    const fn sources(&self) -> &CredentialSources {
+        &self.logins.sources
+    }
+
+    /// This index without any login or place to find one.
+    fn anonymous(mut self) -> Self {
+        *self.logins = Logins::default();
+        self
     }
 
     /// This index, moving `reach` only.
@@ -416,12 +589,22 @@ impl OperatorIndex {
         self.reaches.iter().copied()
     }
 
-    /// Adds the reach of `other` when it names the same index, and says whether it does.
+    /// Adds the reach of `other` when it names the same index, and says whether it does. Two
+    /// different logins do not name the same one; of the places to look for a login, the
+    /// stricter setting wins.
     #[must_use]
     pub fn merge(&mut self, other: &Self) -> bool {
-        let same = self.url == other.url;
+        let logins_agree = match (self.own_login(), other.own_login()) {
+            (Some(own), Some(login)) => own == login,
+            (None, _) | (_, None) => true,
+        };
+        let same = self.url == other.url && logins_agree;
         if same {
             self.reaches.extend(&other.reaches);
+            let (logins, others) = (&mut self.logins, &other.logins);
+            logins.url = logins.url.take().or_else(|| others.url.clone());
+            logins.tool = logins.tool.take().or_else(|| others.tool.clone());
+            logins.sources.combine(&others.sources);
         }
         same
     }
@@ -452,8 +635,12 @@ pub enum OperatorNoticeCause {
     Rerouted,
     /// The operator's index gave no data for a package.
     IndexReturnedNoData,
-    /// The operator's index refused an anonymous request.
+    /// The operator's index refused access and no login for it was found.
     IndexRefusedAccess,
+    /// The operator's index refused the login found for it.
+    IndexLoginRejected,
+    /// The login for the operator's index could not be read from netrc or the keyring.
+    IndexLoginUnavailable,
     /// A place that may name an index was not read, or holds an option that is not
     /// recognised; the packages were looked up without it.
     SourceUnread,
@@ -847,6 +1034,21 @@ enum SettingCause {
     Rerouted,
     IndexReturnedNoData,
     IndexRefusedAccess,
+    /// Refused without a login, the keyring pip and PDM use by default left unasked.
+    IndexRefusedKeyringSkipped,
+    IndexLoginRejected,
+    IndexLoginUnavailable,
+}
+
+impl From<Refusal> for SettingCause {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::NoLogin => Self::IndexRefusedAccess,
+            Refusal::KeyringSkipped => Self::IndexRefusedKeyringSkipped,
+            Refusal::LoginUnavailable => Self::IndexLoginUnavailable,
+            Refusal::LoginRejected => Self::IndexLoginRejected,
+        }
+    }
 }
 
 impl OperatorNotice {
@@ -874,7 +1076,11 @@ impl OperatorNotice {
             NoticeSubject::Setting { cause, .. } => match cause {
                 SettingCause::Rerouted => OperatorNoticeCause::Rerouted,
                 SettingCause::IndexReturnedNoData => OperatorNoticeCause::IndexReturnedNoData,
-                SettingCause::IndexRefusedAccess => OperatorNoticeCause::IndexRefusedAccess,
+                SettingCause::IndexRefusedAccess | SettingCause::IndexRefusedKeyringSkipped => {
+                    OperatorNoticeCause::IndexRefusedAccess
+                }
+                SettingCause::IndexLoginRejected => OperatorNoticeCause::IndexLoginRejected,
+                SettingCause::IndexLoginUnavailable => OperatorNoticeCause::IndexLoginUnavailable,
             },
             NoticeSubject::Unread(_) => OperatorNoticeCause::SourceUnread,
             NoticeSubject::IndexUnread { .. } => OperatorNoticeCause::Rerouted,
@@ -931,8 +1137,24 @@ impl std::fmt::Display for OperatorNotice {
             ),
             SettingCause::IndexRefusedAccess => write!(
                 f,
-                "the {packages} index set by {setting} refused anonymous access (credentials \
-                 are not used), so packages were not checked"
+                "the {packages} index set by {setting} refused access and no credentials for it were \
+                 found, so packages were not checked"
+            ),
+            SettingCause::IndexRefusedKeyringSkipped => write!(
+                f,
+                "the {packages} index set by {setting} refused access and no credentials for it were \
+                 found, so packages were not checked; this tool does not use the keyring pip and \
+                 PDM use by default, set PIP_KEYRING_PROVIDER=subprocess to use it"
+            ),
+            SettingCause::IndexLoginRejected => write!(
+                f,
+                "the {packages} index set by {setting} rejected the credentials found for it, so \
+                 packages were not checked"
+            ),
+            SettingCause::IndexLoginUnavailable => write!(
+                f,
+                "the login for the {packages} index set by {setting} could not be read (netrc or \
+                 keyring), so packages were not checked"
             ),
         }
     }
@@ -996,6 +1218,8 @@ pub struct IndexReporter {
     ecosystem: EcosystemId,
     setting: OperatorSetting,
     notices: Arc<Mutex<Notices>>,
+    /// What lets the endpoint look for logins.
+    access: Option<LoginAccess>,
 }
 
 impl IndexReporter {
@@ -1038,10 +1262,16 @@ impl IndexLookup<'_> {
     }
 
     /// The lookup failed with `error`. An offline session asks nothing, so it records nothing.
-    pub fn failed(mut self, error: &DepsError) {
-        self.state = LookupState::Finished(match (error, error.http_status()) {
-            (DepsError::Offline { .. }, _) => None,
-            (_, Some(401 | 403)) => Some(SettingCause::IndexRefusedAccess),
+    pub fn failed(self, error: &DepsError) {
+        self.failed_with(error, None);
+    }
+
+    /// [`Self::failed`] for a lookup that knows what became of its login.
+    fn failed_with(mut self, error: &DepsError, refusal: Option<Refusal>) {
+        self.state = LookupState::Finished(match (error, error.http_status(), refusal) {
+            (DepsError::Offline { .. }, _, _) => None,
+            (_, Some(401 | 403), Some(refusal)) => Some(refusal.into()),
+            (_, Some(401 | 403), None) => Some(SettingCause::IndexRefusedAccess),
             _ => Some(SettingCause::IndexReturnedNoData),
         });
     }
@@ -1069,12 +1299,13 @@ impl Drop for IndexLookup<'_> {
     }
 }
 
-/// Whether a handle may answer [`OperatorRoute::Index`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Whether a handle may answer [`OperatorRoute::Index`], and with which logins.
+#[derive(Debug, Clone, Default)]
 enum IndexQueries {
     #[default]
     Withheld,
-    Allowed,
+    Anonymous,
+    WithLogins(LoginAccess),
 }
 
 /// The handle the ecosystems hold on an [`OperatorRouting`].
@@ -1082,8 +1313,9 @@ enum IndexQueries {
 /// Clones share their pending notices. The default judges nothing, so every dependency keeps
 /// the source its parser gave it.
 ///
-/// [`OperatorRoute::Index`] is answered only after [`Self::with_index_queries`], so an adapter
-/// that does not opt in sends no request to an operator's index.
+/// [`OperatorRoute::Index`] is answered only after [`Self::with_index_queries`] or
+/// [`Self::with_full_index_access`], so an adapter that opts into neither sends no request to an
+/// operator's index. Only the second reads or sends a login.
 ///
 /// # Examples
 ///
@@ -1116,8 +1348,9 @@ impl OperatorRoutes {
         }
     }
 
-    /// Lets [`Self::judge`] answer [`OperatorRoute::Index`], so that packages are looked up at
-    /// the operator's own index.
+    /// Lets [`Self::judge`] answer [`OperatorRoute::Index`], so that packages are looked up
+    /// anonymously at the operator's own index. An index whose URL holds a login is not
+    /// queried.
     ///
     /// # Examples
     ///
@@ -1128,28 +1361,64 @@ impl OperatorRoutes {
     /// ```
     #[must_use]
     pub fn with_index_queries(mut self) -> Self {
-        self.index_queries = IndexQueries::Allowed;
+        if matches!(self.index_queries, IndexQueries::Withheld) {
+            self.index_queries = IndexQueries::Anonymous;
+        }
+        self
+    }
+
+    /// Like [`Self::with_index_queries`], and reads the login of an index from where the
+    /// operator keeps it and sends it to that index. `folders` are the checked projects, out of
+    /// which nothing is read or run; `prompts` says whether the `keyring` program can ask for a
+    /// password.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use deps_core::operator_routing::{LoginPrompts, OperatorRoutes, WorkspaceFolders};
+    ///
+    /// let folders = WorkspaceFolders::default();
+    /// let routes = OperatorRoutes::default()
+    ///     .with_full_index_access(LoginPrompts::Unanswerable, folders.clone());
+    /// folders.set(Vec::new());
+    /// ```
+    #[must_use]
+    pub fn with_full_index_access(
+        mut self,
+        prompts: LoginPrompts,
+        folders: WorkspaceFolders,
+    ) -> Self {
+        self.index_queries = IndexQueries::WithLogins(LoginAccess::new(prompts, folders));
         self
     }
 
     /// Where `ecosystem`'s packages go, as [`OperatorRouting::judge`] says it. Without
     /// [`Self::with_index_queries`], an [`OperatorRoute::Index`] is answered as
-    /// [`OperatorRoute::NotPublic`] with its setting.
+    /// [`OperatorRoute::NotPublic`] with its setting, and so is one with a login in its URL
+    /// unless the handle has [`Self::with_full_index_access`].
     ///
     /// Blocking: it reads files.
     #[must_use]
     pub fn judge(&self, ecosystem: EcosystemId, project: Option<&Path>) -> OperatorRoute {
+        if let (IndexQueries::WithLogins(access), Some(dir)) = (&self.index_queries, project) {
+            access.folders.note_project(dir);
+        }
         let route = self
             .routing
             .as_ref()
             .map_or(OperatorRoute::Default, |routing| {
                 routing.judge(ecosystem, project)
             });
-        match (route, self.index_queries) {
-            (OperatorRoute::Index(index), IndexQueries::Withheld) => {
-                OperatorRoute::NotPublic(index.setting)
-            }
-            (route, _) => route,
+        match route {
+            OperatorRoute::Index(index) => match &self.index_queries {
+                IndexQueries::Withheld => OperatorRoute::NotPublic(index.setting),
+                IndexQueries::Anonymous if index.logins.url.is_some() => {
+                    OperatorRoute::NotPublic(index.setting)
+                }
+                IndexQueries::Anonymous => OperatorRoute::Index(index.anonymous()),
+                IndexQueries::WithLogins(_) => OperatorRoute::Index(index),
+            },
+            route @ (OperatorRoute::Default | OperatorRoute::NotPublic(_)) => route,
         }
     }
 
@@ -1276,6 +1545,10 @@ impl OperatorRoutes {
             ecosystem,
             setting: index.setting.clone(),
             notices: Arc::clone(&self.notices),
+            access: match &self.index_queries {
+                IndexQueries::WithLogins(access) => Some(access.clone()),
+                IndexQueries::Withheld | IndexQueries::Anonymous => None,
+            },
         }
     }
 
@@ -1689,8 +1962,8 @@ mod tests {
             [
                 "the PyPI index set by PIP_INDEX_URL returned no data for at least one package, \
                  which was not checked",
-                "the PyPI index set by PIP_INDEX_URL refused anonymous access (credentials are \
-                 not used), so packages were not checked",
+                "the PyPI index set by PIP_INDEX_URL refused access and no credentials for it were \
+                 found, so packages were not checked",
             ]
         );
     }

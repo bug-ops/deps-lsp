@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use deps_core::config_trust::MachineFile;
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
 use deps_core::operator_routing::{
-    IndexFile, IndexReach, IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting,
+    CredentialSources, IndexFile, IndexReach, IndexVariable, OperatorIndex, OperatorRoute,
+    OperatorSetting,
 };
 
 use super::xml::{self, Element};
@@ -717,21 +718,26 @@ fn is_script(name: &str) -> bool {
 /// which stands for whatever init scripts and JVM options say, else away from the public registry.
 pub(super) fn gradle_route(oracle: &RoutingOracle) -> OperatorRoute {
     route_of(gradle_operator(oracle), || {
-        OperatorIndex::from_env(oracle.env.as_ref(), IndexVariable::GradleMirror)
+        let env = oracle.env.as_ref();
+        let sources = CredentialSources::in_home(oracle.home.as_ref()).with_netrc(env);
+        OperatorIndex::from_env(env, IndexVariable::GradleMirror)
+            .map(|index| index.with_credentials(sources))
     })
 }
 
 /// The first of the mirror variable, the JVM options and the init scripts that speaks against the
 /// public repositories.
 fn gradle_operator(oracle: &RoutingOracle) -> Finding {
-    judged(oracle, IndexVariable::GradleMirror.name(), |_| Evidence::Rerouted)
-        .or_else(|| {
-            GRADLE_VARIABLES
-                .into_iter()
-                .chain(JVM_VARIABLES)
-                .find_map(|name| judged(oracle, name, gradle_options))
-        })
-        .or_else(|| finding(OperatorSetting::GradleInitScript, init_scripts(oracle)))
+    judged(oracle, IndexVariable::GradleMirror.name(), |_| {
+        Evidence::Rerouted
+    })
+    .or_else(|| {
+        GRADLE_VARIABLES
+            .into_iter()
+            .chain(JVM_VARIABLES)
+            .find_map(|name| judged(oracle, name, gradle_options))
+    })
+    .or_else(|| finding(OperatorSetting::GradleInitScript, init_scripts(oracle)))
 }
 
 /// Options of the JVM running Gradle, where those moving the user home count.

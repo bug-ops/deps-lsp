@@ -1,8 +1,8 @@
-//! The anonymous, origin-confined access to an operator's index, shared by every ecosystem
-//! that looks packages up there (#2631, #2640).
+//! The origin-confined access to an operator's index, shared by every ecosystem that looks
+//! packages up there (#2631, #2640, #2666).
 //!
-//! No credential is read or sent, no redirect leaves the index's origin, and no log or error
-//! names more of its URL than that origin, its path being a possible secret.
+//! A login is sent to the index's origin only, no redirect leaves it, and no log or error
+//! names more of the index's URL than that origin, its path being a possible secret.
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -11,8 +11,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use url::Url;
 
+use super::credentials::{self, IndexCredentials};
 use super::{IndexReporter, OperatorIndex};
-use crate::cache::RequestAuth;
 use crate::net_policy::TrustedPrefix;
 use crate::redact::{RedactedUrl, with_hidden_url_paths};
 use crate::registry::{CapResult, KeyShape, register_capped};
@@ -41,6 +41,7 @@ pub const CONFIGURED_INDEX: &str = "the configured package index";
 #[derive(Debug, Clone)]
 pub struct OperatorEndpoint {
     origin: TrustedPrefix,
+    credentials: Arc<IndexCredentials>,
     reporter: IndexReporter,
 }
 
@@ -52,17 +53,21 @@ impl OperatorEndpoint {
         let origin = Url::parse(index.expose_url()).ok()?.join("/").ok()?;
         Some(Self {
             origin: TrustedPrefix::from_url(origin),
+            credentials: Arc::new(IndexCredentials::new(index, reporter.access.clone())),
             reporter,
         })
     }
 
-    /// Fetches `url`, anonymously and only from the index's origin.
+    /// Fetches `url`, only from the index's origin, with the index's login when the
+    /// [`OperatorRoutes`](super::OperatorRoutes) of the reporter reads logins.
     ///
-    /// Call inside [`Self::observe`], which keeps the URL's path out of the logs.
+    /// Call inside [`Self::observe`], which keeps the URL's path out of the logs and bounds the
+    /// wait for a login.
     ///
     /// # Errors
     ///
-    /// Returns an error when `url` leaves the index's origin or the request fails.
+    /// Returns an error when `url` leaves the index's origin, a login the index needs cannot be
+    /// read, or the request fails.
     pub async fn get(
         &self,
         cache: &HttpCache,
@@ -70,6 +75,7 @@ impl OperatorEndpoint {
         accept: Option<&'static str>,
     ) -> Result<Bytes> {
         // An anonymous request is confined on redirects only, so the first URL is checked here.
+        // It also keeps a login from being looked for on behalf of another origin.
         let target = Url::parse(url).ok();
         if !target.as_ref().is_some_and(|url| self.origin.permits(url)) {
             // Its path may repeat the index's secret one.
@@ -78,8 +84,8 @@ impl OperatorEndpoint {
                 origin.as_deref().unwrap_or_default(),
             )));
         }
-        cache
-            .get_cached_trusted_origin(url, &self.origin, RequestAuth::ANONYMOUS, accept)
+        self.credentials
+            .fetch(cache, url, &self.origin, accept)
             .await
     }
 
@@ -96,11 +102,11 @@ impl OperatorEndpoint {
         lookup: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let watch = self.reporter.lookup(deadline);
-        let found = with_hidden_url_paths(lookup).await;
+        let (found, refusal) = credentials::observed(deadline, with_hidden_url_paths(lookup)).await;
         match &found {
             Ok(found) if has_data(found) => watch.answered(),
             Ok(_) => watch.empty(),
-            Err(error) => watch.failed(error),
+            Err(error) => watch.failed_with(error, refusal),
         }
         found
     }
@@ -177,11 +183,7 @@ impl<C> OperatorClients<C> {
         make: impl FnOnce(&str, OperatorEndpoint) -> C,
     ) -> Option<String> {
         let endpoint = OperatorEndpoint::new(index, reporter)?;
-        let setting = index.setting().to_string();
-        let key = crate::hash_routing_key(
-            "operator-index",
-            [setting.as_str(), index.expose_url()].into_iter(),
-        );
+        let key = index.routing_key("operator-index");
         let registered =
             register_capped(self.map(), key.clone(), ecosystem, KeyShape::Opaque, || {
                 Arc::new(make(index.expose_url(), endpoint))
