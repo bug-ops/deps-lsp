@@ -3,7 +3,7 @@
 //!
 //! Written tests-first. Assumed seam: `deps_core::PublishTimeDemand`. The document-level rule
 //! (`for_document`) and the registry override are covered in
-//! `crates/deps-npm/tests/native_publish_times.rs`.
+//! `crates/deps-npm/tests/it/native_publish_times.rs`.
 
 use deps_core::PublishTimeDemand;
 

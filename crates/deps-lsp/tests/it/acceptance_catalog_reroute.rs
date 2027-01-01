@@ -6,6 +6,7 @@
 #![expect(clippy::expect_used, reason = "test code")]
 
 #[expect(dead_code, reason = "shared harness; this file uses a subset")]
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

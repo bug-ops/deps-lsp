@@ -3,7 +3,7 @@
 
 #![cfg(all(unix, feature = "deno"))]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use harness::{Case, run};

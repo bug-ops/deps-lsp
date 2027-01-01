@@ -5,6 +5,7 @@
 #![expect(clippy::indexing_slicing, reason = "test code")]
 
 #[expect(dead_code, reason = "shared harness, partly used here")]
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};

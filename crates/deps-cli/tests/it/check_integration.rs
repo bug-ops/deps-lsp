@@ -12,7 +12,7 @@
 //! double (spec 062 review S6).
 //!
 //! The FR-005/SC-001 cross-tool parity check (spec 062 T025, #1803) lives in
-//! `deps-lsp`'s `tests/diagnostics_parity.rs`: it drives a real `ServerState` through
+//! `deps-lsp`'s `tests/it/diagnostics_parity.rs`: it drives a real `ServerState` through
 //! `handle_diagnostics` and this crate's `check_manifest` on the same fixtures and compares
 //! the diagnostic sets. It is needed because both adapters call the same
 //! `deps_engine::classify::*` functions and `Ecosystem::generate_diagnostics`, yet the
@@ -23,7 +23,7 @@
 // (`offline_context`/`run_pipeline`) every test here calls.
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use deps_cli::exit::{EXIT_CLEAN, ExecutionOutcome, exit_code};
@@ -1949,7 +1949,7 @@ mod go_env_subprocess {
         let dir = tempfile::tempdir().expect("create temp dir");
         let home = tempfile::tempdir().expect("create temp home");
         std::fs::write(dir.path().join("go.mod"), GO_MOD).expect("write go.mod");
-        let mut command = crate::isolate::deps_cli::<std::process::Command>();
+        let mut command = super::isolate::deps_cli::<std::process::Command>();
         command
             .args(["check", "--fail-on", "vulnerable"])
             .arg(dir.path())
@@ -2005,7 +2005,7 @@ mod fail_on_unchecked_subprocess {
         let dir = tempfile::tempdir().expect("create temp dir");
         let home = tempfile::tempdir().expect("create temp home");
         std::fs::write(dir.path().join("go.mod"), GO_MOD).expect("write go.mod");
-        let mut command = crate::isolate::deps_cli::<std::process::Command>();
+        let mut command = super::isolate::deps_cli::<std::process::Command>();
         command
             .arg("check")
             .args(args)

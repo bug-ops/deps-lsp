@@ -4,7 +4,7 @@
 #![cfg(all(feature = "test-util", feature = "pypi", feature = "dart"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/index_access.rs"]
+#[path = "../common/index_access.rs"]
 mod index_access;
 
 use index_access::batch11::{assert_all, forbid_public};

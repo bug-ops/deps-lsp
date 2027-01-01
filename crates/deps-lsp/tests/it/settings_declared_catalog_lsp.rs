@@ -3,7 +3,7 @@
 #![cfg(feature = "gradle")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use std::assert_matches;

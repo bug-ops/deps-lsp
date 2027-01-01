@@ -2,7 +2,7 @@
 //! dropped quietly: the client gets no "Change rejected" error message.
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use deps_core::test_util as blocking_pool;

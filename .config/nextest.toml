@@ -6,7 +6,7 @@ fail-fast = false
 # exits) under full-suite load, and no pipe holder was ever found.
 leak-timeout = "1s"
 
-# `redacting_debug_compile_fail` (crates/deps-core/tests/, issue #1238) forks a real `rustc`
+# `redacting_debug_compile_fail` (crates/deps-core/tests/it/, issue #1238) forks a real `rustc`
 # per trybuild fixture (6 as of this writing) to compile-fail-test the RedactingDebug derive.
 # That's inherently slower than a normal test and pushed past the workspace's default 120s
 # slow-timeout under the extra overhead of cross-compilation (i686-unknown-linux-gnu) and
@@ -39,8 +39,8 @@ filter = """
 package(deps-core) & ( \
     test(=library_docs::sanitize::tests::nested_containers_and_brackets_stay_linear) \
     | test(=library_docs::sanitize::tests::many_form_end_tags_over_many_names_stay_linear) \
-    | test(=render_markdown_deep_nesting_stays_linear) \
-    | test(=render_many_form_end_tags_over_many_names_stays_linear) \
+    | test(=acceptance_library_docs_blocks_holdout::render_markdown_deep_nesting_stays_linear) \
+    | test(=acceptance_library_docs_sanitize_omitted::render_many_form_end_tags_over_many_names_stays_linear) \
     | test(=matched_spans::tests::large_disjoint_flood_stays_fast) \
     | test(=edit::tests::steer_past_deprecated_tests::large_flagged_lists_are_filtered_in_linear_time) \
     | test(=lsp_helpers::git_ref::tests::test_locate_value_span_bounded_scan_stays_fast_on_a_huge_line) \

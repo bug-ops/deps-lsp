@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "test-util", feature = "nuget", feature = "maven"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use std::sync::Arc;

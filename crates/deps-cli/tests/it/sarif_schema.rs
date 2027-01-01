@@ -16,7 +16,7 @@ use deps_core::osv::{OsvId, VulnSeverity};
 use deps_core::position::{Position, Range};
 use std::path::PathBuf;
 
-const SCHEMA_JSON: &str = include_str!("fixtures/sarif-2.1.0.schema.json");
+const SCHEMA_JSON: &str = include_str!("../fixtures/sarif-2.1.0.schema.json");
 
 /// The upstream OASIS SARIF 2.1.0 schema's `language` property (on `run` and on
 /// `toolComponent`) ships a malformed `pattern` regex — an unbalanced bracket, unrelated to

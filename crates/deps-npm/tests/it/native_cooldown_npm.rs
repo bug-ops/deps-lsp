@@ -9,6 +9,7 @@
 #![expect(clippy::expect_used, reason = "test code")]
 use std::assert_matches;
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::{

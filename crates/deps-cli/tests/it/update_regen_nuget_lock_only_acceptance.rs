@@ -10,7 +10,7 @@
 //! written back) fails the run. Real `dotnet` behaviour is covered by the live-tester contract.
 
 #![cfg(all(unix, feature = "nuget"))]
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use deps_cli::update::{CurrentVersion, Outcome, PlannedUpdateItem};

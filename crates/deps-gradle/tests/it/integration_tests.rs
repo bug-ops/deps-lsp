@@ -21,7 +21,7 @@ fn make_uri(path: &str) -> Url {
 
 #[test]
 fn test_catalog_fixture() {
-    let content = include_str!("fixtures/libs.versions.toml");
+    let content = include_str!("../fixtures/libs.versions.toml");
     let uri = make_uri("/project/gradle/libs.versions.toml");
     let result = parse_gradle(content, &uri).unwrap();
 
@@ -62,7 +62,7 @@ fn test_catalog_fixture() {
 
 #[test]
 fn test_catalog_name_ranges_set() {
-    let content = include_str!("fixtures/libs.versions.toml");
+    let content = include_str!("../fixtures/libs.versions.toml");
     let uri = make_uri("/project/gradle/libs.versions.toml");
     let result = parse_gradle(content, &uri).unwrap();
 
@@ -81,7 +81,7 @@ fn test_catalog_name_ranges_set() {
 
 #[test]
 fn test_kotlin_fixture() {
-    let content = include_str!("fixtures/build.gradle.kts");
+    let content = include_str!("../fixtures/build.gradle.kts");
     let uri = make_uri("/project/build.gradle.kts");
     let result = parse_gradle(content, &uri).unwrap();
 
@@ -121,7 +121,7 @@ fn test_kotlin_fixture() {
 
 #[test]
 fn test_kotlin_position_tracking() {
-    let content = include_str!("fixtures/build.gradle.kts");
+    let content = include_str!("../fixtures/build.gradle.kts");
     let uri = make_uri("/project/build.gradle.kts");
     let result = parse_gradle(content, &uri).unwrap();
 
@@ -141,7 +141,7 @@ fn test_kotlin_position_tracking() {
 
 #[test]
 fn test_groovy_fixture() {
-    let content = include_str!("fixtures/build.gradle");
+    let content = include_str!("../fixtures/build.gradle");
     let uri = make_uri("/project/build.gradle");
     let result = parse_gradle(content, &uri).unwrap();
 
@@ -182,7 +182,7 @@ fn test_groovy_single_and_double_quotes() {
 
 #[test]
 fn test_groovy_position_tracking() {
-    let content = include_str!("fixtures/build.gradle");
+    let content = include_str!("../fixtures/build.gradle");
     let uri = make_uri("/project/build.gradle");
     let result = parse_gradle(content, &uri).unwrap();
 

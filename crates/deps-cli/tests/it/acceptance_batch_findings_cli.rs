@@ -11,7 +11,7 @@
 #![expect(clippy::expect_used, reason = "test code")]
 #![expect(clippy::indexing_slicing, reason = "a failed index fails the test")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use mockito::{Matcher, ServerGuard};

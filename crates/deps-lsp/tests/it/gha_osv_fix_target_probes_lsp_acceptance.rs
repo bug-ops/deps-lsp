@@ -5,7 +5,7 @@
 
 #![cfg(feature = "github-actions")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use std::sync::Arc;

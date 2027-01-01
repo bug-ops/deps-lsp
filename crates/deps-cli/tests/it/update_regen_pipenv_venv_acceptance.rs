@@ -6,7 +6,7 @@
 #![cfg(all(unix, feature = "pypi"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use harness::{Case, outcome_of, prepare};

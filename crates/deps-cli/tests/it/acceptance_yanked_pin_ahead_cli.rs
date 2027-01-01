@@ -8,7 +8,7 @@
 #![cfg(feature = "cargo")]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use deps_core::net_policy::PRIVATE_REGISTRY_HOSTS_ENV;

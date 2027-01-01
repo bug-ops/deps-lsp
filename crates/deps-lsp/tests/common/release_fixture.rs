@@ -16,7 +16,7 @@ use tower::{Service, ServiceExt};
 use tower_lsp_server::jsonrpc::Request;
 use tower_lsp_server::{LanguageServer, LspService};
 
-use crate::release_mock::{DepsDevLog, VersionAnswers, cooling, deps_dev, npm, settled};
+use super::release_mock::{DepsDevLog, VersionAnswers, cooling, deps_dev, npm, settled};
 
 pub(crate) const PACKAGE_JSON: &str =
     "{\n  \"dependencies\": {\n    \"widget\": \"1.0.0\"\n  }\n}\n";

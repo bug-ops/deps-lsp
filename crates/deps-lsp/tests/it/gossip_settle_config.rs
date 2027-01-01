@@ -4,10 +4,10 @@
 #![cfg(feature = "npm")]
 
 #[expect(dead_code, reason = "shared with the acceptance tests")]
-#[path = "common/release_fixture.rs"]
+#[path = "../common/release_fixture.rs"]
 mod release_fixture;
 #[expect(dead_code, reason = "shared with the acceptance tests")]
-#[path = "../../deps-cli/tests/common/release_mock.rs"]
+#[path = "../../../deps-cli/tests/common/release_mock.rs"]
 mod release_mock;
 
 use release_fixture::{PACKAGE_JSON, fixture, settings};

@@ -9,11 +9,12 @@
 #![cfg(all(feature = "npm", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use native_advisory::{AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const MANIFEST: &str =

@@ -5,6 +5,7 @@
 //! Written tests-first; fixtures live in `tests/common/mod.rs`.
 
 use std::assert_matches;
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::{

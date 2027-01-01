@@ -3,7 +3,7 @@
 //! Tests the complete flow from document open through loading state
 //! transitions to final hint display across all ecosystems.
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use deps_core::EcosystemId;

@@ -2,7 +2,7 @@
 
 #![cfg(all(unix, feature = "test-util", feature = "pypi"))]
 
-#[path = "common/index_access.rs"]
+#[path = "../common/index_access.rs"]
 mod index_access;
 
 use std::os::unix::fs::PermissionsExt;

@@ -3,7 +3,7 @@
 
 #![cfg(all(feature = "test-util", feature = "nuget"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use batch11::{Sandbox, serve};

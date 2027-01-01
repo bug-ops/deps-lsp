@@ -4,9 +4,9 @@
 #![cfg(all(feature = "maven", feature = "npm"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/release_fixture.rs"]
+#[path = "../common/release_fixture.rs"]
 mod release_fixture;
-#[path = "../../deps-cli/tests/common/release_mock.rs"]
+#[path = "../../../deps-cli/tests/common/release_mock.rs"]
 mod release_mock;
 
 use std::time::Duration;

@@ -4,6 +4,7 @@
 #![cfg(feature = "gradle")]
 
 #[expect(dead_code, reason = "shared harness; this file uses a subset")]
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};

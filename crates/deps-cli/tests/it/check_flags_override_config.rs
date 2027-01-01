@@ -10,11 +10,12 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use std::process::Output;
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const MANIFEST: &str =

@@ -4,9 +4,10 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
+#[path = "../log_capture/mod.rs"]
 mod log_capture;
 
 use serde::de::DeserializeOwned;

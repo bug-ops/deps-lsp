@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "test-util", feature = "maven", feature = "gradle"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use batch11::{ADVISORY, Sandbox, metadata, osv, serve};

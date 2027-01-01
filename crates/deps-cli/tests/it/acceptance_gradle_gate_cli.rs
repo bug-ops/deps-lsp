@@ -6,13 +6,14 @@
 #![cfg(all(feature = "gradle", feature = "bundler", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use std::process::Output;
 
 use native_advisory::{AdvisoryFixture, osv_with_advisory};
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 fn check(files: &[(&str, &str)], osv_url: &str, args: &[&str]) -> Output {

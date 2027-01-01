@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "test-util", feature = "bundler", feature = "maven"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use batch11::{Run, Sandbox, assert_all, forbid_public, metadata, serve};

@@ -4,10 +4,11 @@
 #![cfg(all(feature = "test-util", feature = "pypi"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "acceptance/harness.rs"]
+#[path = "harness.rs"]
 #[expect(dead_code, reason = "shared harness, partly used here")]
 mod harness;
 #[expect(dead_code, reason = "shared mock, partly used here")]
+#[path = "../index_mock/mod.rs"]
 mod index_mock;
 
 use index_mock::Mock;

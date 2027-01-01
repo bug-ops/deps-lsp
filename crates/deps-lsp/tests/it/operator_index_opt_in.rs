@@ -3,6 +3,7 @@
 #![cfg(feature = "pypi")]
 
 #[expect(dead_code, reason = "shared harness, partly used here")]
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::LspClient;

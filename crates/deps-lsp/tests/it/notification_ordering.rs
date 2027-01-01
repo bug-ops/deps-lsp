@@ -7,6 +7,7 @@
 //! detached tasks, that relative order is scheduler-dependent, not a guarantee
 //! the server makes to the client (see issue #493).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::LspClient;

@@ -3,10 +3,10 @@
 
 #![cfg(feature = "maven")]
 
-#[path = "common/release_fixture.rs"]
+#[path = "../common/release_fixture.rs"]
 #[expect(dead_code, reason = "only the diagnostics half of the fixture is used")]
 mod release_fixture;
-#[path = "../../deps-cli/tests/common/release_mock.rs"]
+#[path = "../../../deps-cli/tests/common/release_mock.rs"]
 #[expect(dead_code, reason = "only the Maven half of the mock is used")]
 mod release_mock;
 

@@ -13,12 +13,13 @@
 #![expect(clippy::expect_used, reason = "test code")]
 #![expect(clippy::indexing_slicing, reason = "test code indexes JSON values")]
 
-#[path = "index_mock/ecosystems.rs"]
+#[path = "../index_mock/ecosystems.rs"]
 mod ecosystems;
-#[path = "acceptance/harness.rs"]
+#[path = "harness.rs"]
 #[expect(dead_code, reason = "shared harness, partly used here")]
 mod harness;
 #[expect(dead_code, reason = "shared mock, partly used here")]
+#[path = "../index_mock/mod.rs"]
 mod index_mock;
 
 use ecosystems::{BUNDLER, COMPOSER, Case, DART, HOST, MAVEN, PYPI};

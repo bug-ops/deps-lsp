@@ -7,7 +7,7 @@
 #![cfg(all(feature = "go", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use std::process::Output;
@@ -15,6 +15,7 @@ use std::process::Output;
 use native_advisory::{ADVISORY, AdvisoryFixture, osv_with_advisory};
 use serde_json::Value;
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const MANIFEST: &str = "module m\n\ngo 1.22\n\n\

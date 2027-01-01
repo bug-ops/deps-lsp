@@ -8,12 +8,13 @@
 #![cfg(all(feature = "go", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use native_advisory::{ADVISORY, AdvisoryFixture, osv_with_advisory};
 use serde_json::Value;
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const GO_WORK: &str = "go 1.22\n\nuse ./app\n\n\

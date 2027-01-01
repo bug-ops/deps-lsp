@@ -32,7 +32,7 @@ use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use serde_json::json;
 use server_gate::build_together;
 
-#[path = "common/server_gate.rs"]
+#[path = "../common/server_gate.rs"]
 mod server_gate;
 
 const DAY: i64 = 86_400;

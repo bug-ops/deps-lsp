@@ -21,6 +21,7 @@ use deps_core::{DependencyKind, Ecosystem, EcosystemId, EcosystemRegistry, HttpC
 use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use native_advisory::{DAY, now_secs, rfc3339};
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const MANIFEST: &str =

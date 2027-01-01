@@ -3,9 +3,9 @@
 
 #![cfg(all(feature = "test-util", feature = "maven", feature = "npm"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
-#[path = "common/release_mock.rs"]
+#[path = "../common/release_mock.rs"]
 mod release_mock;
 
 use batch11::{Run, Sandbox};

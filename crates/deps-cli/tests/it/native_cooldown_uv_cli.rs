@@ -28,8 +28,9 @@ use deps_engine::setup::{EcosystemRuntime, register_ecosystems};
 use native_advisory::{ADVISORY, AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
 use server_gate::build_together;
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
-#[path = "common/server_gate.rs"]
+#[path = "../common/server_gate.rs"]
 mod server_gate;
 
 const NOTE: &str = "excluded by uv exclude-newer = 7 days";

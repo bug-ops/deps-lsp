@@ -2,7 +2,7 @@
 //! instead of reporting "No findings" for a catalog whose entry was silently dropped.
 #![cfg(feature = "gradle")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 #[test]

@@ -9,7 +9,7 @@
 
 #![cfg(all(unix, feature = "cargo", feature = "go"))]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use std::io::Read;

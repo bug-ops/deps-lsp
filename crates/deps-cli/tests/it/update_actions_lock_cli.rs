@@ -5,7 +5,7 @@
 #![cfg(all(feature = "test-util", feature = "github-actions"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 const WARNING: &str = "stale; run `gh actions-lock`";

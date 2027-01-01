@@ -8,10 +8,10 @@
     feature = "npm"
 ))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 #[expect(dead_code, reason = "this file uses a part of the harness")]
-#[path = "common/release_mock.rs"]
+#[path = "../common/release_mock.rs"]
 mod release_mock;
 
 use batch11::{Sandbox, serve};

@@ -20,7 +20,7 @@
 ))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use harness::{Case, Ran, run};
@@ -253,7 +253,7 @@ const DENO_JSON: &str = "{\n  \"imports\": {\n    \"chalk\": \"npm:chalk@^4.0.0\
 const DENO_LOCK: &str = "{\n  \"version\": \"4\"\n}\n";
 const CHALK_EDIT: &str = "chalk|chalk|^4.0.0|^4.1.2|4.0.0|4.1.2";
 
-// Deno argv (`--lock=./deno.lock`) is pinned in tests/update_deno_lockers.rs.
+// Deno argv (`--lock=./deno.lock`) is pinned in tests/it/update_deno_lockers.rs.
 
 #[test]
 fn deno_workspace_member_is_refused() {

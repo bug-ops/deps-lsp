@@ -11,7 +11,7 @@
 #![cfg(all(unix, feature = "npm", feature = "go"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use std::os::unix::fs::PermissionsExt;

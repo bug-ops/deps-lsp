@@ -9,7 +9,7 @@
     feature = "composer"
 ))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use batch11::{Sandbox, metadata, serve};

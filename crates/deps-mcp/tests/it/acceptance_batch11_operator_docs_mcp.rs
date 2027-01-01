@@ -11,7 +11,7 @@
 ))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "acceptance/harness.rs"]
+#[path = "harness.rs"]
 #[expect(dead_code, reason = "shared harness, partly used here")]
 mod harness;
 

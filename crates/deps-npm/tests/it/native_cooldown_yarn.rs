@@ -10,6 +10,7 @@
 //! fixtures live in `tests/common/mod.rs`.
 
 use std::assert_matches;
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::{DAY, cooldown_of, hold_at_age, honor, label_of, parse_manifest, root, write};

@@ -15,7 +15,7 @@
 #![cfg(all(unix, feature = "npm", feature = "test-util"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +24,7 @@ use std::process::Output;
 
 use native_advisory::{AdvisoryFixture, DAY, now_secs, osv_with_advisory, rfc3339};
 
+#[path = "../native_advisory/mod.rs"]
 mod native_advisory;
 
 const MANIFEST: &str =

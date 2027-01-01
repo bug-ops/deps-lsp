@@ -16,7 +16,7 @@
 #![cfg(any(feature = "cargo", feature = "npm", feature = "github-actions"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use deps_cli::report::{CheckContext, CheckFinding, check_manifest};

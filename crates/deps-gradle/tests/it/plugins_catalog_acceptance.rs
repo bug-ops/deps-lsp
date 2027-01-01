@@ -9,7 +9,7 @@ use deps_gradle::{GradleEcosystem, GradleLockParser, parse_gradle};
 use std::sync::Arc;
 use url::Url;
 
-const CATALOG: &str = include_str!("fixtures/libs.versions.toml");
+const CATALOG: &str = include_str!("../fixtures/libs.versions.toml");
 
 fn uri(path: &str) -> Url {
     deps_core::test_util::test_uri(path)

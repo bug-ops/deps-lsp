@@ -6,7 +6,7 @@
 
 #![cfg(all(unix, feature = "gradle"))]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use harness::{Case, Ran, run};

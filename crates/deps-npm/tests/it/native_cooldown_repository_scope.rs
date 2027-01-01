@@ -7,6 +7,7 @@
 
 #![cfg(feature = "test-util")]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::{honor, label_of, parse_manifest, root, write};

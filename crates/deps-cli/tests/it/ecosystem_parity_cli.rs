@@ -23,12 +23,12 @@
     feature = "pre-commit"
 ))]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use ecosystems::{MANIFESTS, responses};
 
-#[path = "fixtures/ecosystems.rs"]
+#[path = "../fixtures/ecosystems.rs"]
 mod ecosystems;
 
 #[tokio::test]

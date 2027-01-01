@@ -1,6 +1,7 @@
 //! #2041 / spec 099 FR-014: a malformed release-age value warns once per file change, not on
 //! every `package.json` parse (impl-critic M9).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

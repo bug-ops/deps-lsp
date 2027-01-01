@@ -12,7 +12,7 @@
 #![cfg(all(unix, feature = "npm", feature = "deno"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use harness::{Case, Ran, run};

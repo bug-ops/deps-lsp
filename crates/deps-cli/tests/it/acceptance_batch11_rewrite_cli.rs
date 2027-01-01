@@ -8,7 +8,7 @@
 ))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
 
 use batch11::{ADVISORY, Sandbox, metadata, nuget_org, osv, serve};

@@ -3,6 +3,7 @@
 //! These tests spawn the LSP server binary and verify correct
 //! JSON-RPC message handling and LSP protocol compliance.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::LspClient;

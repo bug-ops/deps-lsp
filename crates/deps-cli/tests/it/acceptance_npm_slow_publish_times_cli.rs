@@ -7,7 +7,7 @@
 
 #![cfg(all(feature = "npm", feature = "test-util"))]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 use std::time::Duration;

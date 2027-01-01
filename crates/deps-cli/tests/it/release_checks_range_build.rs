@@ -3,9 +3,9 @@
 
 #![cfg(all(feature = "test-util", feature = "maven"))]
 
-#[path = "common/batch11.rs"]
+#[path = "../common/batch11.rs"]
 mod batch11;
-#[path = "common/release_mock.rs"]
+#[path = "../common/release_mock.rs"]
 #[expect(dead_code, reason = "only the Maven half of the mock is used")]
 mod release_mock;
 

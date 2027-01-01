@@ -11,7 +11,7 @@
 #![cfg(all(unix, feature = "gradle"))]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/regen_harness.rs"]
+#[path = "../common/regen_harness.rs"]
 mod harness;
 
 use deps_cli::update::regen::{LegacyLayoutConflict, UnsupportedReason};

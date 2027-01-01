@@ -9,7 +9,7 @@
 #![cfg(feature = "npm")]
 #![expect(clippy::expect_used, reason = "test code")]
 
-#[path = "common/isolated.rs"]
+#[path = "../common/isolated.rs"]
 mod isolated;
 
 use std::sync::Arc;

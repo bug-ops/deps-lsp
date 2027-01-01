@@ -2,7 +2,7 @@
 
 #![cfg(feature = "github-actions")]
 
-#[path = "common/isolate.rs"]
+#[path = "../common/isolate.rs"]
 mod isolate;
 
 #[test]
