@@ -8,6 +8,8 @@
 //!
 //! These benchmarks test user-facing performance - the most critical bottleneck.
 
+// The limit is per crate root, so the one in `lib.rs` does not cover this target (#2740).
+#![recursion_limit = "256"]
 // #689: workspace-level `clippy::unwrap_used`/`expect_used` (moved from a per-crate
 // lib.rs/main.rs attribute) now reach this bench's separate crate root; benches
 // unwrap/expect known-good fixture data, which is idiomatic outside production code.

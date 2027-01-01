@@ -19,6 +19,7 @@
 use crate::types::{NuGetDependency, PackageManagement};
 use deps_core::lsp_helpers::LineOffsetTable;
 use deps_core::position::Range;
+use deps_core::xml_bounds::ErrorDetail;
 use deps_core::xml_text::{ElementText, FieldText, decode_references};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
@@ -192,7 +193,7 @@ pub fn parse_packages_config(content: &str, doc_uri: &Url) -> Result<NuGetParseR
     loop {
         let event = reader
             .read_event()
-            .map_err(|e| DepsError::parse_error("NuGet project file", &e))?;
+            .map_err(|e| DepsError::parse_error("NuGet project file", &ErrorDetail(&e)))?;
 
         match event {
             Event::Empty(ref e) | Event::Start(ref e) if e.local_name().as_ref() == "package" => {
@@ -966,7 +967,7 @@ fn parse_reference_elements(content: &str, doc_uri: &Url) -> Result<NuGetParseRe
         let text_pos = reader.buffer_position();
         let event = reader
             .read_event()
-            .map_err(|e| DepsError::parse_error("NuGet project file", &e))?;
+            .map_err(|e| DepsError::parse_error("NuGet project file", &ErrorDetail(&e)))?;
 
         root_range = root_range.or_else(|| tag_range(content, &line_table, &event));
 
@@ -1805,7 +1806,10 @@ mod tests {
                 Err(e) => break e,
             }
         };
-        let expected = format!("failed to parse NuGet project file: {raw_err}");
+        let expected = format!(
+            "failed to parse NuGet project file: {}",
+            ErrorDetail(&raw_err)
+        );
 
         let message = parse_project_file(xml, &test_uri())
             .unwrap_err()

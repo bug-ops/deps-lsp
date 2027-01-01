@@ -74,7 +74,7 @@ serde_json.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 time = { workspace = true, features = ["std", "formatting", "parsing"] }
-tokio = { workspace = true, features = ["sync", "time", "fs", "net", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
 toml-span = { workspace = true, features = ["serde"] }
 tower-lsp-server = { workspace = true, optional = true }
 tracing.workspace = true

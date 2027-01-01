@@ -1,6 +1,9 @@
 //! Entry point for the `deps-lsp` binary: parses `--stdio`/`--version` flags,
 //! sets up `tracing` logging, and serves [`Backend`] over stdin/stdout.
 
+// The limit is per crate root, so the one in `lib.rs` does not cover this target (#2740).
+#![recursion_limit = "256"]
+
 use deps_lsp::document::LSP_DISPATCH_CONCURRENCY;
 use deps_lsp::server::Backend;
 use std::env;

@@ -17,6 +17,7 @@ use deps_core::interpolation::{
     MAX_INTERPOLATED_VALUE_BYTES, PropertyValue, package_name_is_unexpanded_template,
 };
 use deps_core::lsp_helpers::{LineOffsetTable, byte_span_to_range};
+use deps_core::xml_bounds::ErrorDetail;
 use deps_core::xml_text::{ElementText, FieldText, UndecodableText};
 use deps_core::{DepsError, Result};
 use quick_xml::Reader;
@@ -268,7 +269,7 @@ pub fn parse_pom_xml(content: &str, doc_uri: &Url) -> Result<MavenParseResult> {
         let pos = reader.buffer_position();
         let event = reader
             .read_event()
-            .map_err(|e| DepsError::parse_error("pom.xml", &e))?;
+            .map_err(|e| DepsError::parse_error("pom.xml", &ErrorDetail(&e)))?;
 
         match event {
             Event::Start(ref e) => {
@@ -2162,7 +2163,7 @@ mod tests {
                 Err(e) => break e,
             }
         };
-        let expected = format!("failed to parse pom.xml: {raw_err}");
+        let expected = format!("failed to parse pom.xml: {}", ErrorDetail(&raw_err));
 
         let message = parse_pom_xml(xml, &test_uri()).unwrap_err().to_string();
         assert_eq!(message, expected);

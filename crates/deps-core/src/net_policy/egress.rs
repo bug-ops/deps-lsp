@@ -140,7 +140,7 @@ impl SystemProxy {
         if let Some(no_proxy) = no_proxy {
             builder = builder.no(no_proxy);
         }
-        Self::from_matcher(&builder.build())
+        Self::from_matcher(&builder.build_lossy())
     }
 
     /// Whether any proxy applies to HTTP or HTTPS traffic.
@@ -429,10 +429,11 @@ mod tests {
         assert!(!http_only.is_configured());
         let mut builder = Matcher::builder();
         builder = builder.http("http://h.example:1");
-        let proxy = SystemProxy::from_matcher(&builder.build());
+        let proxy = SystemProxy::from_matcher(&builder.build_lossy());
         assert!(proxy.http.is_some() && proxy.https.is_none());
-        let proxy =
-            SystemProxy::from_matcher(&Matcher::builder().https("http://s.example:1").build());
+        let proxy = SystemProxy::from_matcher(
+            &Matcher::builder().https("http://s.example:1").build_lossy(),
+        );
         assert!(proxy.http.is_none() && proxy.https.is_some());
     }
 
