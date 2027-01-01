@@ -95,7 +95,7 @@ rustix = { workspace = true, features = ["process", "termios"] }
 [dev-dependencies]
 regex = { workspace = true }
 # `deps_core::test_util::test_uri` is used directly by the tier-3 license parity/regression
-# tests in `tests/check_integration.rs` (issue #1133). This dependency also exists so
+# tests in `tests/it/check_integration.rs` (issue #1133). This dependency also exists so
 # deps-core's `test-util` feature is reachable in *this* crate's dev-dependency tree, which
 # CI's "Guard against test-util leaking into the release dependency tree" step
 # (.github/workflows/ci.yml) requires as a positive control proving its grep-based leak
@@ -115,7 +115,7 @@ deps-core = { workspace = true, features = ["lsp-responses", "test-util"] }
 # The `github-actions` feature re-exports `deps_engine::setup::GithubActionsFormatter`, the real
 # tag-index-backed formatter used by `update::security`'s #1779 end-to-end tests.
 deps-engine = { workspace = true, features = ["test-util", "cargo", "github-actions"] }
-# `tests/cross_major_siblings.rs` drives the real GitHub Actions fetch pipeline against a mock
+# `tests/it/cross_major_siblings.rs` drives the real GitHub Actions fetch pipeline against a mock
 # GitHub API (`GithubActionsEcosystem::for_test`); dev-only.
 deps-github-actions = { workspace = true, features = ["test-util"] }
 insta = { workspace = true, features = ["json", "redactions"] }

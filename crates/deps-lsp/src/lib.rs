@@ -44,7 +44,7 @@ pub use deps_core::{DepsError, EcosystemRegistry, HttpCache, Result};
 pub use server::Backend;
 
 // Composition root moved to deps-engine (#1058) so deps-cli/deps-mcp share one wiring;
-// re-exported here unchanged for API compatibility (see tests/public_api_paths.rs).
+// re-exported here unchanged for API compatibility (see tests/it/public_api_paths.rs).
 //
 // Glob, not an explicit list: deps_engine::setup's pub surface is entirely feature-gated,
 // so an explicit list would have to duplicate that cfg gating. Trade-off (architecture-decision.md
