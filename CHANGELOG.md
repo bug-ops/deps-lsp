@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-core**: `IndexVariable` gains `GradleMirror` (#2669, #2760)
 - **deps-core**: `OperatorNoticeCause` gains `IndexLoginRejected` and `IndexLoginUnavailable` (#2666, #2760)
 - **deps-core**: `OperatorRoute` gains `Search` (#2667, #2760)
+- **deps-core**: `IndexReporter`, `OperatorEndpoint` and `IndexLookup` are no longer `UnwindSafe` or `RefUnwindSafe` (#2666, #2760)
 
 ### Added
 - **deps-lsp, deps-cli**: `DEPS_LSP_GRADLE_MIRROR` names a mirror for Gradle dependencies (#2669, #2760)

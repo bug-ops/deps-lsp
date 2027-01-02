@@ -3,7 +3,6 @@
 //!
 //! Included with `#[path = "common/index_access.rs"] mod index_access;`.
 
-#![expect(clippy::expect_used, reason = "test code")]
 #![expect(dead_code, reason = "each including file uses a part of the fixtures")]
 
 #[path = "batch11.rs"]
@@ -174,6 +173,7 @@ pub(crate) const KEYRING_ANSWERS: &str = "case \"$*\" in\n\
 /// Writes an executable `keyring` at `dir` (relative to the sandbox) that appends its arguments
 /// to `<dir>.args` and its environment to `<dir>.env` under `log/`, then runs `body`.
 #[cfg(unix)]
+#[expect(clippy::expect_used, reason = "test code")]
 pub(crate) fn keyring_program(sandbox: &Sandbox, dir: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 

@@ -264,9 +264,11 @@ mod lone_user {
     use mockito::Matcher;
 
     use super::index_access::batch11::{Run, Sandbox, assert_all, forbid_public};
+    #[cfg(unix)]
+    use super::index_access::keyring_program;
     use super::index_access::{
-        MIRROR, MIRROR_PAGE, answer, basic, keyring_program, netrc, notices, outdated_to, page,
-        requirements, untouched, uv_config,
+        MIRROR, MIRROR_PAGE, answer, basic, netrc, notices, outdated_to, page, requirements,
+        untouched, uv_config,
     };
 
     const NAMED: &str = "https://ci@mirror.corp.invalid/simple";

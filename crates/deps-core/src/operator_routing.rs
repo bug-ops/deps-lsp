@@ -722,13 +722,13 @@ pub enum OperatorNoticeCause {
     IndexReturnedNoData,
     /// The operator's index refused access and no login for it was found.
     IndexRefusedAccess,
+    /// A place that may name an index was not read, or holds an option that is not
+    /// recognised; the packages were looked up without it.
+    SourceUnread,
     /// The operator's index refused the login found for it.
     IndexLoginRejected,
     /// The login for the operator's index could not be read from netrc or the keyring.
     IndexLoginUnavailable,
-    /// A place that may name an index was not read, or holds an option that is not
-    /// recognised; the packages were looked up without it.
-    SourceUnread,
 }
 
 /// A file, or a requirements include, that may name a package index and was not read, or was
