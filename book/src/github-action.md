@@ -152,7 +152,7 @@ blocks the publish and is reported to the repository's Security tab.
 >   releases. Composer, Dart, PEP 440 and caret verdicts follow the package managers more closely, and
 >   a Maven or Gradle `-jre`/`-android` build is compared with its own build.
 > - **`unchecked`:** packages that your settings (for example `PIP_INDEX_URL` in the step's `env`)
->   redirect are [reported as unchecked](cli.md#operator-registry-settings), unless one anonymous
+>   redirect are [reported as unchecked](cli.md#operator-registry-settings), unless one
 >   [index or mirror of your own](cli.md#operator-index) can be asked for them.
 > - **`vulnerable`:** Go module paths are checked under their published letter case, which downloads
 >   the module list from `vuln.go.dev`, and a Go commit hash or partial query is no longer scanned as

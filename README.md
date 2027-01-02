@@ -59,7 +59,11 @@ extensions to install and keep in sync.
   and not looked up publicly. When they only replace PyPI,
   pub.dev, Packagist, rubygems.org or Maven Central with one
   [index or mirror of your own](https://bug-ops.github.io/deps-lsp/cli.html#operator-index),
-  the LSP server and CLI ask it for versions, anonymously over `https`.
+  the LSP server and CLI ask it for versions over `https`, with the
+  [login](https://bug-ops.github.io/deps-lsp/cli.html#operator-index-logins) your tools already use
+  (URL, uv or PDM settings, netrc, keyring). They also search the
+  [extra PyPI indexes](https://bug-ops.github.io/deps-lsp/ecosystems/pypi.html#several-indexes) of
+  pip, uv and PDM, and read a Gradle mirror from `DEPS_LSP_GRADLE_MIRROR`.
 - **One-click fixes** — Code actions to bump a version, resolve an unsatisfiable range, or patch a
   known vulnerability; code lenses batch-update outdated dependencies in the file at once (plus opt-in `code_lens.scoped_updates` lenses for patch/minor/major updates).
 - **Fast** — Parallel registry fetching and aggressive caching keep hover and inlay hints

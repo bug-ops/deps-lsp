@@ -72,8 +72,8 @@ ones.
 ## Your Own Mirror
 
 If `PUB_HOSTED_URL` points at your company's pub mirror, `deps-cli` and `deps-lsp` ask it, not
-pub.dev. It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). In
+pub.dev. It is queried over `https`, under the
+[common rules](../cli.md#operator-index). No login is sent. In
 [`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
 
 A dependency with its own `hosted:` URL is not affected.

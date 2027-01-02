@@ -286,7 +286,10 @@ manifest of `path`, or in the workspace root manifests, must lead to that index.
 declares the package from a source of its own, a manifest that cannot be read, or a PyPI include
 that is not read, gives `private_source`.
 
-- Requests are anonymous and follow the [common rules](cli.md#operator-index). No token is sent.
+- Requests are anonymous. No token or [login](cli.md#operator-index-logins) is read or sent, so an
+  index URL with a user name or password gives `private_source`.
+- A setting that names [several indexes](ecosystems/pypi.md#several-indexes) gives `private_source`,
+  and `DEPS_LSP_GRADLE_MIRROR` is not queried.
 - A missing package fails as `package_not_found`, except at a Bundler mirror, where a 404 fails as
   `registry_unavailable`. A refusal, a server error or a redirect to
   another origin fails as `registry_unavailable`. The server never falls back to the public registry.

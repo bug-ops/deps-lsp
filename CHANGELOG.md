@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps-lsp, deps-cli**: the extra PyPI indexes the operator configured for pip, uv and PDM are searched (#2667)
 
 ### Changed
-- **deps**: `jsonc-parser` 0.35, `quick-xml` 0.43, `rmcp` 3.17, `jsonschema` 0.68 and a refreshed lock file (#2747)
+- **deps**: `jsonc-parser` 0.35, `quick-xml` 0.43, `rmcp` 3.17, `jsonschema` 0.68 and a refreshed lock file; JSON strings with unescaped control characters are now rejected (#2747)
 - **ci**: each crate's integration tests build as one target, and the coverage job builds without debug info (#2742, #2741)
 
 ### Fixed

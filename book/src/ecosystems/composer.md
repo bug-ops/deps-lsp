@@ -161,8 +161,9 @@ ask that repository when the file either redefines `packagist.org` as one `compo
 { "repositories": { "packagist.org": { "type": "composer", "url": "https://repo.corp.example" } } }
 ```
 
-or turns it off and adds exactly one `composer` repository. It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). In
+or turns it off and adds exactly one `composer` repository. It is queried over `https`, under the
+[common rules](../cli.md#operator-index). The only login sent is a
+user name and password written in the URL. In
 [`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
 
 The file is read from the home directory Composer itself uses: `COMPOSER_HOME` when set (it must lie
