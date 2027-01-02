@@ -255,6 +255,7 @@ impl LoginVerdicts {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use futures::future::join_all;
@@ -378,9 +379,9 @@ mod tests {
 
         let third = index.ask("c", Heard::Refusal).await;
 
-        assert!(matches!(third, Delivery::Paused(Heard::Refusal)));
+        assert_matches!(third, Delivery::Paused(Heard::Refusal));
         let next = index.ask("d", Heard::Acceptance).await;
-        assert!(matches!(next, Delivery::Withheld));
+        assert_matches!(next, Delivery::Withheld);
     }
 
     #[tokio::test(start_paused = true)]
@@ -397,8 +398,8 @@ mod tests {
             index.ask("x", Heard::Nothing),
             index.ask("y", Heard::Acceptance),
         );
-        assert!(matches!(probe, Delivery::Answered(Heard::Nothing)));
-        assert!(matches!(waiting, Delivery::Answered(Heard::Acceptance)));
+        assert_matches!(probe, Delivery::Answered(Heard::Nothing));
+        assert_matches!(waiting, Delivery::Answered(Heard::Acceptance));
         assert_eq!(index.burst(10, |_| false).await, 10);
     }
 
@@ -410,6 +411,6 @@ mod tests {
 
         let next = tokio::time::timeout(ROUND_TRIP, index.ask("d", Heard::Acceptance)).await;
 
-        assert!(matches!(next, Ok(Delivery::Answered(Heard::Acceptance))));
+        assert_matches!(next, Ok(Delivery::Answered(Heard::Acceptance)));
     }
 }

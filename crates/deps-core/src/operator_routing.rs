@@ -42,7 +42,7 @@ use crate::secret::auth_digest;
 use crate::{DependencySource, DepsError, EcosystemId, FetchDeadline};
 use access::LoginAccess;
 use credentials::Refusal;
-use login::IndexLogin;
+use login::{IndexLogin, UrlUserRule};
 
 /// Requirements-file options that do not say where packages come from, `-r` and `-c` aside.
 ///
@@ -361,7 +361,15 @@ fn accepted_index_url(raw: &str) -> Option<(String, Option<IndexLogin>)> {
         && url.query().is_none()
         && url.fragment().is_none()
         && floor_block(&url, WorkspaceRegistryAccess::All).is_none();
-    acceptable.then(|| (url.as_str().trim_end_matches('/').to_owned(), login))
+    acceptable.then(|| (url.into(), login))
+}
+
+/// Whether the setting that names an index ends its URL with `/`, which is how a `keyring`
+/// entry for it may be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlSpelling {
+    Bare,
+    Slashed,
 }
 
 /// The index an operator's setting puts in the place of the public one.
@@ -394,6 +402,7 @@ pub struct OperatorIndex {
     setting: OperatorSetting,
     registries: OperatorRegistries,
     url: String,
+    spelling: UrlSpelling,
     reaches: BTreeSet<IndexReach>,
     /// Boxed to keep [`OperatorRoute`] small.
     logins: Box<Logins>,
@@ -404,8 +413,10 @@ pub struct OperatorIndex {
 struct Logins {
     /// The login of the URL's userinfo.
     url: Option<IndexLogin>,
-    /// The login the tool's own settings give, used when the URL has none.
-    tool: Option<IndexLogin>,
+    /// The login the tool's own settings give, which completes or replaces that of the URL
+    /// as `url_user` says.
+    tool: Option<ToolLogin>,
+    url_user: UrlUserRule,
     sources: CredentialSources,
 }
 
@@ -443,13 +454,29 @@ impl OperatorIndex {
         reach: IndexReach,
         url_login: Option<IndexLogin>,
     ) -> Self {
+        let trimmed = url.trim_end_matches('/');
+        let spelling = if trimmed.len() == url.len() {
+            UrlSpelling::Bare
+        } else {
+            UrlSpelling::Slashed
+        };
+        let url = trimmed.to_owned();
+        let url_user = match reach {
+            IndexReach::Pdm => UrlUserRule::PdmSettings,
+            IndexReach::Every
+            | IndexReach::UvConfig
+            | IndexReach::Pipenv
+            | IndexReach::CentralRepository => UrlUserRule::SameUser,
+        };
         Self {
             registries: OperatorRegistries::declared_without_login(&url),
             setting,
             url,
+            spelling,
             reaches: BTreeSet::from([reach]),
             logins: Box::new(Logins {
                 url: url_login,
+                url_user,
                 ..Logins::default()
             }),
         }
@@ -506,8 +533,9 @@ impl OperatorIndex {
         Some(Self::declared(kind.setting(), url, kind.reach(), login))
     }
 
-    /// This index with the login its tool's own settings give, which a login in the URL
-    /// overrides.
+    /// This index with the login its tool's own settings give. A password in the URL
+    /// overrides it, and a URL user without one is completed or replaced as the tool reading
+    /// that setting would. A later call fills only what earlier ones left unset.
     ///
     /// # Examples
     ///
@@ -529,7 +557,10 @@ impl OperatorIndex {
     /// ```
     #[must_use]
     pub fn with_tool_login(mut self, login: Option<ToolLogin>) -> Self {
-        self.logins.tool = self.logins.tool.or_else(|| login.map(|login| login.0));
+        self.logins.tool = match (self.logins.tool.take(), login) {
+            (Some(held), Some(later)) => Some(held.or(later)),
+            (held, later) => held.or(later),
+        };
         self
     }
 
@@ -576,11 +607,12 @@ impl OperatorIndex {
     #[must_use]
     pub fn routing_key(&self, namespace: &str) -> String {
         let setting = self.setting.to_string();
-        let login = self
-            .own_login()
-            .and_then(|login| auth_digest(&self.url, Some(login.digest_input().expose_secret())))
+        let login: String = [self.own_login(), self.last_login()]
+            .into_iter()
+            .flatten()
+            .filter_map(|login| auth_digest(&self.url, Some(login.digest_input().expose_secret())))
             .map(|digest| digest.to_string())
-            .unwrap_or_default();
+            .collect();
         let sources = self.logins.sources.fingerprint();
         crate::hash_routing_key(
             namespace,
@@ -588,9 +620,33 @@ impl OperatorIndex {
         )
     }
 
-    /// The login its URL or its tool's settings give.
-    fn own_login(&self) -> Option<&IndexLogin> {
-        self.logins.url.as_ref().or(self.logins.tool.as_ref())
+    /// The login its URL and its tool's settings give.
+    fn own_login(&self) -> Option<IndexLogin> {
+        let logins = &self.logins;
+        match (&logins.url, &logins.tool) {
+            (Some(url), Some(tool)) if !url.has_password() => Some(
+                tool.replacing(url, logins.url_user)
+                    .unwrap_or_else(|| url.clone()),
+            ),
+            (Some(url), _) => Some(url.clone()),
+            (None, tool) => tool.as_ref().map(ToolLogin::login),
+        }
+    }
+
+    /// The written login tried when neither [`Self::own_login`] nor any other source will do.
+    fn last_login(&self) -> Option<IndexLogin> {
+        let url = self.logins.url.as_ref().filter(|url| !url.has_password())?;
+        let tool = self.logins.tool.as_ref()?;
+        tool.completing_last(url, self.logins.url_user)
+    }
+
+    /// The URL as `keyring` may hold it: as the setting spells it, then the other way.
+    fn url_spellings(&self) -> [String; 2] {
+        let slashed = format!("{}/", self.url);
+        match self.spelling {
+            UrlSpelling::Bare => [self.url.clone(), slashed],
+            UrlSpelling::Slashed => [slashed, self.url.clone()],
+        }
     }
 
     const fn sources(&self) -> &CredentialSources {
@@ -629,7 +685,10 @@ impl OperatorIndex {
             self.reaches.extend(&other.reaches);
             let (logins, others) = (&mut self.logins, &other.logins);
             logins.url = logins.url.take().or_else(|| others.url.clone());
-            logins.tool = logins.tool.take().or_else(|| others.tool.clone());
+            if logins.tool.is_none() && others.tool.is_some() {
+                logins.tool.clone_from(&others.tool);
+                logins.url_user = others.url_user;
+            }
             logins.sources.combine(&others.sources);
         }
         same

@@ -93,7 +93,21 @@ pub(crate) struct UndecodableUserinfo;
 /// assert!(ToolLogin::from_env(&MapEnv::new(), &user, &password).is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolLogin(pub(super) IndexLogin);
+pub struct ToolLogin {
+    user: Option<Redacted>,
+    password: Option<Redacted>,
+}
+
+/// How a tool's settings complete a URL whose login is a user name alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum UrlUserRule {
+    /// uv: settings of the same user name supply the password.
+    #[default]
+    SameUser,
+    /// PDM: settings with a user name and a password replace the URL's, and a password alone
+    /// completes it once netrc and `keyring` have not.
+    PdmSettings,
+}
 
 impl ToolLogin {
     /// The login the variables `user` and `password` of `env` give, `None` when both are unset
@@ -140,11 +154,50 @@ impl ToolLogin {
     }
 
     fn of(user: Option<Redacted>, password: Option<Redacted>) -> Option<Self> {
-        if user.is_none() && password.is_none() {
-            return None;
+        (user.is_some() || password.is_some()).then_some(Self { user, password })
+    }
+
+    /// These settings, with what they leave unset taken from `later`.
+    pub(super) fn or(self, later: Self) -> Self {
+        Self {
+            user: self.user.or(later.user),
+            password: self.password.or(later.password),
         }
-        let user = user.unwrap_or_else(|| Redacted::new(String::new()));
-        Some(Self(IndexLogin::new(user, password)))
+    }
+
+    /// The login of these settings alone; an unset user name is empty.
+    pub(super) fn login(&self) -> IndexLogin {
+        let user = self.user.clone();
+        IndexLogin::new(
+            user.unwrap_or_else(|| Redacted::new(String::new())),
+            self.password.clone(),
+        )
+    }
+
+    /// The login that takes the place of `url`, a user name alone, before any other source is
+    /// asked.
+    pub(super) fn replacing(&self, url: &IndexLogin, rule: UrlUserRule) -> Option<IndexLogin> {
+        let (user, _) = (self.user.as_ref()?, self.password.as_ref()?);
+        let applies = match rule {
+            UrlUserRule::SameUser => user.expose_secret() == url.user(),
+            UrlUserRule::PdmSettings => true,
+        };
+        applies.then(|| self.login())
+    }
+
+    /// The login that completes `url`, a user name alone, once netrc and `keyring` have not.
+    pub(super) fn completing_last(
+        &self,
+        url: &IndexLogin,
+        rule: UrlUserRule,
+    ) -> Option<IndexLogin> {
+        match rule {
+            UrlUserRule::PdmSettings if self.user.is_none() => self
+                .password
+                .clone()
+                .map(|password| IndexLogin::new(url.user.clone(), Some(password))),
+            UrlUserRule::PdmSettings | UrlUserRule::SameUser => None,
+        }
     }
 }
 

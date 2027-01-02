@@ -493,3 +493,188 @@ async fn pip_keyring_provider_applies_to_an_index_only_pdm_names() {
         );
     }
 }
+
+/// The login of a mirror is put together from the sources its tool reads it from, field by
+/// field for PDM and under the same user name for uv.
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn check_completes_a_login_from_the_tools_own_settings() {
+    use index_access::batch11::Sandbox;
+    use index_access::{MIRROR, MIRROR_PAGE, answer, basic, page, pdm_config, pyproject};
+
+    /// `u:p`.
+    const FULL: &str = "dTpw";
+    /// `u:`.
+    const ALONE: &str = "dTo=";
+    const NAMED: &str = "https://u@mirror.corp.invalid/simple";
+    /// The case, its sandbox and variables, and the login the index gets.
+    type Case<'a> = (&'a str, Sandbox, Vec<(&'a str, &'a str)>, &'a str);
+
+    let pdm = |url: &str, fields: &str| {
+        let sandbox = pyproject();
+        pdm_config(&sandbox, &format!("[pypi]\nurl = \"{url}\"\n{fields}"));
+        sandbox
+    };
+    let uv = || pyproject();
+    let corp = format!("corp={NAMED}");
+    let cases: [Case<'_>; 7] = [
+        (
+            "PDM user in the file, password in the variable",
+            pdm(MIRROR, "username = \"u\"\n"),
+            vec![("PDM_PYPI_PASSWORD", "p")],
+            FULL,
+        ),
+        (
+            "PDM user in the variable, password in the file",
+            pdm(MIRROR, "password = \"p\"\n"),
+            vec![("PDM_PYPI_USERNAME", "u")],
+            FULL,
+        ),
+        (
+            "PDM settings replace a URL user without a password",
+            pdm(
+                "https://old@mirror.corp.invalid/simple",
+                "username = \"u\"\npassword = \"p\"\n",
+            ),
+            vec![],
+            FULL,
+        ),
+        (
+            "PDM password alone completes the URL user after a refusal",
+            pdm(NAMED, "password = \"p\"\n"),
+            vec![],
+            FULL,
+        ),
+        (
+            "uv variables of the same user",
+            uv(),
+            vec![
+                ("UV_INDEX", &corp),
+                ("UV_INDEX_CORP_USERNAME", "u"),
+                ("UV_INDEX_CORP_PASSWORD", "p"),
+            ],
+            FULL,
+        ),
+        (
+            "uv variables of another user",
+            uv(),
+            vec![
+                ("UV_INDEX", &corp),
+                ("UV_INDEX_CORP_USERNAME", "other"),
+                ("UV_INDEX_CORP_PASSWORD", "p"),
+            ],
+            ALONE,
+        ),
+        (
+            "uv password without a user",
+            uv(),
+            vec![("UV_INDEX", &corp), ("UV_INDEX_CORP_PASSWORD", "p")],
+            ALONE,
+        ),
+    ];
+
+    for (case, sandbox, envs, expected) in cases {
+        let mut server = mockito::Server::new_async().await;
+        // Made first, so the refusal that matches anything does not take its request.
+        let accepted = answer(
+            &mut server,
+            MIRROR_PAGE,
+            basic(expected),
+            200,
+            &page(&["1.0.0"]),
+            Some(1),
+        )
+        .await;
+        let _refused = answer(
+            &mut server,
+            MIRROR_PAGE,
+            mockito::Matcher::Any,
+            401,
+            "",
+            None,
+        )
+        .await;
+
+        let run = sandbox.check(&server.url(), &envs).await;
+
+        assert!(accepted.matched_async().await, "{case}: {}", run.all());
+    }
+}
+
+/// A keyring entry stored under the index URL with a trailing `/` is found, however the tool's
+/// setting spells the URL.
+#[cfg(all(unix, feature = "test-util"))]
+#[tokio::test]
+async fn check_finds_a_keyring_entry_stored_with_a_trailing_slash() {
+    use index_access::{MIRROR_PAGE, answer, basic, keyring_program, page, requirements};
+
+    /// `ci:krpass`.
+    const FOUND: &str = "Y2k6a3JwYXNz";
+
+    for (variable, url, provider) in [
+        (
+            "UV_DEFAULT_INDEX",
+            "https://ci@mirror.corp.invalid/simple/",
+            "UV_KEYRING_PROVIDER",
+        ),
+        (
+            "PIP_INDEX_URL",
+            "https://ci@mirror.corp.invalid/simple/",
+            "PIP_KEYRING_PROVIDER",
+        ),
+        (
+            "PIP_INDEX_URL",
+            "https://ci@mirror.corp.invalid/simple",
+            "PIP_KEYRING_PROVIDER",
+        ),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        // Made first, so the refusal that matches anything does not take its request.
+        let accepted = answer(
+            &mut server,
+            MIRROR_PAGE,
+            basic(FOUND),
+            200,
+            &page(&["1.0.0"]),
+            Some(1),
+        )
+        .await;
+        let _refused = answer(
+            &mut server,
+            MIRROR_PAGE,
+            mockito::Matcher::Any,
+            401,
+            "",
+            None,
+        )
+        .await;
+        let sandbox = requirements();
+        keyring_program(
+            &sandbox,
+            "bin",
+            "case \"$*\" in\n\
+             *--mode=creds*/simple/\\ *) printf '{\"username\":\"ci\",\"password\":\"krpass\"}\\n' ;;\n\
+             *--mode=creds*) exit 1 ;;\n\
+             *'/simple/ '*) printf 'krpass\\n' ;;\n\
+             *) exit 1 ;;\n\
+             esac\n",
+        );
+
+        let run = sandbox
+            .check(
+                &server.url(),
+                &[
+                    (variable, url),
+                    (provider, "subprocess"),
+                    ("PATH", "{root}/bin:/usr/bin:/bin"),
+                ],
+            )
+            .await;
+
+        assert!(
+            accepted.matched_async().await,
+            "{variable}={url}: {}",
+            run.all()
+        );
+    }
+}

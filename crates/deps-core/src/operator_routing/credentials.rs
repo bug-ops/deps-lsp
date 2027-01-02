@@ -151,6 +151,10 @@ pub(super) enum UnreadableNetrc {
 pub(super) struct IndexCredentials {
     url: String,
     own: Option<IndexLogin>,
+    /// Tried after a refusal when no other source has a login.
+    last: Option<IndexLogin>,
+    /// The URL as `keyring` may hold it, the likelier spelling first.
+    spellings: [String; 2],
     sources: CredentialSources,
     /// Without it nothing is sent.
     access: Option<LoginAccess>,
@@ -168,7 +172,9 @@ impl IndexCredentials {
     pub(super) fn new(index: &OperatorIndex, access: Option<LoginAccess>) -> Self {
         Self {
             url: index.expose_url().to_owned(),
-            own: index.own_login().cloned(),
+            own: index.own_login(),
+            last: index.last_login(),
+            spellings: index.url_spellings(),
             sources: index.sources().clone(),
             access,
             unreadable_netrc: UnreadableNetrc::default(),
@@ -372,24 +378,27 @@ impl IndexCredentials {
             // ASSUMPTION: a login the operator wrote out is final, so no other source replaces it.
             Sent::Netrc(_) => None,
             Sent::Own(login) if login.has_password() => None,
-            Sent::Own(_) | Sent::Nothing => match self.sources.keyring {
-                KeyringUse::AfterRefusal | KeyringUse::ByDefault
-                    if self.sources.authenticate != AuthenticatePolicy::Never =>
-                {
-                    let user = sent.login().map(IndexLogin::user);
-                    self.ask(access, user).await?
-                }
-                KeyringUse::AfterRefusal
-                | KeyringUse::ByDefault
-                | KeyringUse::BeforeRequest
-                | KeyringUse::Unset
-                | KeyringUse::Disabled => None,
-            },
+            Sent::Own(_) | Sent::Nothing
+                if self.sources.authenticate == AuthenticatePolicy::Never =>
+            {
+                None
+            }
+            Sent::Own(_) | Sent::Nothing => {
+                let asked = match self.sources.keyring {
+                    KeyringUse::AfterRefusal | KeyringUse::ByDefault => {
+                        let user = sent.login().map(IndexLogin::user);
+                        self.ask(access, user).await?
+                    }
+                    KeyringUse::BeforeRequest | KeyringUse::Unset | KeyringUse::Disabled => None,
+                };
+                asked.or_else(|| self.last.clone().map(Sent::Own))
+            }
         };
         Ok(next.filter(|next| next.login() != sent.login()))
     }
 
-    /// The names `keyring` may hold the login under: the URL, its host, then the further ones.
+    /// The names `keyring` may hold the login under: the URL, its host, the URL with or
+    /// without the trailing `/` it was not written with, then the further ones.
     fn services(&self) -> impl Iterator<Item = String> + '_ {
         let host = Url::parse(&self.url)
             .ok()
@@ -398,8 +407,10 @@ impl IndexCredentials {
             LoginScope::Any => Some(&self.sources.services),
             LoginScope::HostBound => None,
         };
-        std::iter::once(self.url.clone())
+        let [url, respelled] = self.spellings.clone();
+        std::iter::once(url)
             .chain(host)
+            .chain(std::iter::once(respelled))
             .chain(named.into_iter().flatten().cloned())
     }
 
@@ -644,8 +655,10 @@ mod tests {
             }
             IndexCredentials {
                 unreadable_netrc: UnreadableNetrc::default(),
+                spellings: [url.clone(), format!("{url}/")],
                 url,
                 own: None,
+                last: None,
                 sources: CredentialSources::in_home(Some(&self.home()), LoginScope::Any)
                     .with_netrc(&env)
                     .with_keyring(KeyringUse::AfterRefusal, &env),
@@ -749,8 +762,15 @@ mod tests {
                 .with_keyring_service("pdm-pypi-corp".into());
             let services: Vec<String> = credentials.services().collect();
 
-            assert_eq!(services[..2], ["https://idx.invalid/simple", "idx.invalid"]);
-            assert_eq!(services.len(), 2 + named, "{scope:?}");
+            assert_eq!(
+                services[..3],
+                [
+                    "https://idx.invalid/simple",
+                    "idx.invalid",
+                    "https://idx.invalid/simple/"
+                ]
+            );
+            assert_eq!(services.len(), 3 + named, "{scope:?}");
         }
     }
 

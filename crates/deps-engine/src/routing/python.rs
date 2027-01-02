@@ -326,6 +326,7 @@ fn uv_overrides(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Overrides,
     };
     let user = match oracle.env_path(OperatorEnvVar::UvConfigFile)? {
         Some(path) => vec![oracle.named_by_variable(path, dir)],
+        None if !uv_discovers_files(oracle)? => Vec::new(),
         None if cfg!(windows) => oracle
             .env_path(OperatorEnvVar::AppData)?
             .map(|data| oracle.under_variable(data.join("uv").join("uv.toml"), dir))
@@ -602,25 +603,40 @@ fn user_pip_files(
     Ok(files)
 }
 
+/// Whether uv still finds `uv.toml` files itself: not with a true `UV_NO_CONFIG`, nor when
+/// `UV_CONFIG_FILE` names the one file it reads instead.
+fn uv_discovers_files(oracle: &RoutingOracle) -> Result<bool, Evidence> {
+    let off = oracle.var("UV_NO_CONFIG")?.is_some_and(|value| {
+        ["1", "true", "yes", "on", "y", "t"]
+            .iter()
+            .any(|truthy| value.trim().eq_ignore_ascii_case(truthy))
+    });
+    let named = oracle.env_path(OperatorEnvVar::UvConfigFile)?;
+    Ok(!off && !named.is_some_and(|path| may_exist(path.as_path())))
+}
+
 fn uv_files(
     oracle: &RoutingOracle,
     dir: Option<&Path>,
 ) -> Result<Vec<(Level, ConfigSource)>, Evidence> {
     let uv_toml = |dir: PathBuf| ConfigSource::Other(dir.join("uv").join("uv.toml"));
+    // ASSUMPTION: a project's file is read even when uv would not, as it can only add caution.
     let mut files: Vec<(Level, ConfigSource)> = above(dir)
         .map(|dir| (Level::Higher, ConfigSource::Other(dir.join("uv.toml"))))
         .collect();
-    files.push((Level::Machine, oracle.machine(MachineFile::UvToml)));
-    files.extend(config_dirs(oracle)?.map(|dir| (Level::Machine, uv_toml(dir))));
-    files.extend(
-        oracle
-            .user_config(dir, "uv", "uv.toml")?
-            .map(|file| (Level::User, file)),
-    );
-    files.extend(oracle.env_path(OperatorEnvVar::AppData)?.map(|data| {
-        let file = data.join("uv").join("uv.toml");
-        (Level::User, oracle.under_variable(file, dir))
-    }));
+    if uv_discovers_files(oracle)? {
+        files.push((Level::Machine, oracle.machine(MachineFile::UvToml)));
+        files.extend(config_dirs(oracle)?.map(|dir| (Level::Machine, uv_toml(dir))));
+        files.extend(
+            oracle
+                .user_config(dir, "uv", "uv.toml")?
+                .map(|file| (Level::User, file)),
+        );
+        files.extend(oracle.env_path(OperatorEnvVar::AppData)?.map(|data| {
+            let file = data.join("uv").join("uv.toml");
+            (Level::User, oracle.under_variable(file, dir))
+        }));
+    }
     files.extend(
         oracle
             .env_path(OperatorEnvVar::UvConfigFile)?

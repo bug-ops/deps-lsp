@@ -3478,6 +3478,50 @@ fn a_public_default_with_a_login_is_the_public_member() {
     }
 }
 
+/// uv reads only the file `UV_CONFIG_FILE` names, and with `UV_NO_CONFIG` none it would find
+/// itself, so the indexes of the other `uv.toml` files are not searched.
+#[test]
+fn a_uv_toml_uv_does_not_read_adds_no_index() {
+    const IGNORED: &str = "extra-index-url = [\"https://ignored.corp.invalid/simple\"]\n";
+    let found = || {
+        Fixture::new()
+            .home_file(".config/uv/uv.toml", IGNORED)
+            .system_file("etc/uv/uv.toml", IGNORED)
+    };
+    let named = || {
+        found()
+            .home_file("named.toml", &format!("index-url = \"{MIRROR}\"\n"))
+            .var_in_home("UV_CONFIG_FILE", "named.toml")
+    };
+    let no_config = || found().var("UV_NO_CONFIG", "1");
+
+    for fixture in [
+        named(),
+        named().var("UV_NO_CONFIG", "true"),
+        no_config().var("UV_DEFAULT_INDEX", MIRROR),
+    ] {
+        let route = operator_verdict(&fixture, EcosystemId::Pypi, true);
+        assert_matches!(
+            &route,
+            OperatorRoute::Index(index) if index.expose_url() == MIRROR,
+            "{:?}",
+            fixture.env
+        );
+    }
+    assert_eq!(
+        operator_verdict(&no_config(), EcosystemId::Pypi, true),
+        OperatorRoute::Default
+    );
+    for fixture in [found(), found().var("UV_NO_CONFIG", "0")] {
+        assert_ne!(
+            operator_verdict(&fixture, EcosystemId::Pypi, true),
+            OperatorRoute::Default,
+            "{:?}",
+            fixture.env
+        );
+    }
+}
+
 /// For an adapter that never sends it, a login written in the public index's URL changes
 /// nothing, wherever the URL is set; for one that reads no login it is a reroute.
 #[test]
