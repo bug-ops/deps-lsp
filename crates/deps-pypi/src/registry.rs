@@ -142,6 +142,21 @@ pub fn package_url(name: &str) -> String {
     format!("{}/{}", PYPI_URL, urlencoding::encode(&normalized))
 }
 
+/// The form of `name` to ask an index by; an error, before any request, when nothing is left
+/// of it, as the URL would then be that of the index root.
+fn request_name(name: &str, registry: &'static str) -> Result<String> {
+    let normalized = crate::name::normalize(name);
+    if normalized.is_empty() {
+        warn_rejected_value(
+            "pypi_normalized_name_empty",
+            "PyPI simple API request URL",
+            name,
+        );
+        return Err(DepsError::not_found_locally(name, registry));
+    }
+    Ok(normalized)
+}
+
 /// Builds the Simple API request URL for `normalized`'s version listing against `base`.
 ///
 /// `base` is `PYPI_SIMPLE_BASE` for the public registry, or a resolved
@@ -621,15 +636,7 @@ impl PypiRegistry {
         name: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<ParsedSimpleApi> {
-        let normalized = crate::name::normalize(name);
-        if normalized.is_empty() {
-            warn_rejected_value(
-                "pypi_normalized_name_empty",
-                "PyPI simple API request URL",
-                name,
-            );
-            return Err(DepsError::not_found_locally(name, self.tier.label()));
-        }
+        let normalized = request_name(name, self.tier.label())?;
         let url = simple_api_url(&self.simple_base, &normalized);
         let PypiRegistryTier::OperatorDeclared(endpoint) = &self.tier else {
             return self.fetch_catalog(name, &url).await;

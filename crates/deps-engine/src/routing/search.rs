@@ -15,7 +15,7 @@ use deps_core::parser::DependencySource;
 use deps_core::search_gate::{SearchGate, SearchRouting};
 use deps_core::{Dependency, EcosystemId, PackageName};
 
-use super::{Evidence, RoutingOracle, RoutingScope};
+use super::{Evidence, PublicUrlLogin, RoutingOracle, RoutingScope};
 
 /// Most names starting with the typed text that are checked; with more, nothing is searched.
 const MAX_MENTIONED_NAMES: usize = 256;
@@ -327,11 +327,13 @@ impl SearchRouting for ManifestSearch {
         if self.elsewhere.iter().any(|name| name.starts_with(&typed)) {
             return false;
         }
-        let oracle = RoutingOracle::new(
+        let mut oracle = RoutingOracle::new(
             self.root.clone(),
             self.settings.home.clone(),
             Arc::clone(&self.settings.env),
         );
+        // The one adapter that offers completions reads index logins, and sends none there.
+        oracle.public_url_login = PublicUrlLogin::Dropped;
         let vouching: Vec<bool> = self
             .fallbacks
             .iter()
@@ -400,6 +402,29 @@ mod tests {
     #[cfg(feature = "cargo")]
     const PATCHED: &str =
         "[patch.crates-io]\ncorp-lib = { git = \"https://git.corp.example/acme/corp-lib\" }\n";
+
+    /// FR-034: a login in the public index's URL leaves it the public index.
+    #[cfg(feature = "pypi")]
+    #[tokio::test]
+    async fn a_login_in_the_public_index_url_leaves_names_searchable() {
+        for (url, searched) in [
+            ("https://u:t@pypi.org/simple", true),
+            ("https://u:t@pypi.corp.example/simple", false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let admitted = settings(MapEnv::new().with_var("PIP_INDEX_URL", url))
+                .gate(
+                    workspace.path().to_path_buf(),
+                    EcosystemId::Pypi,
+                    workspace.path().join("requirements.txt"),
+                    text("requ"),
+                    &[],
+                )
+                .admit("requ")
+                .await;
+            assert_eq!(admitted.is_some(), searched, "{url}");
+        }
+    }
 
     #[cfg(feature = "cargo")]
     #[tokio::test]

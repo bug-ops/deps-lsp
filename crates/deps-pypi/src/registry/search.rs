@@ -17,7 +17,7 @@ use deps_core::{ChainNotFound, DepsError, EcosystemId, FetchDeadline, Result};
 use pep440_rs::Version;
 use url::Url;
 
-use super::{ParsedSimpleApi, PypiRegistry, PypiRegistryTier, simple_api_url};
+use super::{ParsedSimpleApi, PypiRegistry, PypiRegistryTier, request_name, simple_api_url};
 use crate::types::PypiVersion;
 
 /// The one host whose `403` uv reads as a package the index does not have.
@@ -72,9 +72,10 @@ impl PypiRegistry {
         name: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<ParsedSimpleApi> {
+        let normalized = request_name(name, CONFIGURED_INDEX)?;
         let lookups: Vec<_> = std::iter::once(self)
             .chain(self.fallback_chain.iter().map(Arc::as_ref))
-            .map(|member| Box::pin(member.member_catalog(order, name, deadline)))
+            .map(|member| Box::pin(member.member_catalog(order, name, &normalized, deadline)))
             .collect();
         let found = order
             .ask(lookups)
@@ -100,10 +101,10 @@ impl PypiRegistry {
         &self,
         order: SearchOrder,
         name: &str,
+        normalized: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<Option<ParsedSimpleApi>> {
-        let normalized = crate::name::normalize(name);
-        let url = simple_api_url(&self.simple_base, &normalized);
+        let url = simple_api_url(&self.simple_base, normalized);
         let lookup = Box::pin(async {
             match self.fetch_page(&url).await {
                 Ok(data) => self.parse_page(name, data.as_ref()).map(Some),
@@ -174,6 +175,8 @@ fn merged(catalogs: Vec<ParsedSimpleApi>) -> ParsedSimpleApi {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn catalog(versions: &[(&str, bool)]) -> ParsedSimpleApi {
@@ -189,6 +192,27 @@ mod tests {
             quarantine: None,
             deprecation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_name_nothing_is_left_of_asks_no_member() {
+        let mut server = mockito::Server::new_async().await;
+        let asked = server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let member = PypiRegistry::with_public_base_for_test(
+            Arc::new(deps_core::HttpCache::new()),
+            format!("{}/simple", server.url()),
+        );
+
+        let found = member
+            .search_catalog(SearchOrder::BestOfAll, "..", None)
+            .await;
+
+        assert_matches!(found.err(), Some(DepsError::PackageNotFound { .. }));
+        asked.assert_async().await;
     }
 
     #[test]
