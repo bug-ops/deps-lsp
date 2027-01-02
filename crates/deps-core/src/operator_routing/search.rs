@@ -10,7 +10,7 @@ use crate::net_policy::EnvSource;
 use crate::{Result, hash_routing_key};
 
 /// The most operator indexes one search asks; a configuration naming more is not followed.
-pub const MAX_SEARCH_MEMBERS: usize = 8;
+const MAX_SEARCH_MEMBERS: usize = 8;
 
 /// How the members of a search are asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,7 +107,7 @@ pub struct IndexSearch {
 impl IndexSearch {
     /// A search of `members`, in lookup order. Members naming one index are one.
     ///
-    /// `None` without a member, with more than [`MAX_SEARCH_MEMBERS`], with one index under two
+    /// `None` without a member, with more than 8, with one index under two
     /// logins, and for a single member with the public index absent, which is no search.
     #[must_use]
     pub fn new(
@@ -329,7 +329,7 @@ impl OperatorIndex {
             .as_str()
             .split_whitespace()
             .map(|entry| {
-                if super::is_public_pypi_index(entry) {
+                if super::is_public_pypi_index_ignoring_login(entry) {
                     return Some(ExtraEntry::Public);
                 }
                 let (entry_name, url) = if variable.names_entries() {

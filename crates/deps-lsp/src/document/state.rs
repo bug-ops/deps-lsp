@@ -1706,8 +1706,11 @@ fn matching_watch_effect<'a>(
 /// A login is read only out of the reach of `folders`, the client's workspace.
 #[cfg(not(test))]
 fn process_operator_routes(folders: WorkspaceFolders) -> OperatorRoutes {
-    deps_engine::routing::process_operator_routes(Arc::new(deps_core::net_policy::ProcessEnv))
-        .with_full_index_access(LoginPrompts::Answerable, folders)
+    deps_engine::routing::process_operator_routes_with_logins(
+        Arc::new(deps_core::net_policy::ProcessEnv),
+        LoginPrompts::Answerable,
+        folders,
+    )
 }
 
 /// Unit tests must not be judged by the settings of the machine they run on.
@@ -2147,6 +2150,11 @@ impl ServerState {
     pub(crate) fn set_workspace_folders(&self, folders: Vec<std::path::PathBuf>) {
         self.login_folders.set(folders.clone());
         let _ = self.workspace_folders.set(folders);
+    }
+
+    /// Keeps logins and programs away from folders the client opened after `initialize`.
+    pub(crate) fn add_login_folders(&self, folders: Vec<std::path::PathBuf>) {
+        self.login_folders.add(folders);
     }
 
     /// The gate a package name typed on a line of the document at `uri` passes before a public
@@ -3293,6 +3301,21 @@ mod tests {
         state.set_workspace_folders(Vec::new());
 
         assert!(!state.login_folders.set(Vec::new()), "already stored");
+    }
+
+    #[test]
+    fn a_folder_opened_later_is_kept_out_of_the_login_search() {
+        let later = tempfile::tempdir().unwrap();
+        let state = ServerState::new();
+        state.set_workspace_folders(Vec::new());
+
+        state.add_login_folders(vec![later.path().to_path_buf()]);
+
+        assert!(
+            state
+                .login_folders
+                .encloses(&later.path().join("keyring"), None)
+        );
     }
 
     /// #2481: removing a document ends exactly the tables whose lifetime is the document's.

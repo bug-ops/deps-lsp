@@ -4,7 +4,7 @@
 use deps_core::fs_probe::{ConfigFile, read_config};
 use deps_core::operator_routing::{
     AuthenticatePolicy, ExtraEntry, ExtraIndexVariable, IndexFile, IndexVariable, OperatorIndex,
-    OperatorRoute, PublicIndex, SearchOrder, is_public_pypi_index,
+    OperatorRoute, PublicIndex, SearchOrder, is_public_pypi_index_ignoring_login,
 };
 use toml_span::value::{Table, Value};
 
@@ -77,7 +77,6 @@ impl ToolIndexes {
         }
         let mut listed = combined(self.named, lists)?;
         listed.extend(combined(self.urls, lists)?);
-
         let mut public_listed = false;
         let mut members = Vec::new();
         for extra in listed {
@@ -185,7 +184,10 @@ impl Collected {
             let Some(value) = oracle.var(variable.name()).ok()? else {
                 continue;
             };
-            if value.split_whitespace().all(is_public_pypi_index) {
+            if value
+                .split_whitespace()
+                .all(|url| oracle.public_url_login.is_public(url))
+            {
                 continue;
             }
             let index = OperatorIndex::from_env(oracle.env.as_ref(), variable)?;
@@ -279,10 +281,11 @@ impl Collected {
         kind: IndexFile,
         declared: Declaration<'_>,
     ) -> Option<Extra> {
-        if is_public_pypi_index(declared.url) {
+        // A login written in the public index's URL does not make an extra one another index.
+        if is_public_pypi_index_ignoring_login(declared.url) {
             // ASSUMPTION: a project file may narrow where names go, never widen it.
             return match source {
-                ConfigSource::Usable(_) => Some(Extra::Public),
+                ConfigSource::Usable(..) => Some(Extra::Public),
                 ConfigSource::Other(_) => None,
             };
         }
@@ -340,7 +343,7 @@ impl Collected {
         for UvEntry { role, declared } in entries {
             match role {
                 UvRole::Default => {
-                    if default_overridden || is_public_pypi_index(declared.url) {
+                    if default_overridden || oracle.public_url_login.is_public(declared.url) {
                         continue;
                     }
                     let Some(index) = source.index(IndexFile::UvConfig, declared.url) else {
@@ -374,7 +377,7 @@ impl Collected {
         entries: PdmEntries<'_>,
     ) -> bool {
         if let Some(declared) = entries.default
-            && !is_public_pypi_index(declared.url)
+            && !oracle.public_url_login.is_public(declared.url)
         {
             let Some(index) = source.index(IndexFile::PdmConfig, declared.url) else {
                 return false;
@@ -396,7 +399,7 @@ impl Collected {
             self.pdm_stored.push((name.to_owned(), entry));
         }
         // Only the operator's own files may turn stored indexes off.
-        if let (Some(ignores), ConfigSource::Usable(_)) = (entries.ignore_stored, source) {
+        if let (Some(ignores), ConfigSource::Usable(..)) = (entries.ignore_stored, source) {
             self.pdm_ignores_stored = Some(self.pdm_ignores_stored.unwrap_or(true) && ignores);
         }
         true
@@ -459,7 +462,15 @@ impl Collected {
 
     /// The one route every tool that says anything agrees on, `None` when there is none.
     pub(super) fn route(mut self) -> Option<OperatorRoute> {
-        if self.pdm_ignores_stored != Some(true) && !self.pdm_stored.is_empty() {
+        // PDM then reads no index of its configuration, `pypi.url` included, and what it asks
+        // instead is not followed.
+        // ASSUMPTION: `PDM_PYPI_URL` sets that key, so it counts like the file's.
+        if self.pdm_ignores_stored == Some(true)
+            && !(self.pdm.defaults.is_empty() && self.pdm_stored.is_empty())
+        {
+            return None;
+        }
+        if !self.pdm_stored.is_empty() {
             let entries = self
                 .pdm_stored
                 .into_iter()

@@ -194,6 +194,25 @@ impl KeyringUse {
     }
 }
 
+/// Which of the logins kept outside an index's own declaration it may be sent.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::operator_routing::LoginScope;
+///
+/// assert!(LoginScope::HostBound < LoginScope::Any);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LoginScope {
+    /// Only what is kept for the index's own host, for one named by a file that may be a
+    /// project's: no netrc `default` entry and no `keyring` entry under a tool's own name.
+    #[default]
+    HostBound,
+    /// Any of them, for an index the operator named.
+    Any,
+}
+
 /// Where the login of an index may be looked for, besides its URL and its tool's settings.
 ///
 /// Reads nothing when built; only an [`OperatorRoutes`](super::OperatorRoutes) with full index
@@ -203,10 +222,12 @@ impl KeyringUse {
 ///
 /// ```
 /// use deps_core::net_policy::MapEnv;
-/// use deps_core::operator_routing::{AuthenticatePolicy, CredentialSources, KeyringUse};
+/// use deps_core::operator_routing::{
+///     AuthenticatePolicy, CredentialSources, KeyringUse, LoginScope,
+/// };
 ///
 /// let env = MapEnv::new();
-/// let sources = CredentialSources::in_home(None)
+/// let sources = CredentialSources::in_home(None, LoginScope::Any)
 ///     .with_netrc(&env)
 ///     .with_keyring(KeyringUse::ByDefault, &env)
 ///     .with_authenticate(AuthenticatePolicy::Auto);
@@ -217,6 +238,7 @@ pub struct CredentialSources {
     pub(crate) netrc: Option<NetrcSource>,
     pub(crate) keyring: KeyringUse,
     pub(crate) authenticate: AuthenticatePolicy,
+    pub(crate) scope: LoginScope,
     pub(crate) environment: Option<KeyringEnvironment>,
     pub(crate) services: BTreeSet<String>,
     pub(crate) home: Option<OperatorPath>,
@@ -232,11 +254,13 @@ pub(crate) enum NetrcSource {
 }
 
 impl CredentialSources {
-    /// No source yet. `home` holds the user's netrc file and is where `keyring` runs.
+    /// No source yet. `home` holds the user's netrc file and is where `keyring` runs; `scope`
+    /// says which of the logins found there the index may be sent.
     #[must_use]
-    pub fn in_home(home: Option<&OperatorPath>) -> Self {
+    pub fn in_home(home: Option<&OperatorPath>, scope: LoginScope) -> Self {
         Self {
             home: home.cloned(),
+            scope,
             ..Self::default()
         }
     }
@@ -283,7 +307,8 @@ impl CredentialSources {
         self
     }
 
-    /// Adds what another tool naming the same index allows; the stricter setting wins.
+    /// Adds what another tool naming the same index allows; the stricter setting wins, but an
+    /// index one of them names as the operator's has that scope.
     pub(crate) fn combine(&mut self, other: &Self) {
         if self.home.is_none() {
             self.home.clone_from(&other.home);
@@ -293,6 +318,7 @@ impl CredentialSources {
         }
         self.keyring = self.keyring.combine(other.keyring);
         self.authenticate = self.authenticate.max(other.authenticate);
+        self.scope = self.scope.max(other.scope);
         if self.environment.is_none() {
             self.environment.clone_from(&other.environment);
         }
@@ -305,8 +331,8 @@ impl CredentialSources {
     /// What tells two sets apart, naming no secret.
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{:?}|{:?}|{:?}|{:?}",
-            self.netrc, self.keyring, self.authenticate, self.services
+            "{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.netrc, self.keyring, self.authenticate, self.scope, self.services
         )
     }
 }

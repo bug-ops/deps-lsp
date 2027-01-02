@@ -43,6 +43,8 @@ mod go_resolve;
 mod library_docs;
 #[cfg(feature = "test-util")]
 mod nuget_latest;
+#[cfg(all(feature = "test-util", feature = "pypi"))]
+mod public_index_login;
 #[cfg(feature = "test-util")]
 mod routing_batch;
 #[cfg(feature = "test-util")]

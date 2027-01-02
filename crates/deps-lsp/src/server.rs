@@ -32,14 +32,15 @@ use tower_lsp_server::ls_types::{
     CodeLensParams, CompletionOptions, CompletionOptionsCompletionItem, CompletionParams,
     CompletionResponse, DiagnosticOptions, DiagnosticServerCapabilities,
     DidChangeConfigurationParams, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentChanges,
-    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
-    DocumentLink, DocumentLinkOptions, DocumentLinkParams, ExecuteCommandOptions,
-    ExecuteCommandParams, FullDocumentDiagnosticReport, Hover, HoverParams,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentChanges, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentDiagnosticReportResult, DocumentLink, DocumentLinkOptions, DocumentLinkParams,
+    ExecuteCommandOptions, ExecuteCommandParams, FullDocumentDiagnosticReport, Hover, HoverParams,
     HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, InlayHint,
     InlayHintParams, MessageType, OneOf, OptionalVersionedTextDocumentIdentifier, Registration,
     RelatedFullDocumentDiagnosticReport, ServerCapabilities, ServerInfo, TextDocumentEdit,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri, WorkspaceEdit,
+    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use tower_lsp_server::{Client, LanguageServer, jsonrpc::Result};
 
@@ -86,10 +87,16 @@ mod commands {
     pub(super) const PIN_ALL_TO_SHA: &str = deps_core::lsp_helpers::PIN_ALL_TO_SHA_COMMAND_ID;
 }
 
+/// The directory a client's workspace folder names, `None` for a URI that is no local file.
+fn folder_path(uri: &Uri) -> Option<std::path::PathBuf> {
+    crate::lsp_types_interop::from_lsp_uri(uri).and_then(|url| url.to_file_path().ok())
+}
+
 /// Every directory the client may treat as a workspace root: `workspaceFolders`, the
 /// deprecated `rootUri` / `rootPath`, and the server's own working directory (#1964).
 ///
-/// Folders added after `initialize` are not tracked (spec 101 residual risk).
+/// Folders added after `initialize` are not tracked (spec 101 residual risk); only the login
+/// lookup follows them.
 fn initialize_workspace_roots(params: &InitializeParams) -> Vec<std::path::PathBuf> {
     initialize_workspace_folders(params)
         .into_iter()
@@ -103,15 +110,12 @@ fn initialize_workspace_roots(params: &InitializeParams) -> Vec<std::path::PathB
 fn initialize_workspace_folders(params: &InitializeParams) -> Vec<std::path::PathBuf> {
     #[expect(deprecated, reason = "older clients only send rootUri / rootPath")]
     let (root_uri, root_path) = (params.root_uri.as_ref(), params.root_path.as_ref());
-    let uri_path = |uri: &Uri| {
-        crate::lsp_types_interop::from_lsp_uri(uri).and_then(|url| url.to_file_path().ok())
-    };
     params
         .workspace_folders
         .iter()
         .flatten()
-        .filter_map(|folder| uri_path(&folder.uri))
-        .chain(root_uri.and_then(uri_path))
+        .filter_map(|folder| folder_path(&folder.uri))
+        .chain(root_uri.and_then(folder_path))
         .chain(root_path.map(std::path::PathBuf::from))
         .collect()
 }
@@ -1564,6 +1568,13 @@ impl Backend {
                 ],
                 ..Default::default()
             }),
+            workspace: Some(WorkspaceServerCapabilities {
+                workspace_folders: Some(WorkspaceFoldersServerCapabilities {
+                    supported: Some(true),
+                    change_notifications: Some(OneOf::Left(true)),
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -2040,6 +2051,16 @@ impl LanguageServer for Backend {
             self.client.publish_diagnostics(uri, cleared, None)
         })
         .await;
+    }
+
+    async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        // Removed folders stay known: what was the project's does not become the operator's.
+        let added = params.event.added.iter();
+        self.state.add_login_folders(
+            added
+                .filter_map(|folder| folder_path(&folder.uri))
+                .collect(),
+        );
     }
 
     /// Not routed through `canonicalize_uri` (#1086): `change.uri` here is a watched
@@ -2878,6 +2899,9 @@ mod tests {
         assert!(caps.inlay_hint_provider.is_some());
 
         assert!(caps.diagnostic_provider.is_some());
+
+        let folders = caps.workspace.and_then(|w| w.workspace_folders).unwrap();
+        assert_eq!(folders.change_notifications, Some(OneOf::Left(true)));
     }
 
     #[tokio::test]

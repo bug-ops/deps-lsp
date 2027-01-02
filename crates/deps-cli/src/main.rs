@@ -109,8 +109,11 @@ fn build_handles(
     let (handles, warnings) = build_runtime_handles(
         policy,
         &ProcessEnv,
-        deps_engine::routing::process_operator_routes(std::sync::Arc::new(ProcessEnv))
-            .with_full_index_access(LoginPrompts::Unanswerable, checked_folders(checked)),
+        deps_engine::routing::process_operator_routes_with_logins(
+            std::sync::Arc::new(ProcessEnv),
+            LoginPrompts::Unanswerable,
+            checked_folders(checked),
+        ),
         osv_endpoint,
     );
     for warning in warnings {

@@ -38,6 +38,7 @@ mod acceptance_invalid_record_note_cli;
 mod acceptance_invalid_record_note_holdout_cli;
 mod acceptance_keyring_cli;
 mod acceptance_keyring_holdout_cli;
+mod acceptance_login_limits_cli;
 mod acceptance_maven_flavour_fix_cli;
 mod acceptance_maven_flavour_fix_holdout_cli;
 mod acceptance_npm_peer_range_cli;

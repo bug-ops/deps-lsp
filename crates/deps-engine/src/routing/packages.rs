@@ -180,7 +180,7 @@ fn bundle_sources(
             .env_path(OperatorEnvVar::BundleUserConfig)?
             .map(|file| oracle.named_by_variable(file, dir)),
     );
-    sources.extend(user.map(ConfigSource::Usable));
+    sources.extend(user.map(ConfigSource::standard));
     Ok(sources)
 }
 
@@ -350,7 +350,7 @@ fn composer_configs(
     let dot = oracle
         .home
         .as_ref()
-        .map(|home| ConfigSource::Usable(home.join(".composer").join("config.json")));
+        .map(|home| ConfigSource::standard(home.join(".composer").join("config.json")));
     let app_data = oracle
         .env_path(OperatorEnvVar::AppData)?
         .map(|data| oracle.under_variable(data.join("Composer").join("config.json"), dir));

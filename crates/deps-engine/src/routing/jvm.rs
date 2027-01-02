@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use deps_core::config_trust::MachineFile;
 use deps_core::fs_probe::{config_ancestors, lexically_normalize};
 use deps_core::operator_routing::{
-    CredentialSources, IndexFile, IndexReach, IndexVariable, OperatorIndex, OperatorRoute,
-    OperatorSetting,
+    CredentialSources, IndexFile, IndexReach, IndexVariable, LoginScope, OperatorIndex,
+    OperatorRoute, OperatorSetting,
 };
 
 use super::xml::{self, Element};
@@ -204,7 +204,7 @@ fn maven_scan(
                 oracle
                     .home
                     .as_ref()
-                    .map(|home| ConfigSource::Usable(home.join(".m2").join("settings.xml"))),
+                    .map(|home| ConfigSource::standard(home.join(".m2").join("settings.xml"))),
             );
             // Maven 4 reads the project's own settings.
             sources.extend(
@@ -719,7 +719,9 @@ fn is_script(name: &str) -> bool {
 pub(super) fn gradle_route(oracle: &RoutingOracle) -> OperatorRoute {
     route_of(gradle_operator(oracle), || {
         let env = oracle.env.as_ref();
-        let sources = CredentialSources::in_home(oracle.home.as_ref()).with_netrc(env);
+        // The variable names the index itself.
+        let sources =
+            CredentialSources::in_home(oracle.home.as_ref(), LoginScope::Any).with_netrc(env);
         OperatorIndex::from_env(env, IndexVariable::GradleMirror)
             .map(|index| index.with_credentials(sources))
     })

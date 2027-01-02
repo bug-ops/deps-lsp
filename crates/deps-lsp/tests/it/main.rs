@@ -20,6 +20,7 @@ mod acceptance_freshness_hold_surfaces;
 mod acceptance_go_latest_module_path_lsp;
 mod acceptance_go_older_targets_lsp;
 mod acceptance_nuget_cpm_watched_config_lsp;
+mod acceptance_operator_login_lsp;
 mod acceptance_pypi_quarantined_lsp;
 mod acceptance_release_checks_holdout_lsp;
 mod acceptance_release_checks_lsp;

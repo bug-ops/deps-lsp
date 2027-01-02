@@ -21,12 +21,11 @@ mod keyring;
 mod login;
 pub mod pip_files;
 mod search;
+mod verdicts;
 
 pub use access::{LoginPrompts, WorkspaceFolders};
-pub use login::{AuthenticatePolicy, CredentialSources, KeyringUse, ToolLogin};
-pub use search::{
-    ExtraEntry, ExtraIndexVariable, IndexSearch, MAX_SEARCH_MEMBERS, PublicIndex, SearchOrder,
-};
+pub use login::{AuthenticatePolicy, CredentialSources, KeyringUse, LoginScope, ToolLogin};
+pub use search::{ExtraEntry, ExtraIndexVariable, IndexSearch, PublicIndex, SearchOrder};
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
@@ -101,11 +100,29 @@ const PUBLIC_PYPI_INDEXES: [&str; 2] =
 /// ```
 #[must_use]
 pub fn is_public_pypi_index(value: &str) -> bool {
-    let url = without_userinfo(without_index_name(value.trim()));
-    let url = url.trim_end_matches('/');
+    let url = without_index_name(value.trim()).trim_end_matches('/');
     PUBLIC_PYPI_INDEXES
         .iter()
         .any(|public| url.eq_ignore_ascii_case(public))
+}
+
+/// [`is_public_pypi_index`] with a login written in the URL dropped.
+///
+/// For entries of a list of extra indexes, and for an adapter that never sends a login to the
+/// public index, such a login does not make the URL another index.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::operator_routing::{is_public_pypi_index, is_public_pypi_index_ignoring_login};
+///
+/// let value = "https://user:token@pypi.org/simple";
+/// assert!(is_public_pypi_index_ignoring_login(value));
+/// assert!(!is_public_pypi_index(value));
+/// ```
+#[must_use]
+pub fn is_public_pypi_index_ignoring_login(value: &str) -> bool {
+    is_public_pypi_index(&without_userinfo(without_index_name(value.trim())))
 }
 
 /// What an operator's settings say about the packages of one ecosystem in one project.
@@ -523,11 +540,13 @@ impl OperatorIndex {
     ///
     /// ```
     /// use deps_core::net_policy::MapEnv;
-    /// use deps_core::operator_routing::{CredentialSources, IndexVariable, OperatorIndex};
+    /// use deps_core::operator_routing::{
+    ///     CredentialSources, IndexVariable, LoginScope, OperatorIndex,
+    /// };
     ///
     /// let env = MapEnv::new().with_var("PIP_INDEX_URL", "https://pypi.corp.example/simple");
     /// let index = OperatorIndex::from_env(&env, IndexVariable::PipIndexUrl).unwrap();
-    /// let sources = CredentialSources::in_home(None).with_netrc(&env);
+    /// let sources = CredentialSources::in_home(None, LoginScope::Any).with_netrc(&env);
     /// let _ = index.with_credentials(sources);
     /// ```
     #[must_use]
@@ -1043,6 +1062,10 @@ enum SettingCause {
     IndexRefusedAccess,
     /// Refused without a login, the keyring pip and PDM use by default left unasked.
     IndexRefusedKeyringSkipped,
+    /// The user name or token of the URL was refused.
+    IndexRefusedName,
+    /// Like [`Self::IndexRefusedName`], with that keyring left unasked.
+    IndexRefusedNameKeyringSkipped,
     IndexLoginRejected,
     IndexLoginUnavailable,
 }
@@ -1052,6 +1075,8 @@ impl From<Refusal> for SettingCause {
         match refusal {
             Refusal::NoLogin => Self::IndexRefusedAccess,
             Refusal::KeyringSkipped => Self::IndexRefusedKeyringSkipped,
+            Refusal::NameRefused => Self::IndexRefusedName,
+            Refusal::NameRefusedKeyringSkipped => Self::IndexRefusedNameKeyringSkipped,
             Refusal::LoginUnavailable => Self::IndexLoginUnavailable,
             Refusal::LoginRejected => Self::IndexLoginRejected,
         }
@@ -1086,7 +1111,9 @@ impl OperatorNotice {
                 SettingCause::IndexRefusedAccess | SettingCause::IndexRefusedKeyringSkipped => {
                     OperatorNoticeCause::IndexRefusedAccess
                 }
-                SettingCause::IndexLoginRejected => OperatorNoticeCause::IndexLoginRejected,
+                SettingCause::IndexRefusedName
+                | SettingCause::IndexRefusedNameKeyringSkipped
+                | SettingCause::IndexLoginRejected => OperatorNoticeCause::IndexLoginRejected,
                 SettingCause::IndexLoginUnavailable => OperatorNoticeCause::IndexLoginUnavailable,
             },
             NoticeSubject::Unread(_) => OperatorNoticeCause::SourceUnread,
@@ -1152,6 +1179,18 @@ impl std::fmt::Display for OperatorNotice {
                 "the {packages} index set by {setting} refused access and no credentials for it were \
                  found, so packages were not checked; this tool does not use the keyring pip and \
                  PDM use by default, set PIP_KEYRING_PROVIDER=subprocess to use it"
+            ),
+            SettingCause::IndexRefusedName => write!(
+                f,
+                "the {packages} index set by {setting} rejected the user name or token in its \
+                 URL, sent without a password because none was found, so packages were not checked"
+            ),
+            SettingCause::IndexRefusedNameKeyringSkipped => write!(
+                f,
+                "the {packages} index set by {setting} rejected the user name or token in its \
+                 URL, sent without a password because none was found, so packages were not \
+                 checked; this tool does not use the keyring pip and PDM use by default, set \
+                 PIP_KEYRING_PROVIDER=subprocess to use it"
             ),
             SettingCause::IndexLoginRejected => write!(
                 f,
@@ -1980,5 +2019,33 @@ mod tests {
                  found, so packages were not checked",
             ]
         );
+    }
+
+    #[test]
+    fn a_refused_url_name_is_not_reported_as_no_credentials() {
+        for (refusal, names_keyring) in [
+            (Refusal::NameRefused, false),
+            (Refusal::NameRefusedKeyringSkipped, true),
+        ] {
+            let routes = OperatorRoutes::default();
+            record(
+                &routes.notices,
+                EcosystemId::Pypi,
+                NoticeSubject::Setting {
+                    setting: OperatorSetting::PipConfig,
+                    cause: refusal.into(),
+                },
+            );
+            let notice = routes.take_notices().remove(0);
+
+            assert_eq!(notice.cause(), OperatorNoticeCause::IndexLoginRejected);
+            let text = notice.to_string();
+            assert!(text.contains("rejected the user name or token"), "{text}");
+            assert!(!text.contains("no credentials"), "{text}");
+            assert_eq!(
+                text.contains("PIP_KEYRING_PROVIDER=subprocess"),
+                names_keyring
+            );
+        }
     }
 }

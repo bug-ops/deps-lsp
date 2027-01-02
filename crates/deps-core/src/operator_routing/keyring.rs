@@ -35,6 +35,9 @@ const FIRST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait between two questions about a name that has no entry.
 const MAX_ABSENT_RETRY: Duration = Duration::from_hours(1);
 
+/// How long after a refused page another one does not run the program again.
+const PAGE_RECHECK: Duration = Duration::from_mins(5);
+
 /// Runs in a row without an accepted login after which none follows.
 const MAX_UNPRODUCTIVE_RUNS: u32 = 5;
 
@@ -218,7 +221,7 @@ struct Credentials {
 /// Runs the `keyring` of `environment` once for `key`, for at most [`RUN_TIMEOUT`].
 pub(crate) async fn run(
     environment: KeyringEnvironment,
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     key: KeyringKey,
 ) -> KeyringAnswer {
     run_within(environment, workspace, key, RUN_TIMEOUT).await
@@ -227,7 +230,7 @@ pub(crate) async fn run(
 /// Neither stream of the program is ever logged.
 async fn run_within(
     environment: KeyringEnvironment,
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     key: KeyringKey,
     timeout: Duration,
 ) -> KeyringAnswer {
@@ -319,6 +322,24 @@ enum State {
     Locked,
 }
 
+/// The answer of a run under way, [`KeyringAnswer::Failed`] once `cutoff` passes.
+async fn wait(
+    mut running: watch::Receiver<Option<KeyringAnswer>>,
+    cutoff: Option<Instant>,
+) -> KeyringAnswer {
+    let answered = running.wait_for(Option::is_some);
+    let answer = match cutoff {
+        Some(cutoff) => tokio::time::timeout_at(cutoff, answered)
+            .await
+            .ok()
+            .and_then(Result::ok),
+        None => answered.await.ok(),
+    };
+    answer
+        .and_then(|answer| answer.clone())
+        .unwrap_or(KeyringAnswer::Failed)
+}
+
 /// What the last run that counts against [`MAX_UNPRODUCTIVE_RUNS`] came to.
 #[derive(Debug, Clone, Copy)]
 enum Unproductive {
@@ -340,6 +361,7 @@ struct Entry {
     state: State,
     unproductive: u32,
     absent_retry: Duration,
+    recheck: Recheck,
 }
 
 impl Default for Entry {
@@ -348,12 +370,47 @@ impl Default for Entry {
             state: State::Idle,
             unproductive: 0,
             absent_retry: FIRST_RETRY,
+            recheck: Recheck::default(),
         }
     }
 }
 
 fn retry_after(unproductive: u32) -> Duration {
     FIRST_RETRY.saturating_mul(1 << unproductive.saturating_sub(1).min(MAX_UNPRODUCTIVE_RUNS))
+}
+
+/// Where a run made because a page was refused stands.
+#[derive(Debug, Default)]
+enum RecheckRun {
+    #[default]
+    None,
+    /// To be made before the login is next used.
+    Due,
+    Running(watch::Receiver<Option<KeyringAnswer>>),
+    /// The keyring refused to unlock, so no such run follows.
+    Locked,
+}
+
+/// The runs made because a page was refused. The held login stays unless one of them returns
+/// another, since the page may just not be this user's.
+#[derive(Debug, Default)]
+struct Recheck {
+    run: RecheckRun,
+    /// The login the last one was made for, until a page is accepted: given again, it is current.
+    of: Option<IndexLogin>,
+    not_before: Option<Instant>,
+    /// Runs since a page was last accepted.
+    runs: u32,
+}
+
+impl Recheck {
+    /// Whether a page refused to `login` is worth another run.
+    fn is_worth_it(&self, login: &IndexLogin, now: Instant) -> bool {
+        matches!(self.run, RecheckRun::None)
+            && self.of.as_ref() != Some(login)
+            && self.runs < MAX_UNPRODUCTIVE_RUNS
+            && self.not_before.is_none_or(|not_before| now >= not_before)
+    }
 }
 
 /// The answers of `keyring` for this process: at most one run per key at a time, and fewer runs
@@ -401,21 +458,74 @@ impl KeyringCache {
     where
         F: Future<Output = KeyringAnswer> + Send + 'static,
     {
-        let mut running = match self.start(key, ask) {
-            Ok(answer) => return answer,
-            Err(running) => running,
-        };
-        let answered = running.wait_for(Option::is_some);
-        let answer = match cutoff {
-            Some(cutoff) => tokio::time::timeout_at(cutoff, answered)
-                .await
-                .ok()
-                .and_then(Result::ok),
-            None => answered.await.ok(),
-        };
-        answer
-            .and_then(|answer| answer.clone())
-            .unwrap_or(KeyringAnswer::Failed)
+        match self.start(key, ask) {
+            Ok(answer) => answer,
+            Err(running) => wait(running, cutoff).await,
+        }
+    }
+
+    /// The login held for `key`, after the run a refused page made due, if any.
+    ///
+    /// A caller waits until `cutoff` and then gets the login held so far, while the run goes on.
+    pub(crate) async fn current<F>(
+        self: &Arc<Self>,
+        key: &KeyringKey,
+        cutoff: Option<Instant>,
+        ask: impl FnOnce() -> F,
+    ) -> Option<IndexLogin>
+    where
+        F: Future<Output = KeyringAnswer> + Send + 'static,
+    {
+        if let Some(running) = self.start_recheck(key, ask) {
+            wait(running, cutoff).await;
+        }
+        self.found(key)
+    }
+
+    /// The run to wait for before using the login of `key`, started when one is due.
+    fn start_recheck<F>(
+        self: &Arc<Self>,
+        key: &KeyringKey,
+        ask: impl FnOnce() -> F,
+    ) -> Option<watch::Receiver<Option<KeyringAnswer>>>
+    where
+        F: Future<Output = KeyringAnswer> + Send + 'static,
+    {
+        self.with_entries(|entries| {
+            let entry = entries.get_mut(key)?;
+            match &entry.recheck.run {
+                RecheckRun::Running(running) => return Some(running.clone()),
+                RecheckRun::Due => {}
+                RecheckRun::None | RecheckRun::Locked => return None,
+            }
+            // A pause or an accepted page since then leaves nothing to ask about.
+            if !matches!(&entry.state, State::Found(held) if Some(held) == entry.recheck.of.as_ref())
+            {
+                entry.recheck.run = RecheckRun::None;
+                return None;
+            }
+            let running = self.spawn_run(key, ask(), Self::finish_recheck);
+            entry.recheck.run = RecheckRun::Running(running.clone());
+            Some(running)
+        })
+    }
+
+    /// Runs `ask` to its end whoever stops waiting, records its answer with `finish`, then
+    /// publishes it.
+    fn spawn_run(
+        self: &Arc<Self>,
+        key: &KeyringKey,
+        ask: impl Future<Output = KeyringAnswer> + Send + 'static,
+        finish: fn(&Self, &KeyringKey, &KeyringAnswer),
+    ) -> watch::Receiver<Option<KeyringAnswer>> {
+        let (answer, running) = watch::channel(None);
+        let (cache, key) = (Arc::clone(self), key.clone());
+        tokio::spawn(async move {
+            let found = ask.await;
+            finish(&cache, &key, &found);
+            answer.send_replace(Some(found));
+        });
+        running
     }
 
     /// The answer held for `key`, else the run to wait for, started when none is under way.
@@ -430,6 +540,12 @@ impl KeyringCache {
         self.with_entries(|entries| {
             let entry = entries.entry(key.clone()).or_default();
             let now = Instant::now();
+            // One process at a time: a recheck under way answers for a login dropped meanwhile.
+            if !matches!(entry.state, State::Found(_))
+                && let RecheckRun::Running(running) = &entry.recheck.run
+            {
+                return Err(running.clone());
+            }
             match &entry.state {
                 State::Found(login) => return Ok(KeyringAnswer::Found(login.clone())),
                 State::Absent { until } if now < *until => return Ok(KeyringAnswer::NoEntry),
@@ -442,14 +558,8 @@ impl KeyringCache {
                 State::Running(running) => return Err(running.clone()),
                 State::Idle | State::Absent { .. } | State::Unproductive { .. } => {}
             }
-            let (answer, running) = watch::channel(None);
+            let running = self.spawn_run(key, ask(), Self::finish);
             entry.state = State::Running(running.clone());
-            let (cache, key, ask) = (Arc::clone(self), key.clone(), ask());
-            tokio::spawn(async move {
-                let found = ask.await;
-                cache.finish(&key, &found);
-                answer.send_replace(Some(found));
-            });
             Err(running)
         })
     }
@@ -488,6 +598,9 @@ impl KeyringCache {
             if !matches!(&entry.state, State::Found(held) if held == login) {
                 return;
             }
+            if matches!(entry.recheck.run, RecheckRun::Due) {
+                entry.recheck.run = RecheckRun::None;
+            }
             entry.unproductive += 1;
             entry.state = if entry.unproductive == 1 {
                 State::Idle
@@ -500,6 +613,48 @@ impl KeyringCache {
         });
     }
 
+    /// The index refused `login` for one page: the program is to be run once more, since the
+    /// login may be old, at most once in [`PAGE_RECHECK`] and not for a login it has just given
+    /// again. The login stays held.
+    pub(crate) fn refused_a_page(&self, key: &KeyringKey, login: &IndexLogin) {
+        let now = Instant::now();
+        self.with_entries(|entries| {
+            if let Some(entry) = entries.get_mut(key)
+                && matches!(&entry.state, State::Found(held) if held == login)
+                && entry.recheck.is_worth_it(login, now)
+            {
+                entry.recheck = Recheck {
+                    run: RecheckRun::Due,
+                    of: Some(login.clone()),
+                    not_before: Some(now + PAGE_RECHECK),
+                    runs: entry.recheck.runs + 1,
+                };
+            }
+        });
+    }
+
+    /// Replaces the held login only with a different one: a failed run takes nothing away.
+    fn finish_recheck(&self, key: &KeyringKey, answer: &KeyringAnswer) {
+        self.with_entries(|entries| {
+            let Some(entry) = entries.get_mut(key) else {
+                return;
+            };
+            entry.recheck.run = match answer {
+                KeyringAnswer::Locked => RecheckRun::Locked,
+                KeyringAnswer::Found(_)
+                | KeyringAnswer::NoEntry
+                | KeyringAnswer::NoProgram
+                | KeyringAnswer::Failed
+                | KeyringAnswer::Rejected => RecheckRun::None,
+            };
+            if let KeyringAnswer::Found(login) = answer
+                && entry.recheck.of.as_ref() != Some(login)
+            {
+                entry.state = State::Found(login.clone());
+            }
+        });
+    }
+
     /// The index took `login`, so its runs count from the start again.
     pub(crate) fn accepted(&self, key: &KeyringKey, login: &IndexLogin) {
         self.with_entries(|entries| {
@@ -507,6 +662,8 @@ impl KeyringCache {
                 && matches!(&entry.state, State::Found(held) if held == login)
             {
                 entry.unproductive = 0;
+                entry.recheck.of = None;
+                entry.recheck.runs = 0;
             }
         });
     }
@@ -643,9 +800,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_caller_gives_up_at_its_cutoff_and_the_next_one_gets_the_answer() {
         let cache = Arc::new(KeyringCache::default());
-        let slow = || async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            KeyringAnswer::Found(login("slow"))
+        let runs = Arc::new(AtomicU32::new(0));
+        let slow = || {
+            let runs = Arc::clone(&runs);
+            async move {
+                runs.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                KeyringAnswer::Found(login("slow"))
+            }
         };
 
         let cutoff = Instant::now() + Duration::from_secs(1);
@@ -657,6 +819,37 @@ mod tests {
             cache.lookup(&key(), None, slow).await,
             KeyringAnswer::Found(login("slow"))
         );
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_at_once_share_one_run_per_service_and_user() {
+        let cache = Arc::new(KeyringCache::default());
+        let runs = Arc::new(AtomicU32::new(0));
+        let keys = [
+            key(),
+            KeyringKey {
+                user: Some(Redacted::new("other".into())),
+                ..key()
+            },
+            KeyringKey {
+                service: "mirror.corp.invalid".into(),
+                ..key()
+            },
+        ];
+
+        let lookups = keys.iter().cycle().take(5 * keys.len()).map(|key| {
+            let runs = Arc::clone(&runs);
+            cache.lookup(key, None, move || async move {
+                runs.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                KeyringAnswer::NoEntry
+            })
+        });
+        let answers = futures::future::join_all(lookups).await;
+
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(answers, vec![KeyringAnswer::NoEntry; 15]);
     }
 
     #[test]
@@ -671,6 +864,40 @@ mod tests {
         );
         assert_eq!(parse(b"\n", Some("u")), KeyringAnswer::NoEntry);
         assert_eq!(parse(b"pw", None), KeyringAnswer::Failed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_locked_keyring_a_missing_entry_and_a_failure_are_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (body, expected) in [
+            (
+                "echo 'keyring.errors.KeyringLocked: x' >&2; exit 1",
+                KeyringAnswer::Locked,
+            ),
+            ("exit 1", KeyringAnswer::NoEntry),
+            ("echo boom >&2; exit 1", KeyringAnswer::Failed),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let program = bin.join("keyring");
+            std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let environment = KeyringEnvironment::capture(
+                &MapEnv::new().with_var("PATH", &bin.display().to_string()),
+            );
+            let folders = WorkspaceFolders::default();
+            folders.set(vec![root.path().join("project")]);
+            let workspace = folders
+                .workspace(Some(&operator_path(root.path())))
+                .unwrap();
+
+            let answer = run_within(environment, workspace, key(), Duration::from_secs(30)).await;
+
+            assert_eq!(answer, expected, "{body}");
+        }
     }
 
     #[cfg(unix)]

@@ -281,14 +281,15 @@ async fn test_check_pdm_asks_every_stored_index() {
     outdated_to(&run, "3.0.0");
 }
 
-/// D4, PDM: `pypi.ignore_stored_index` drops the stored indexes.
+/// D4, PDM: `pypi.ignore_stored_index = true` leaves the packages unresolved: no index, the
+/// public one included, hears their names, and a notice says why.
 #[tokio::test]
-async fn test_check_pdm_ignore_stored_index_drops_them() {
+async fn test_check_pdm_ignore_stored_index_leaves_packages_unresolved() {
     let config = format!(
         "[pypi]\nurl = \"{MIRROR}\"\nignore_stored_index = true\n[pypi.corp]\nurl = \"{EXTRA}\"\n"
     );
     let mut server = mockito::Server::new_async().await;
-    let primary = lists(&mut server, MIRROR_PAGE, &["1.0.0", "2.0.0"]).await;
+    let primary = untouched(&mut server, MIRROR_PAGE).await;
     let extra = untouched(&mut server, EXTRA_PAGE).await;
     let public = untouched(&mut server, PUBLIC_PAGE).await;
     let sandbox = pyproject();
@@ -297,7 +298,12 @@ async fn test_check_pdm_ignore_stored_index_drops_them() {
     let run = sandbox.check(&server.url(), &[]).await;
 
     assert_all(&[primary, extra, public]).await;
-    outdated_to(&run, "2.0.0");
+    assert!(run.findings("outdated").is_empty(), "{}", run.all());
+    assert!(
+        !notices(&run, "PDM configuration").is_empty(),
+        "{}",
+        run.all()
+    );
 }
 
 /// D4 "Agreement between tools": the same extra index under pip and uv is two different searches.

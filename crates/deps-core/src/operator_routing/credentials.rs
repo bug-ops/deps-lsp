@@ -10,7 +10,10 @@ use url::{Position, Url};
 use super::OperatorIndex;
 use super::access::{LoginAccess, LoginPrompts};
 use super::keyring::{self, KeyringAnswer, KeyringKey};
-use super::login::{AuthenticatePolicy, CredentialSources, IndexLogin, KeyringUse, NetrcSource};
+use super::login::{
+    AuthenticatePolicy, CredentialSources, IndexLogin, KeyringUse, LoginScope, NetrcSource,
+};
+use super::verdicts::{Delivery, Heard};
 use crate::cache::{CredentialHeader, RequestAuth};
 use crate::mtime_cache::MAX_CACHED_FILE_BYTES;
 use crate::net_policy::TrustedPrefix;
@@ -24,8 +27,13 @@ use crate::{DepsError, FetchDeadline, HttpCache, Result, fs_probe};
 pub(super) enum Refusal {
     /// The index refused access and no login was found.
     NoLogin,
+    /// The index refused the user name or token of its URL, sent without a password because
+    /// none was found.
+    NameRefused,
     /// Like [`Self::NoLogin`], with the keyring a tool uses by default left unasked.
     KeyringSkipped,
+    /// Like [`Self::NameRefused`], with that keyring left unasked.
+    NameRefusedKeyringSkipped,
     /// netrc or the keyring could not be read.
     LoginUnavailable,
     /// The index refused the login found for it.
@@ -175,14 +183,17 @@ impl IndexCredentials {
         origin: &TrustedPrefix,
         accept: Option<&'static str>,
     ) -> Result<Bytes> {
-        let send = |login: Option<IndexLogin>| async move {
-            let header = login.as_ref().map(IndexLogin::header);
-            let auth = header.as_ref().map_or(RequestAuth::ANONYMOUS, |header| {
-                RequestAuth::credential(CredentialHeader::Authorization(header), origin)
-            });
-            cache
-                .get_cached_trusted_origin(url, origin, auth, accept)
-                .await
+        // Boxed: every caller of a lookup would otherwise carry several copies of it.
+        let send = |login: Option<IndexLogin>| {
+            Box::pin(async move {
+                let header = login.as_ref().map(IndexLogin::header);
+                let auth = header.as_ref().map_or(RequestAuth::ANONYMOUS, |header| {
+                    RequestAuth::credential(CredentialHeader::Authorization(header), origin)
+                });
+                cache
+                    .get_cached_trusted_origin(url, origin, auth, accept)
+                    .await
+            })
         };
         let Some(access) = &self.access else {
             return send(None).await;
@@ -193,30 +204,69 @@ impl IndexCredentials {
             netrc_unavailable,
         } = match self.settle(access, offline).await {
             Ok(settled) => settled,
+            // Offline nothing is asked anyway, so the offline error is the true one.
+            Err(_) if offline => Sent::Nothing.into(),
             Err(refusal) => {
                 report(refusal);
                 // Nothing was asked: to the caller the index refused access all the same.
-                return Err(DepsError::HttpStatus {
-                    url: RedactedUrl::new(url),
-                    status: 401,
-                });
+                return Err(no_access(url));
             }
         };
 
-        let mut result = send(sent.login().cloned()).await;
-        let mut unavailable = netrc_unavailable;
-        if !offline && status(&result) == Some(401) {
-            match self.login_after_refusal(access, &sent).await {
+        // A page or a login this index refused lately is not sent again.
+        let attempt = |login: Option<IndexLogin>| async move {
+            let Some(login) = login else {
+                return Delivery::Answered(send(None).await);
+            };
+            if offline {
+                return Delivery::Answered(send(Some(login)).await);
+            }
+            access
+                .verdicts
+                .send(&self.url, url, &login, heard, send(Some(login.clone())))
+                .await
+        };
+
+        let mut delivery = attempt(sent.login().cloned()).await;
+        if !offline && refuses(&delivery) {
+            match self.login_after_refusal(access, &sent, &delivery).await {
                 Ok(Some(next)) => {
-                    result = send(next.login().cloned()).await;
+                    delivery = attempt(next.login().cloned()).await;
                     sent = next;
                 }
                 Ok(None) => {}
-                Err(refusal) => unavailable |= refusal == Refusal::LoginUnavailable,
+                // The first answer stands, and this says why no other login followed it.
+                Err(refusal) => report(refusal),
             }
         }
-        self.judge(access, status(&result), result.is_ok(), &sent, unavailable);
+        if !offline && refuses(&delivery) {
+            Self::note_refused(access, &sent, &delivery);
+        }
+        let result = match delivery {
+            Delivery::Answered(result) | Delivery::Paused(result) => result,
+            // To the caller the index refused access all the same.
+            Delivery::Withheld => Err(no_access(url)),
+        };
+        self.judge(
+            access,
+            status(&result),
+            result.is_ok(),
+            &sent,
+            netrc_unavailable,
+        );
         result
+    }
+
+    /// Tells the keyring what the index made of a refused login it gave.
+    fn note_refused(access: &LoginAccess, sent: &Sent, delivery: &Delivery<Result<Bytes>>) {
+        let Sent::Keyring(key, login) = sent else {
+            return;
+        };
+        match delivery {
+            Delivery::Withheld => {}
+            Delivery::Answered(_) => access.keyring.refused_a_page(key, login),
+            Delivery::Paused(_) => access.keyring.rejected(key, login),
+        }
     }
 
     /// Records what the index made of `sent`.
@@ -226,7 +276,7 @@ impl IndexCredentials {
         status: Option<u16>,
         answered: bool,
         sent: &Sent,
-        unavailable: bool,
+        netrc_unavailable: bool,
     ) {
         if answered {
             if let Sent::Keyring(key, login) = sent {
@@ -237,15 +287,16 @@ impl IndexCredentials {
         if !matches!(status, Some(401 | 403)) {
             return;
         }
-        if status == Some(401)
-            && let Sent::Keyring(key, login) = sent
-        {
-            access.keyring.rejected(key, login);
-        }
+        // A user name without a password may be a token or lack its password, so it is no full
+        // login: what kept a password from being found stays the cause.
+        let skipped = self.skips_default_keyring(access);
         report(match sent {
-            Sent::Own(_) | Sent::Netrc(_) | Sent::Keyring(..) => Refusal::LoginRejected,
-            Sent::Nothing if unavailable => Refusal::LoginUnavailable,
-            Sent::Nothing if self.skips_default_keyring(access) => Refusal::KeyringSkipped,
+            Sent::Netrc(_) | Sent::Keyring(..) => Refusal::LoginRejected,
+            Sent::Own(login) if login.has_password() => Refusal::LoginRejected,
+            Sent::Own(_) | Sent::Nothing if netrc_unavailable => Refusal::LoginUnavailable,
+            Sent::Own(_) if skipped => Refusal::NameRefusedKeyringSkipped,
+            Sent::Own(_) => Refusal::NameRefused,
+            Sent::Nothing if skipped => Refusal::KeyringSkipped,
             Sent::Nothing => Refusal::NoLogin,
         });
     }
@@ -257,6 +308,9 @@ impl IndexCredentials {
     }
 
     /// The login for the first request, or why none is made.
+    ///
+    /// A login written out in full is used as it is. A user name alone takes its password from
+    /// netrc, then from `keyring`, and is sent with an empty one when neither has it.
     async fn settle(
         &self,
         access: &LoginAccess,
@@ -265,39 +319,32 @@ impl IndexCredentials {
         if self.sources.authenticate == AuthenticatePolicy::Never {
             return Ok(Sent::Nothing.into());
         }
-        if let Some(own) = &self.own {
-            if !own.has_password() {
-                if let Some(held) = self.held(access, Some(own.user())) {
-                    return Ok(held.into());
-                }
-                if self.sources.keyring == KeyringUse::BeforeRequest
-                    && !offline
-                    && let Some(found) = self.ask(access, Some(own.user())).await?
-                {
-                    return Ok(found.into());
-                }
-            }
-            return Ok(Sent::Own(own.clone()).into());
-        }
+        let user = match &self.own {
+            Some(own) if own.has_password() => return Ok(Sent::Own(own.clone()).into()),
+            own => own.as_ref().map(IndexLogin::user),
+        };
         let netrc_unavailable = match self.netrc(access) {
-            NetrcAnswer::Login(login) => return Ok(Sent::Netrc(login).into()),
-            NetrcAnswer::Missing => false,
+            NetrcAnswer::Login(login) if user.is_none_or(|user| user == login.user()) => {
+                return Ok(Sent::Netrc(login).into());
+            }
+            NetrcAnswer::Login(_) | NetrcAnswer::Missing => false,
             NetrcAnswer::Unavailable => match self.unreadable_netrc {
                 UnreadableNetrc::AskWithout => true,
                 UnreadableNetrc::Refuse => return Err(Refusal::LoginUnavailable),
             },
         };
-        let mut found = self.held(access, None);
         let required = self.sources.authenticate == AuthenticatePolicy::Always;
-        if found.is_none() && required && !offline {
-            found = self.ask(access, None).await?;
+        let up_front = self.sources.keyring == KeyringUse::BeforeRequest && user.is_some();
+        let mut found = self.held(access, user, offline).await;
+        if found.is_none() && (required || up_front) && !offline {
+            found = self.ask(access, user).await?;
         }
         match found {
             Some(sent) => Ok(sent.into()),
             None if required && netrc_unavailable => Err(Refusal::LoginUnavailable),
             None if required => Err(Refusal::NoLogin),
             None => Ok(Settled {
-                sent: Sent::Nothing,
+                sent: self.own.clone().map_or(Sent::Nothing, Sent::Own),
                 netrc_unavailable,
             }),
         }
@@ -309,12 +356,18 @@ impl IndexCredentials {
         &self,
         access: &LoginAccess,
         sent: &Sent,
+        delivery: &Delivery<Result<Bytes>>,
     ) -> std::result::Result<Option<Sent>, Refusal> {
         let next = match sent {
-            Sent::Keyring(key, login) => {
-                access.keyring.rejected(key, login);
-                let user = key.user.as_ref().map(Redacted::expose_secret);
-                self.ask(access, user).await?
+            Sent::Keyring(key, _) => {
+                Self::note_refused(access, sent, delivery);
+                match delivery {
+                    Delivery::Answered(_) => self
+                        .current(access, key)
+                        .await
+                        .map(|login| Sent::Keyring(key.clone(), login)),
+                    Delivery::Withheld | Delivery::Paused(_) => None,
+                }
             }
             // ASSUMPTION: a login the operator wrote out is final, so no other source replaces it.
             Sent::Netrc(_) => None,
@@ -341,9 +394,13 @@ impl IndexCredentials {
         let host = Url::parse(&self.url)
             .ok()
             .map(|url| url[Position::BeforeHost..Position::AfterPort].to_owned());
+        let named = match self.sources.scope {
+            LoginScope::Any => Some(&self.sources.services),
+            LoginScope::HostBound => None,
+        };
         std::iter::once(self.url.clone())
             .chain(host)
-            .chain(self.sources.services.iter().cloned())
+            .chain(named.into_iter().flatten().cloned())
     }
 
     fn keys<'a>(&'a self, user: Option<&'a str>) -> impl Iterator<Item = KeyringKey> + 'a {
@@ -358,12 +415,33 @@ impl IndexCredentials {
     }
 
     /// The keyring login an earlier request needed.
-    fn held(&self, access: &LoginAccess, user: Option<&str>) -> Option<Sent> {
+    async fn held(&self, access: &LoginAccess, user: Option<&str>, offline: bool) -> Option<Sent> {
         self.sources.environment.as_ref()?;
-        self.keys(user).find_map(|key| {
+        let (key, login) = self.keys(user).find_map(|key| {
             let login = access.keyring.found(&key)?;
-            Some(Sent::Keyring(key, login))
-        })
+            Some((key, login))
+        })?;
+        // Offline starts no process.
+        let login = if offline {
+            login
+        } else {
+            self.current(access, &key).await?
+        };
+        Some(Sent::Keyring(key, login))
+    }
+
+    /// The login held for `key`, asked for again first when a refused page made that due.
+    async fn current(&self, access: &LoginAccess, key: &KeyringKey) -> Option<IndexLogin> {
+        let environment = self.sources.environment.as_ref()?;
+        let Some(workspace) = access.folders.workspace(self.sources.home.as_ref()) else {
+            return access.keyring.found(key);
+        };
+        access
+            .keyring
+            .current(key, cutoff(), || {
+                keyring::run(environment.clone(), workspace, key.clone())
+            })
+            .await
     }
 
     /// The login `keyring` holds, `None` when it is not used or has none.
@@ -381,7 +459,7 @@ impl IndexCredentials {
         let Some(workspace) = access.folders.workspace(self.sources.home.as_ref()) else {
             return Err(Refusal::LoginUnavailable);
         };
-        let cutoff = LOOKUP.try_with(|lookup| lookup.cutoff).ok().flatten();
+        let cutoff = cutoff();
         for key in self.keys(user) {
             let answer = access
                 .keyring
@@ -441,7 +519,10 @@ impl IndexCredentials {
             Err(NetrcError::DefaultNotLast) => return NetrcAnswer::Unavailable,
         };
         let found = Url::parse(&self.url).ok().and_then(|url| {
-            let entry = netrc.login_for(&url)?;
+            let entry = match self.sources.scope {
+                LoginScope::Any => netrc.login_for(&url),
+                LoginScope::HostBound => netrc.host_login_for(&url),
+            }?;
             Some(IndexLogin::new(
                 entry.login().clone(),
                 Some(entry.password().clone()),
@@ -451,8 +532,37 @@ impl IndexCredentials {
     }
 }
 
+/// When the lookup under way stops waiting for `keyring`.
+fn cutoff() -> Option<tokio::time::Instant> {
+    LOOKUP.try_with(|lookup| lookup.cutoff).ok().flatten()
+}
+
+fn no_access(url: &str) -> DepsError {
+    DepsError::HttpStatus {
+        url: RedactedUrl::new(url),
+        status: 401,
+    }
+}
+
 fn status(result: &Result<Bytes>) -> Option<u16> {
     result.as_ref().err().and_then(DepsError::http_status)
+}
+
+fn heard(result: &Result<Bytes>) -> Heard {
+    match status(result) {
+        Some(401) => Heard::Refusal,
+        Some(code) if code >= 500 => Heard::Nothing,
+        Some(_) => Heard::Acceptance,
+        None if result.is_ok() => Heard::Acceptance,
+        None => Heard::Nothing,
+    }
+}
+
+fn refuses(delivery: &Delivery<Result<Bytes>>) -> bool {
+    match delivery {
+        Delivery::Withheld => true,
+        Delivery::Answered(result) | Delivery::Paused(result) => status(result) == Some(401),
+    }
 }
 
 #[cfg(test)]
@@ -503,10 +613,20 @@ mod tests {
 
         /// A `keyring` that counts its runs in `calls` and answers the `n`th with token `t<n>`.
         fn install_keyring(&self) {
-            let calls = self.path("calls");
+            self.install_program(
+                "n=0\nwhile read -r _; do n=$((n+1)); done < \"$calls\"\nprintf '{\"username\":\"u\",\"password\":\"t%s\"}' \"$n\"\n",
+            );
+        }
+
+        /// A `keyring` that counts its runs in `calls` and always answers with token `t`.
+        fn install_unchanging_keyring(&self) {
+            self.install_program("printf '{\"username\":\"u\",\"password\":\"t\"}'\n");
+        }
+
+        fn install_program(&self, answer: &str) {
             let script = format!(
-                "#!/bin/sh\necho \"$@\" >> '{calls}'\nn=0\nwhile read -r _; do n=$((n+1)); done < '{calls}'\nprintf '{{\"username\":\"u\",\"password\":\"t%s\"}}' \"$n\"\n",
-                calls = calls.display(),
+                "#!/bin/sh\ncalls='{}'\necho \"$@\" >> \"$calls\"\n{answer}",
+                self.path("calls").display(),
             );
             let program = self.path("bin/keyring");
             std::fs::write(&program, script).unwrap();
@@ -526,7 +646,7 @@ mod tests {
                 unreadable_netrc: UnreadableNetrc::default(),
                 url,
                 own: None,
-                sources: CredentialSources::in_home(Some(&self.home()))
+                sources: CredentialSources::in_home(Some(&self.home()), LoginScope::Any)
                     .with_netrc(&env)
                     .with_keyring(KeyringUse::AfterRefusal, &env),
                 access: Some(LoginAccess::new(
@@ -618,6 +738,198 @@ mod tests {
         let (third, _) = lookup(&credentials, &cache, &url).await;
         assert!(third.is_ok());
         assert_eq!(machine.calls(), 2, "the accepted login is sent at once");
+    }
+
+    #[test]
+    fn a_host_bound_index_is_not_looked_up_under_a_tool_name() {
+        let machine = Machine::new();
+        let mut credentials = machine.credentials("https://idx.invalid/simple".into(), None);
+        for (scope, named) in [(LoginScope::Any, 1), (LoginScope::HostBound, 0)] {
+            credentials.sources = CredentialSources::in_home(None, scope)
+                .with_keyring_service("pdm-pypi-corp".into());
+            let services: Vec<String> = credentials.services().collect();
+
+            assert_eq!(services[..2], ["https://idx.invalid/simple", "idx.invalid"]);
+            assert_eq!(services.len(), 2 + named, "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_forbidden_page_leaves_a_keyring_login_to_the_others() {
+        let machine = Machine::new();
+        machine.install_unchanging_keyring();
+        machine.folders.set(vec![machine.path("project")]);
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", mockito::Matcher::Any)
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_status(401)
+            .create_async()
+            .await;
+        server
+            .mock("GET", mockito::Matcher::Regex("^/simple/open".into()))
+            .match_header("authorization", basic("t").as_str())
+            .with_body("page")
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/simple/forbidden")
+            .match_header("authorization", basic("t").as_str())
+            .with_status(401)
+            .create_async()
+            .await;
+        let url = format!("{}/simple", server.url());
+        let credentials = machine.credentials(url.clone(), None);
+        let cache = HttpCache::new();
+
+        for page in [
+            "forbidden",
+            "open1",
+            "forbidden",
+            "open2",
+            "forbidden",
+            "open3",
+        ] {
+            let (result, _) = lookup(&credentials, &cache, &format!("{url}/{page}")).await;
+            assert_eq!(result.is_ok(), page != "forbidden", "{page}");
+        }
+        assert_eq!(machine.calls(), 2);
+    }
+
+    /// A forbidden page asked again after its refusal is forgotten must not cost the login,
+    /// whether the program gives the same one again or a new one each time.
+    #[tokio::test]
+    async fn a_forbidden_page_asked_again_later_keeps_the_keyring_login() {
+        for install in [
+            Machine::install_unchanging_keyring,
+            Machine::install_keyring,
+        ] {
+            let machine = Machine::new();
+            install(&machine);
+            machine.folders.set(vec![machine.path("project")]);
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", mockito::Matcher::Any)
+                .match_header("authorization", mockito::Matcher::Missing)
+                .with_status(401)
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/simple/open")
+                .match_header("authorization", mockito::Matcher::Regex("Basic .+".into()))
+                .with_body("page")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/simple/forbidden")
+                .match_header("authorization", mockito::Matcher::Regex("Basic .+".into()))
+                .with_status(401)
+                .create_async()
+                .await;
+            let url = format!("{}/simple", server.url());
+            let credentials = machine.credentials(url.clone(), None);
+            let cache = HttpCache::new();
+            let forbidden = format!("{url}/forbidden");
+
+            let open = format!("{url}/open");
+
+            assert!(lookup(&credentials, &cache, &forbidden).await.0.is_err());
+            for _ in 0..3 {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(301)).await;
+                tokio::time::resume();
+                assert!(lookup(&credentials, &cache, &forbidden).await.0.is_err());
+                let (result, refusal) = lookup(&credentials, &cache, &open).await;
+                assert_eq!(result.unwrap().as_ref(), b"page");
+                assert_eq!(refusal, None);
+            }
+            assert!(machine.calls() <= 5, "{} runs", machine.calls());
+        }
+    }
+
+    /// The run made for a refused page may fail, find the keyring locked or find no entry,
+    /// and the held login still reads the other pages.
+    #[tokio::test]
+    async fn a_recheck_that_gives_no_login_keeps_the_held_one() {
+        for (failure, runs) in [
+            ("exit 1", 3),
+            ("exit 2", 3),
+            ("echo KeyringLocked >&2; exit 1", 2),
+        ] {
+            let machine = Machine::new();
+            machine.install_program(&format!(
+                "n=0\nwhile read -r _; do n=$((n+1)); done < \"$calls\"\n[ \"$n\" -gt 1 ] && {{ {failure}; }}\nprintf '{{\"username\":\"u\",\"password\":\"t\"}}'\n",
+            ));
+            machine.folders.set(vec![machine.path("project")]);
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("GET", mockito::Matcher::Any)
+                .match_header("authorization", mockito::Matcher::Missing)
+                .with_status(401)
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/simple/open")
+                .match_header("authorization", basic("t").as_str())
+                .with_body("page")
+                .create_async()
+                .await;
+            server
+                .mock("GET", "/simple/forbidden")
+                .match_header("authorization", basic("t").as_str())
+                .with_status(401)
+                .create_async()
+                .await;
+            let url = format!("{}/simple", server.url());
+            let credentials = machine.credentials(url.clone(), None);
+            let cache = HttpCache::new();
+
+            for _ in 0..2 {
+                let forbidden = format!("{url}/forbidden");
+                assert!(lookup(&credentials, &cache, &forbidden).await.0.is_err());
+                let (result, refusal) = lookup(&credentials, &cache, &format!("{url}/open")).await;
+                assert_eq!(result.unwrap().as_ref(), b"page", "{failure}");
+                assert_eq!(refusal, None, "{failure}");
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(301)).await;
+                tokio::time::resume();
+            }
+            assert_eq!(machine.calls(), runs, "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_url_token_is_told_apart_from_no_login() {
+        let machine = Machine::new();
+        machine.folders.set(vec![machine.path("project")]);
+        let mut server = mockito::Server::new_async().await;
+        let index = server
+            .mock("GET", "/simple")
+            .with_status(401)
+            .expect(2)
+            .create_async()
+            .await;
+        let url = format!("{}/simple", server.url());
+        let env = MapEnv::new();
+        let token = IndexLogin::of_url(&Url::parse("https://tok@idx.invalid/").unwrap())
+            .unwrap()
+            .unwrap();
+
+        for (keyring, expected) in [
+            (KeyringUse::Unset, Refusal::NameRefused),
+            (KeyringUse::ByDefault, Refusal::NameRefusedKeyringSkipped),
+        ] {
+            let mut credentials = machine.credentials(url.clone(), None);
+            credentials.own = Some(token.clone());
+            credentials.sources =
+                CredentialSources::in_home(None, LoginScope::Any).with_keyring(keyring, &env);
+
+            let (result, refusal) = lookup(&credentials, &HttpCache::new(), &url).await;
+
+            assert!(result.is_err());
+            assert_eq!(refusal, Some(expected));
+        }
+        index.assert_async().await;
     }
 
     #[tokio::test]

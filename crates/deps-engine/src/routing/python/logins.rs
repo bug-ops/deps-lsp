@@ -5,8 +5,8 @@
 use deps_core::config_trust::OperatorEnvName;
 use deps_core::fs_probe::{ConfigFile, read_config};
 use deps_core::operator_routing::{
-    AuthenticatePolicy, CredentialSources, IndexFile, IndexVariable, KeyringUse, OperatorIndex,
-    ToolLogin,
+    AuthenticatePolicy, CredentialSources, IndexFile, IndexVariable, KeyringUse, LoginScope,
+    OperatorIndex, ToolLogin,
 };
 
 use super::pip_conf::{PipKey, pip_settings};
@@ -57,7 +57,7 @@ pub(super) struct Declaration<'a> {
     pub(super) authenticate: AuthenticatePolicy,
 }
 
-/// The login settings of the operator's tools.
+/// The login settings of the operator's tools. PDM takes pip's keyring setting.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ToolSettings {
     pip: KeyringUse,
@@ -84,25 +84,35 @@ impl ToolSettings {
         index: OperatorIndex,
     ) -> OperatorIndex {
         let env = oracle.env.as_ref();
-        let sources = CredentialSources::in_home(oracle.home.as_ref())
+        let scope = match file {
+            Some(ConfigSource::Usable(_, scope)) => *scope,
+            Some(ConfigSource::Other(_)) => LoginScope::HostBound,
+            None => LoginScope::Any,
+        };
+        let sources = CredentialSources::in_home(oracle.home.as_ref(), scope)
             .with_netrc(env)
             .with_authenticate(declared.authenticate);
         let sources = match tool {
             Tool::Pip => sources.with_keyring(self.pip, env),
             Tool::Uv => sources.with_keyring(self.uv, env),
+            // PDM has no such setting of its own, so pip's applies: on, off or by default.
             Tool::Pdm => {
                 let name = declared.name.unwrap_or("pypi");
                 sources
-                    .with_keyring(KeyringUse::ByDefault, env)
+                    .with_keyring(self.pip, env)
                     .with_keyring_service(format!("pdm-pypi-{name}"))
             }
             Tool::Pipenv => sources,
         };
-        let variables = tool_variables(tool, declared.name);
+        // A variable's login is kept under the tool's name for the index, not under its host.
+        let variables = match scope {
+            LoginScope::Any => tool_variables(tool, declared.name),
+            LoginScope::HostBound => None,
+        };
         let from_env =
             variables.and_then(|(user, password)| ToolLogin::from_env(env, &user, &password));
         let from_file = match file {
-            Some(ConfigSource::Usable(path)) => {
+            Some(ConfigSource::Usable(path, _)) => {
                 ToolLogin::from_file(path, declared.username, declared.password)
             }
             Some(ConfigSource::Other(_)) | None => None,
@@ -168,7 +178,7 @@ fn pip_keyring(oracle: &RoutingOracle, dir: Option<&std::path::Path>) -> Keyring
         let ConfigFile::Text(content) = read_config(file.path()) else {
             continue;
         };
-        let usable = matches!(file, ConfigSource::Usable(_));
+        let usable = matches!(file, ConfigSource::Usable(..));
         found.extend(
             pip_settings(&content)
                 .into_iter()
@@ -198,7 +208,7 @@ fn uv_keyring(oracle: &RoutingOracle, dir: Option<&std::path::Path>) -> KeyringU
         let Some(uv) = document.as_table() else {
             continue;
         };
-        let usable = matches!(file, ConfigSource::Usable(_));
+        let usable = matches!(file, ConfigSource::Usable(..));
         let pip = uv.get("pip").and_then(Value::as_table);
         found.extend(
             [Some(uv), pip]
