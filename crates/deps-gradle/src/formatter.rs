@@ -178,7 +178,7 @@ impl VersionGrammar for GradleGrammar {
             GradleRequirement::DynamicPrefix(prefix) => {
                 version == prefix.trim_end_matches('.') || version.starts_with(prefix.as_str())
             }
-            GradleRequirement::Range(range) => deps_maven::interval::contains(version, range),
+            GradleRequirement::Range(range) => crate::range::contains_gradle(version, range),
             GradleRequirement::Exact(target) => version == target,
         }
     }

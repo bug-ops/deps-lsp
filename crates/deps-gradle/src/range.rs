@@ -11,6 +11,8 @@
 //!
 //! [spec]: https://docs.gradle.org/current/userguide/rich_versions.html
 
+use std::ops::Bound;
+
 use deps_maven::interval::{BracketStyle, VersionRange, contains, parse_interval};
 
 /// Parses a Gradle bracket-interval `requirement`, once.
@@ -33,7 +35,35 @@ pub(crate) fn parse_range(requirement: &str) -> Option<VersionRange> {
 /// test more than one candidate against the same requirement.
 pub fn satisfies(version: &str, requirement: &str) -> bool {
     match parse_range(requirement) {
-        Some(range) => contains(version, &range),
+        Some(range) => contains_gradle(version, &range),
+        None => false,
+    }
+}
+
+/// Whether `version` satisfies a parsed Gradle `range`.
+///
+/// Gradle's [rich version][spec] docs say an exclusive upper bound acts as a prefix exclude:
+/// `[1.0,2.0)` also rejects pre-releases of `2.0` (`2.0-rc1`, `2.0-alpha1`). The shared Maven
+/// interval containment admits those because they compare below `2.0`, so after the interval
+/// check a candidate that extends an exclusive upper bound's text is rejected. "Extends" means
+/// the bound is a prefix and the next character is not an ASCII digit, so `2.01` is not treated
+/// as an extension of `2.0`. Maven has no such rule and keeps using [`contains`] directly.
+///
+/// [spec]: https://docs.gradle.org/current/userguide/rich_versions.html
+pub(crate) fn contains_gradle(version: &str, range: &VersionRange) -> bool {
+    if !contains(version, range) {
+        return false;
+    }
+    match range.upper_edge() {
+        Bound::Excluded(bound) => !extends_prefix(version, bound.as_str()),
+        _ => true,
+    }
+}
+
+/// Whether `version` is `bound` followed by a segment boundary (a non-digit or end of string).
+fn extends_prefix(version: &str, bound: &str) -> bool {
+    match version.strip_prefix(bound) {
+        Some(rest) => !rest.starts_with(|c: char| c.is_ascii_digit()),
         None => false,
     }
 }
@@ -76,6 +106,21 @@ mod tests {
         assert!(satisfies("1.5", "[1.1,2.0["));
         assert!(!satisfies("2.0", "[1.1,2.0["));
         assert!(!satisfies("1.0", "[1.1,2.0["));
+    }
+
+    #[test]
+    fn test_satisfies_exclusive_upper_rejects_prerelease_of_bound() {
+        // Gradle: an exclusive upper bound is a prefix exclude, so pre-releases of the bound
+        // (which compare below it) are outside the range.
+        assert!(!satisfies("2.0-rc1", "[1.0,2.0)"));
+        assert!(!satisfies("2.0-alpha1", "[1.0,2.0)"));
+        assert!(!satisfies("2.0-rc1", "[1.1,2.0["));
+        assert!(!satisfies("2.0-alpha1", "]1.0,2.0["));
+        // Still admitted: versions below the bound that do not extend its text.
+        assert!(satisfies("1.9-rc1", "[1.0,2.0)"));
+        assert!(satisfies("1.5", "[1.0,2.0)"));
+        // An inclusive upper bound admits the bound's pre-releases as before.
+        assert!(satisfies("2.0-rc1", "[1.0,2.0]"));
     }
 
     #[test]
