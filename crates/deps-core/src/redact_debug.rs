@@ -85,11 +85,6 @@ mod tests {
     use std::assert_matches;
 
     #[derive(RedactingDebug)]
-    #[expect(
-        dead_code,
-        reason = "fields are only read through the derived Debug impl, which rustc's \
-                  dead-code analysis deliberately does not count as a read"
-    )]
     struct Probe {
         #[redact(url)]
         index_url: String,
@@ -157,6 +152,14 @@ mod tests {
         assert!(
             !rendered.contains("***"),
             "non-credential key should not be redacted: {rendered}"
+        );
+        assert_eq!(
+            rendered,
+            format!(
+                "Probe {{ index_url: {:?}, declaration_key: {:?}, retries: {} }}",
+                probe.index_url, probe.declaration_key, probe.retries
+            ),
+            "a credential-free value must render as written"
         );
     }
 }

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::Mock;
-use crate::harness::{Server, Setup, Tree};
+use super::harness::{Server, Setup, Tree};
 
 pub(crate) const INDEX_PATH: &str = "/index.corp.invalid/idx/zz/co/zzcorp";
 pub(crate) const TOKEN: &str = "zz-secret-token";

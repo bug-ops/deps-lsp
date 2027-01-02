@@ -95,8 +95,9 @@ BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/=https://gems.corp.example deps-cli check G
 
 The mirror may be for `https://rubygems.org` or `all`, set by a `BUNDLE_MIRROR__*` variable or your
 own Bundler configuration (`~/.bundle/config`, or the one `BUNDLE_USER_HOME` or
-`BUNDLE_USER_CONFIG` names outside the project). It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). In
+`BUNDLE_USER_CONFIG` names outside the project). It is queried over `https`, under the
+[common rules](../cli.md#operator-index). The only login sent is a
+user name and password written in the URL. In
 [`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
 
 - A `FALLBACK_TIMEOUT` also lets Bundler use rubygems.org, so the packages stay unchecked.

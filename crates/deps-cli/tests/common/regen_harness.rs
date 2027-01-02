@@ -5,7 +5,7 @@
 //! (`regen_child`, an `#[ignore]`d test that is only meaningful when driven from here) with `PATH`
 //! pointing at a directory of shell-script fakes, and reads the child's printed outcome.
 //!
-//! Included with `#[path = "common/regen_harness.rs"] mod harness;` by each acceptance file,
+//! Included with `#[path = "../common/regen_harness.rs"] mod harness;` by each acceptance file,
 //! which also declares the `regen_child` test calling [`regen_child_main`].
 
 #![expect(clippy::expect_used, reason = "test code")]
@@ -116,7 +116,7 @@ impl Project {
         );
         let mut command = Command::new(std::env::current_exe().expect("test binary"));
         command
-            .args(["--exact", "regen_child", "--ignored", "--nocapture"])
+            .args(["--exact", &child_test_name(), "--ignored", "--nocapture"])
             .env("PATH", path)
             .env_remove("GOWORK")
             .env_remove("COREPACK_ENABLE_AUTO_PIN")
@@ -138,6 +138,18 @@ impl Project {
             .stderr(Stdio::piped());
         command
     }
+}
+
+/// The `regen_child` declared next to this harness instance, as libtest names it: the module path
+/// without the crate name, with this module replaced by the test.
+fn child_test_name() -> String {
+    let harness = module_path!();
+    let file = harness
+        .split_once("::")
+        .and_then(|(_, path)| path.rsplit_once("::"))
+        .map(|(file, _)| file)
+        .expect("the harness is declared inside a test module");
+    format!("{file}::regen_child")
 }
 
 pub(crate) fn outcome_of(stdout: &str) -> String {

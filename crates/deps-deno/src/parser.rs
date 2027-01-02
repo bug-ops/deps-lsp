@@ -392,12 +392,7 @@ impl Collector<'_> {
             };
             self.invalid_budget.record_with(self.invalid, || {
                 deps_core::InvalidDeclarationOccurrence {
-                    range: byte_span_to_range(
-                        content,
-                        line_table,
-                        prop.range.start,
-                        prop.range.end,
-                    ),
+                    range: byte_span_to_range(content, line_table, prop.start(), prop.end()),
                     key: alias.to_string(),
                     reason,
                 }

@@ -263,10 +263,9 @@ impl Netrc {
         Ok(Self { machines, flavor })
     }
 
-    /// The login for `url`'s host, per the rules of this netrc's [`NetrcFlavor`]; the port is
+    /// The login of the `machine` entry for `url`'s host, never the `default` one; the port is
     /// ignored.
-    #[must_use]
-    pub fn login_for(&self, url: &Url) -> Option<&NetrcLogin> {
+    pub(crate) fn host_login_for(&self, url: &Url) -> Option<&NetrcLogin> {
         let host = bare_host(url)?;
         let named = |machine: &&Machine| match (&machine.name, self.flavor) {
             (MachineName::Host(name), NetrcFlavor::InMemory) => *name == host,
@@ -277,6 +276,14 @@ impl Netrc {
             NetrcFlavor::InMemory => self.machines.iter().find(named),
             NetrcFlavor::File { .. } => self.machines.iter().rev().find(named),
         };
+        matched.map(|machine| &machine.login)
+    }
+
+    /// The login for `url`'s host, per the rules of this netrc's [`NetrcFlavor`]; the port is
+    /// ignored.
+    #[must_use]
+    pub fn login_for(&self, url: &Url) -> Option<&NetrcLogin> {
+        bare_host(url)?;
         let uses_default = match self.flavor {
             NetrcFlavor::InMemory
             | NetrcFlavor::File {
@@ -286,17 +293,16 @@ impl Netrc {
                 default_entry: DefaultEntry::Ignore,
             } => false,
         };
-        matched
-            .or_else(|| {
-                uses_default
-                    .then(|| {
-                        self.machines
-                            .iter()
-                            .find(|machine| machine.name == MachineName::Default)
-                    })
-                    .flatten()
-            })
-            .map(|machine| &machine.login)
+        self.host_login_for(url).or_else(|| {
+            uses_default
+                .then(|| {
+                    self.machines
+                        .iter()
+                        .find(|machine| machine.name == MachineName::Default)
+                })
+                .flatten()
+                .map(|machine| &machine.login)
+        })
     }
 }
 

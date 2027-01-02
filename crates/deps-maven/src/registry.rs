@@ -9,6 +9,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorClients, OperatorEndpoint};
 use deps_core::operator_routing::{IndexReporter, OperatorIndex};
+use deps_core::xml_bounds::ErrorDetail;
 use deps_core::{
     DepsError, EgressTier, ErrorOrigin, HttpCache, PublishTime, RegistryEndpoint, Result,
     error::LookupBudget,
@@ -1170,7 +1171,7 @@ fn parse_metadata_xml(data: &[u8]) -> Result<(Vec<MavenVersion>, Option<String>)
             Err(e) => {
                 return Err(DepsError::parse_error(
                     "maven-metadata.xml",
-                    &redact_parse_error_for_log(&e.to_string()),
+                    &redact_parse_error_for_log(&ErrorDetail(&e).to_string()),
                 ));
             }
             _ => {}

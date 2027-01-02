@@ -6,7 +6,7 @@ use std::fmt;
 
 use deps_core::operator_routing::pip_files::is_python_space;
 
-/// A `pip.conf` key that says where packages come from.
+/// A `pip.conf` key that says where packages come from, or how to log in there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PipKey {
     Constraint,
@@ -16,6 +16,8 @@ pub(super) enum PipKey {
     ExtraIndexUrl,
     FindLinks,
     NoIndex,
+    /// Names no source: says whether the keyring holds the login of one.
+    KeyringProvider,
 }
 
 impl PipKey {
@@ -30,6 +32,7 @@ impl PipKey {
             ("extra-index-url", Self::ExtraIndexUrl),
             ("find-links", Self::FindLinks),
             ("no-index", Self::NoIndex),
+            ("keyring-provider", Self::KeyringProvider),
         ]
         .into_iter()
         .find_map(|(known, key)| known.eq_ignore_ascii_case(&name).then_some(key))

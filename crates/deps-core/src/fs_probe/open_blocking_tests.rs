@@ -1,5 +1,5 @@
 //! #2156.6: `OpenBlocking` replaces the raw `i32` open-flag parameter. Its flag mapping is the
-//! only behavior; the FIFO regression lives in `tests/fs_probe_persist.rs`.
+//! only behavior; the FIFO regression lives in `tests/it/fs_probe_persist.rs`.
 
 #![cfg(unix)]
 

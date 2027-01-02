@@ -180,8 +180,8 @@ value a plain `pypi.org` dependency gets — instead of showing no version data,
 project's `uv.toml` is not: unless it is `explicit` or points at public PyPI, the PyPI packages are
 left unchecked and you see a warning naming
 [the setting](../cli.md#operator-registry-settings). Your own `uv.toml`, pip and PDM files and index
-variables that leave public PyPI have the same effect, except in the case described in
-[Your own package index](#your-own-package-index).
+variables that leave public PyPI have the same effect, except in the cases described in
+[Your own package index](#your-own-package-index) and [Several indexes](#several-indexes).
 
 **Resolution order — the security-relevant rule**: whether an explicit
 `--index-url` (or Poetry `primary`/`default`-priority source, or a uv index with
@@ -255,14 +255,10 @@ single-hop route. A Poetry source with no `priority` key is treated as `primary`
 `explicit = true` uv indexes are reachable only by name, never auto-included in the
 extras chain.
 
-**Authentication**: phase 1 carries **no** authentication at all — the same
-Cargo/npm precedent. Any index URL with embedded userinfo (`https://user:pass@…`)
-is rejected outright rather than stripped-and-used; `keyring`/`.netrc` are not
-detected or acknowledged. This means an auth-gated private feed (e.g. Azure
-Artifacts) is not reachable end-to-end until a follow-up auth spec ships — the
-routing/fallback mechanism itself still works correctly for any unauthenticated
-private index (an internal mirror behind network-level access control, or a devpi
-instance with anonymous read).
+**Authentication**: an index declared in a project file is queried without a login. A URL there
+with a user name or password (`https://user:pass@…`) is rejected, and `.netrc` and `keyring` are
+not read for it. To reach an index that needs a password, name it in your own settings; see
+[Logins for your own index](../cli.md#operator-index-logins).
 
 **HTML-only indexes.** Self-hosted indexes (devpi, Artifactory, Azure Artifacts) often serve only
 the PEP 503 HTML Simple API, not the PEP 691 JSON one. Requests to a declared index send
@@ -358,8 +354,8 @@ whether the file declares an explicit `--index-url` primary:
 - Editing a file's index declarations does not take effect until it is next
   reparsed (edited, or the document reopened) — there is no dedicated file watcher
   for it yet.
-- Index settings outside the manifest are queried only in the single-index case of
-  [Your own package index](#your-own-package-index).
+- Index settings outside the manifest are queried only as described in
+  [Your own package index](#your-own-package-index) and [Several indexes](#several-indexes).
 - `-r`/`-c` include propagation is not implemented: a file included via `-r
   base.txt` does not inherit the includer's index declarations, and vice versa.
   An index declared in an included file is never queried (see
@@ -418,8 +414,8 @@ An include that does not exist is ignored. `deps-mcp` reports unread files of a 
 ## Your Own Package Index
 
 If your company serves packages from a mirror such as devpi or Artifactory, you probably point pip or
-uv at it outside the project. When that is all your settings do, `deps-cli` and `deps-lsp` ask your
-index for versions, and never public PyPI. In `deps-mcp`, only
+uv at it outside the project. When all your settings do is replace public PyPI with it, `deps-cli`
+and `deps-lsp` ask your index for versions, and never public PyPI. In `deps-mcp`, only
 [`resolve_latest`](../mcp.md#your-own-index) asks your index; `check_manifest` keeps reporting these
 packages as unchecked.
 
@@ -453,16 +449,17 @@ All of them that are set must name the same URL. A setting that holds the public
 A variable that names a file must hold an absolute path to a file outside the project and its
 repository. `XDG_CONFIG_HOME` and `APPDATA` paths inside the repository are not used either.
 
-**The URL** must use `https` and must not contain a user name or password, a query, a fragment or
-`$`. Loopback, link-local and cloud-metadata addresses are refused.
+**The URL** must use `https` and must not contain a query, a fragment or `$`. Loopback, link-local
+and cloud-metadata addresses are refused. A user name and password in it are used as the login.
 
 **Everything else keeps the packages unchecked**, with a
 [notice](../cli.md#operator-registry-settings) naming a setting:
 
 - two different URLs, or a URL that breaks the rules above;
-- `PIP_PYPI_URL`, `PIP_EXTRA_INDEX_URL`, `UV_INDEX`, `UV_EXTRA_INDEX_URL`, the `*_NO_INDEX` and
-  `*_FIND_LINKS` variables, or constraint and requirement variables that reroute;
-- extra indexes or other source settings in any configuration file;
+- `PIP_PYPI_URL`, `UV_PROXY_INDEX*`, the `*_NO_INDEX` and `*_FIND_LINKS` variables, or constraint
+  and requirement variables that reroute;
+- extra indexes that cannot be [searched](#several-indexes), or other source settings in any
+  configuration file;
 - an index in a virtual environment's `pip.conf`, in `ProgramData`, or in a project's `uv.toml` or
   `pdm.toml`;
 - a `pip.conf` that pip cannot parse.
@@ -484,9 +481,10 @@ Each of these also applies when the file cannot be read. None of them makes `dep
 
 A dependency whose declared source never reaches public PyPI is looked up there, as before.
 
-**Access is anonymous.** No credentials are read or sent, and `.netrc` and `keyring` are not
-consulted. A redirect away from your index's origin is refused. An index that refuses anonymous
-requests or returns nothing produces a notice, and there is no fallback to public PyPI.
+**Logins.** An index that needs a password is sent the one from the URL, your uv or PDM settings,
+netrc or `keyring`; see [Logins for your own index](../cli.md#operator-index-logins). A redirect away
+from your index's origin is refused. An index that refuses access or returns nothing produces a
+notice, and there is no fallback to public PyPI.
 
 **Vulnerabilities are not checked.** Your index cannot be verified as a mirror of PyPI, so names are
 not sent to OSV or deps.dev, and `deps-cli check --fail-on unchecked` fails on these dependencies.
@@ -495,6 +493,63 @@ not sent to OSV or deps.dev, and `deps-cli check --fail-on unchecked` fails on t
 comes from your index; see
 [Regenerating the lockfile](../cli.md#regenerating-the-lockfile---lockfile-regenerate). uv writes the
 full index URL into `uv.lock`, so keep tokens out of the URL path.
+
+## Several Indexes
+
+Suppose public packages come from PyPI and your internal ones from a company index that your
+settings add beside it:
+
+```bash
+PIP_EXTRA_INDEX_URL=https://pypi.corp.example/simple deps-cli check requirements.txt
+```
+
+`deps-cli` and `deps-lsp` search both, the way the tool that reads the setting would. `deps-mcp`
+does not search: it reports these packages as unchecked, and `resolve_latest` does not ask these
+indexes.
+
+| Tool | Indexes searched | How |
+|---|---|---|
+| pip | `index-url` and every `extra-index-url` (`PIP_EXTRA_INDEX_URL`, or `[global]` in your `pip.conf`); for each key, the highest level that sets it wins | all are asked and their versions combined |
+| uv | `UV_INDEX`, `[[index]]`, `UV_EXTRA_INDEX_URL` and `extra-index-url` from your settings; the default index last | one after another; the first that answers wins |
+| PDM | `pypi.url` and every `pypi.<name>.url` in your configuration | all are asked and their versions combined |
+
+Public PyPI is searched too, unless a default index replaces it and no extra entry lists it again.
+Which manifests move follows the [settings table](#your-own-package-index), and the rules for URLs
+and [logins](../cli.md#operator-index-logins) apply to every index.
+
+**pip and PDM.** The highest version over all indexes wins. A version on several indexes is listed
+once, and is yanked only if every one yanks it. An index that answers `404`, or an S3
+`AccessDenied` `403`, does not have the package.
+
+> [!IMPORTANT]
+> Any other failure of any index fails the lookup, with no versions. pip and PDM skip such an index
+> and carry on. While your private index is unreachable (off the VPN, say), the public packages of
+> the project are not checked either.
+
+**uv.** The next index is asked only when the previous one answers `404` and its login was found or
+is known not to exist (a `403` from `download.pytorch.org` counts too). An empty package page is an
+answer. Everything else ends the lookup: `401`, other `403`s, server errors, timeouts, redirects to
+another origin, unreadable pages, or a login that cannot be read.
+
+An `[[index]]` may set `name`, `url`, `default`, `explicit`, `authenticate`, `publish-url`,
+`cache-control` and `format = "simple"`. An `explicit = true` index is not searched.
+
+**The packages stay unchecked**, with a notice, when:
+
+- two tools disagree: their indexes, order or way of searching differ (pip and uv extra indexes set
+  at once always do), or one names a single index and another a search;
+- there are more than 8 indexes of your own, or one URL has two logins;
+- an index comes from a file that is not yours, such as a project file;
+- for uv, public PyPI is listed before another index, `UV_PROXY_INDEX*` is set, `index-strategy` is
+  not `first-index`, or an `[[index]]` has any other key or value;
+- for PDM, the project sets `respect-source-order = true`, a stored index has keys other than `url`,
+  `username`, `password` and `type = "index"`, or `pypi.ignore_stored_index = true` is set while your
+  configuration names an index;
+- for pip, two files of the same level set different `extra-index-url` values.
+
+A manifest that declares an index of its own keeps using it. As with a single index, searched
+packages are not sent to OSV or deps.dev, and `update --lockfile regenerate` starts no lock tool for
+them.
 
 ## uv's Release-Age Window (`exclude-newer`)
 

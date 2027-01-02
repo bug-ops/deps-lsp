@@ -190,6 +190,14 @@ fn parse_iso_date(raw: &str) -> Option<Date> {
     Date::from_calendar_date(year, month, day).ok()
 }
 
+/// Whether a directory may be a root: not a filesystem root, and not the canonical `home` or
+/// above it.
+fn bounds(home: Option<&OperatorPath>) -> impl Fn(&Path) -> bool {
+    let home = home
+        .map(|h| std::fs::canonicalize(h.as_path()).unwrap_or_else(|_| h.as_path().to_path_buf()));
+    move |dir| dir.parent().is_some() && home.as_ref().is_none_or(|home| !home.starts_with(dir))
+}
+
 impl WorkspaceRoots {
     /// Canonicalizes `roots` and `home`, dropping roots that fail to canonicalize, filesystem
     /// roots, and any root equal to or an ancestor of the canonical home directory.
@@ -198,12 +206,7 @@ impl WorkspaceRoots {
     /// keeping them would refuse the operator's own config file.
     #[must_use]
     pub fn new(roots: impl IntoIterator<Item = PathBuf>, home: Option<&OperatorPath>) -> Self {
-        let home = home.map(|h| {
-            std::fs::canonicalize(h.as_path()).unwrap_or_else(|_| h.as_path().to_path_buf())
-        });
-        let within_bounds = |dir: &Path| {
-            dir.parent().is_some() && home.as_ref().is_none_or(|home| !home.starts_with(dir))
-        };
+        let within_bounds = bounds(home);
         let mut kept: Vec<PathBuf> = Vec::new();
         for root in roots
             .into_iter()
@@ -226,6 +229,30 @@ impl WorkspaceRoots {
             }
         }
         Self { roots: kept }
+    }
+
+    /// The outermost folder of each root that does not also hold `home`.
+    pub(crate) fn top_folders(&self, home: Option<&OperatorPath>) -> Self {
+        let within_bounds = bounds(home);
+        let mut tops = Self::default();
+        tops.merge(Self {
+            roots: self
+                .roots
+                .iter()
+                .filter_map(|root| root.ancestors().take_while(|dir| within_bounds(dir)).last())
+                .map(Path::to_path_buf)
+                .collect(),
+        });
+        tops
+    }
+
+    /// Adds the roots of `other`, built for the same home directory.
+    pub(crate) fn merge(&mut self, other: Self) {
+        for root in other.roots {
+            if !self.roots.contains(&root) {
+                self.roots.push(root);
+            }
+        }
     }
 
     /// Whether no root is left to judge containment by.

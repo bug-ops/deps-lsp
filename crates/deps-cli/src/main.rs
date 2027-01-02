@@ -29,6 +29,7 @@ use deps_cli::{format, walk};
 use deps_core::NetworkMode;
 use deps_core::ecosystem::ClaimBound;
 use deps_core::net_policy::ProcessEnv;
+use deps_core::operator_routing::{LoginPrompts, WorkspaceFolders};
 use deps_core::osv::{OSV_BASE_URL_ENV, OsvEndpoint};
 use deps_core::policy_config::PolicyConfig;
 use std::path::{Path, PathBuf};
@@ -82,13 +83,37 @@ fn override_cache_persistence(config: &mut CliConfig, flag: Option<CachePersiste
     }
 }
 
-/// Builds the shared handles, printing what went wrong or is ineffective on the way.
-fn build_handles(policy: &PolicyConfig, osv_endpoint: &OsvEndpoint) -> RuntimeHandles {
+/// The directories of the `checked` paths, out of which no login is read and no program run.
+fn checked_folders(checked: &[PathBuf]) -> WorkspaceFolders {
+    // ASSUMPTION: the checked paths are the workspace, there being no folder to open.
+    let folder = |path: &PathBuf| {
+        if path.is_dir() {
+            return path.clone();
+        }
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+    let folders = WorkspaceFolders::default();
+    folders.set(checked.iter().map(folder).collect());
+    folders
+}
+
+/// Builds the shared handles to check the `checked` paths, printing what went wrong or is
+/// ineffective on the way.
+fn build_handles(
+    policy: &PolicyConfig,
+    osv_endpoint: &OsvEndpoint,
+    checked: &[PathBuf],
+) -> RuntimeHandles {
     let (handles, warnings) = build_runtime_handles(
         policy,
         &ProcessEnv,
-        deps_engine::routing::process_operator_routes(std::sync::Arc::new(ProcessEnv))
-            .with_index_queries(),
+        deps_engine::routing::process_operator_routes_with_logins(
+            std::sync::Arc::new(ProcessEnv),
+            LoginPrompts::Unanswerable,
+            checked_folders(checked),
+        ),
         osv_endpoint,
     );
     for warning in warnings {
@@ -245,7 +270,7 @@ async fn run_check(
     deps_cli::report::OsvCoverage,
 ) {
     let policy = cli_config.policy;
-    let handles = build_handles(&policy, osv_endpoint);
+    let handles = build_handles(&policy, osv_endpoint, &paths);
     let _egress_notice = handles.egress_notice_guard("deps-cli");
     let ctx = handles.check_context(policy, advisory_exemptions);
 
@@ -895,7 +920,7 @@ async fn run_update<'a>(
     osv_endpoint: &OsvEndpoint,
     repo: Option<&'a pr::RepoContext>,
 ) -> Result<UpdateOutput<'a>, String> {
-    let handles = build_handles(&policy, osv_endpoint);
+    let handles = build_handles(&policy, osv_endpoint, std::slice::from_ref(&args.manifest));
     let outcome =
         plan_and_apply_update(args, policy, ignore_config, group_rule, &handles, repo).await;
     handles.flush_disk_cache().await;

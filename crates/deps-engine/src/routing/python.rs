@@ -7,19 +7,22 @@ use deps_core::config_trust::{MachineFile, OperatorEnvVar, may_exist};
 use deps_core::fs_probe::{ConfigFile, config_ancestors, read_config};
 use deps_core::operator_routing::pip_files::{PipIncludes, PipSource, is_network_share};
 use deps_core::operator_routing::{
-    INDEX_VARS, IndexFile, IndexVariable, OperatorIndex, OperatorRoute, OperatorSetting,
-    is_public_pypi_index,
+    INDEX_VARS, IndexFile, IndexVariable, OperatorRoute, OperatorSetting, is_public_pypi_index,
 };
 use toml_span::value::{Table, Value};
 
+mod indexes;
+mod logins;
 mod pip_conf;
 
+use indexes::{Collected, is_extra_variable, pdm_entries, uv_entries};
+use logins::{Declaration, Tool};
 use pip_conf::{PipKey, PipSetting, pip_settings};
 
 use super::follow::MAX_FILES;
 use super::{
-    ConfigSource, Evidence, Finding, Project, RoutingOracle, agreed, check_file, check_files,
-    finding, route_of, variable, verdict,
+    ConfigSource, Evidence, Finding, Project, PublicUrlLogin, RoutingOracle, check_file,
+    check_files, finding, route_to, variable, verdict,
 };
 
 /// Variables naming requirements files read on every run, options included.
@@ -39,58 +42,64 @@ pub(super) fn operator(oracle: &RoutingOracle, dir: Option<&Path>) -> Finding {
 }
 
 /// Where the operator's settings send `PyPI` packages: to the index that does nothing but
-/// replace the public one, else away from the public registry.
+/// replace the public one, to the indexes they have searched, else away from the public
+/// registry.
 pub(super) fn route(oracle: &RoutingOracle, dir: Option<&Path>) -> OperatorRoute {
-    route_of(operator(oracle, dir), || sole_index(oracle, dir))
+    route_to(operator(oracle, dir), || named_indexes(oracle, dir))
 }
 
-/// The one index every supported setting names, when no other setting says anything. Anything
+/// The indexes every supported setting names, when no other setting says anything. Anything
 /// unreadable, unusable or in disagreement answers `None`.
-fn sole_index(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorIndex> {
-    let mut declared = Vec::new();
-    for variable in IndexVariable::PYPI {
-        let Some(value) = oracle.var(variable.name()).ok()? else {
-            continue;
-        };
-        if value.split_whitespace().all(is_public_pypi_index) {
-            continue;
-        }
-        declared.push(OperatorIndex::from_env(oracle.env.as_ref(), variable)?);
-    }
-    if scan(oracle, dir, &mut Scan::BesideIndex(&mut declared)).is_some() {
+fn named_indexes(oracle: &RoutingOracle, dir: Option<&Path>) -> Option<OperatorRoute> {
+    let mut collected = Collected::new(oracle, dir);
+    collected.environment(oracle, dir)?;
+    if scan(oracle, dir, &mut Scan::Collecting(&mut collected)).is_some() {
         return None;
     }
-    agreed(declared)
+    collected.route()
 }
 
-/// What a scan does with the settings that can name the one index.
+/// What a scan does with the settings that name indexes.
 enum Scan<'a> {
     /// Counts them like every other.
     Everything,
-    /// Passes over the [`IndexVariable`]s, already read, and over an index a usable
-    /// configuration file names as its only one, which it collects.
-    BesideIndex(&'a mut Vec<OperatorIndex>),
+    /// Passes over the index variables, already read, and over the indexes a configuration file
+    /// names in a way that is followed, which it collects.
+    Collecting(&'a mut Collected),
 }
 
 impl Scan<'_> {
     fn passes_over(&self, name: &str) -> bool {
         match self {
             Self::Everything => false,
-            Self::BesideIndex(_) => IndexVariable::PYPI
-                .iter()
-                .any(|variable| variable.name() == name),
+            Self::Collecting(_) => {
+                IndexVariable::PYPI
+                    .iter()
+                    .any(|variable| variable.name() == name)
+                    || is_extra_variable(name)
+            }
         }
     }
 
-    /// Takes the index `value` of the file `source` of kind `kind`, `false` when it must count
-    /// as a setting against the public registry.
-    fn declare(&mut self, source: &ConfigSource, kind: IndexFile, value: &str) -> bool {
-        match self {
-            Self::BesideIndex(declared) => source
-                .index(kind, value)
-                .map(|index| declared.push(index))
-                .is_some(),
-            Self::Everything => false,
+    /// Takes the index the file `source` of kind `kind` declares in the place of the public one,
+    /// `false` when it must count as a setting against the public registry.
+    fn declare(
+        &mut self,
+        oracle: &RoutingOracle,
+        source: &ConfigSource,
+        kind: IndexFile,
+        declaration: Declaration<'_>,
+    ) -> bool {
+        match (
+            self,
+            Tool::of_file(kind),
+            source.index(kind, declaration.url),
+        ) {
+            (Self::Collecting(collected), Some(tool), Some(index)) => {
+                collected.default_index(oracle, tool, Some(source), declaration, index);
+                true
+            }
+            (Self::Everything | Self::Collecting(_), _, _) => false,
         }
     }
 }
@@ -118,7 +127,7 @@ fn environment(
         Evidence::rerouted_if(
             value
                 .split_whitespace()
-                .any(|url| !is_public_pypi_index(url)),
+                .any(|url| !oracle.public_url_login.is_public(url)),
         )
     };
     let switch = |value: &str| Evidence::rerouted_if(is_truthy(value));
@@ -195,7 +204,7 @@ impl Includes {
 }
 
 /// Where a configuration file ranks among those its tool merges.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
     Machine,
     User,
@@ -222,21 +231,25 @@ impl Overrides {
 }
 
 /// Whether `value` names the public index and nothing else.
-fn is_public_value(value: &str) -> bool {
-    !value.trim().is_empty() && value.split_whitespace().all(is_public_pypi_index)
+fn is_public_value(value: &str, login: PublicUrlLogin) -> bool {
+    !value.trim().is_empty() && value.split_whitespace().all(|url| login.is_public(url))
 }
 
 /// Whether the operator's own `files` name the public index as the default one and none of
 /// them another. `declared` answers `None` for a file that sets no default index.
-fn name_public_default(files: &[ConfigSource], declared: fn(&str) -> Option<bool>) -> bool {
+fn name_public_default(
+    files: &[ConfigSource],
+    login: PublicUrlLogin,
+    declared: fn(&str, PublicUrlLogin) -> Option<bool>,
+) -> bool {
     let mut public = false;
     for file in files {
         match read_config(file.path()) {
             ConfigFile::Missing => {}
             ConfigFile::Unreadable => return false,
-            ConfigFile::Text(content) => match declared(&content) {
+            ConfigFile::Text(content) => match declared(&content, login) {
                 Some(false) => return false,
-                Some(true) => public |= matches!(file, ConfigSource::Usable(_)),
+                Some(true) => public |= matches!(file, ConfigSource::Usable(..)),
                 None => {}
             },
         }
@@ -248,8 +261,12 @@ fn pip_overrides(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Overrides
     Ok(Overrides {
         environment: oracle
             .var("PIP_INDEX_URL")?
-            .is_some_and(|value| is_public_value(&value)),
-        user: name_public_default(&merged_user_pip_files(oracle, dir)?, pip_default),
+            .is_some_and(|value| is_public_value(&value, oracle.public_url_login)),
+        user: name_public_default(
+            &merged_user_pip_files(oracle, dir)?,
+            oracle.public_url_login,
+            pip_default,
+        ),
     })
 }
 
@@ -268,7 +285,7 @@ fn merged_user_pip_files(
         oracle
             .home
             .as_ref()
-            .map(|home| ConfigSource::Usable(home.join(file)))
+            .map(|home| ConfigSource::standard(home.join(file)))
     };
     let mut files = Vec::new();
     if cfg!(windows) {
@@ -291,14 +308,14 @@ fn merged_user_pip_files(
 }
 
 /// Whether the `[global]` `index-url` of a `pip.conf` is the public index, `None` without one.
-fn pip_default(content: &str) -> Option<bool> {
+fn pip_default(content: &str, login: PublicUrlLogin) -> Option<bool> {
     let Some(settings) = pip_settings(content) else {
         return Some(false);
     };
     settings
         .into_iter()
         .filter(|setting| setting.in_global && matches!(setting.key, PipKey::IndexUrl))
-        .map(|setting| is_public_value(setting.value))
+        .map(|setting| is_public_value(setting.value, login))
         .reduce(|all, public| all && public)
 }
 
@@ -309,6 +326,7 @@ fn uv_overrides(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Overrides,
     };
     let user = match oracle.env_path(OperatorEnvVar::UvConfigFile)? {
         Some(path) => vec![oracle.named_by_variable(path, dir)],
+        None if !uv_discovers_files(oracle)? => Vec::new(),
         None if cfg!(windows) => oracle
             .env_path(OperatorEnvVar::AppData)?
             .map(|data| oracle.under_variable(data.join("uv").join("uv.toml"), dir))
@@ -320,14 +338,14 @@ fn uv_overrides(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Overrides,
             .collect(),
     };
     Ok(Overrides {
-        environment: variable.is_some_and(|value| is_public_value(&value)),
-        user: name_public_default(&user, uv_default),
+        environment: variable.is_some_and(|value| is_public_value(&value, oracle.public_url_login)),
+        user: name_public_default(&user, oracle.public_url_login, uv_default),
     })
 }
 
 /// Whether the default index of a `uv.toml`, its `index-url` or default `[[index]]`, is the
 /// public one, `None` without one.
-fn uv_default(content: &str) -> Option<bool> {
+fn uv_default(content: &str, login: PublicUrlLogin) -> Option<bool> {
     let Ok(document) = deps_core::parse_toml_checked(content) else {
         return Some(false);
     };
@@ -339,9 +357,9 @@ fn uv_default(content: &str) -> Option<bool> {
         .flatten()
         .filter_map(Value::as_table)
         .filter(|index| is_default_index(index))
-        .map(|index| index.get("url").is_some_and(all_public));
+        .map(|index| index.get("url").is_some_and(|url| all_public(url, login)));
     uv.get("index-url")
-        .map(all_public)
+        .map(|url| all_public(url, login))
         .into_iter()
         .chain(indexes)
         .reduce(|all, public| all && public)
@@ -365,13 +383,32 @@ fn configuration(
         |(files, overrides)| {
             Evidence::first(files.iter().map(|(level, file)| {
                 check_file(file.path(), |content| {
-                    pip_config(
+                    let mut extras = Vec::new();
+                    let evidence = pip_config(
                         content,
                         dir,
                         &mut includes.borrow_mut(),
                         overrides.cover(*level),
-                        &mut |value| mode.declare(file, IndexFile::PipConfig, value),
-                    )
+                        oracle.public_url_login,
+                        &mut |key, value| match (key, &*mode) {
+                            (PipKey::ExtraIndexUrl, Scan::Collecting(_)) => {
+                                extras.extend(value.split_whitespace().map(str::to_owned));
+                                true
+                            }
+                            _ => {
+                                let declaration = Declaration {
+                                    url: value,
+                                    ..Declaration::default()
+                                };
+                                key == PipKey::IndexUrl
+                                    && mode.declare(oracle, file, IndexFile::PipConfig, declaration)
+                            }
+                        },
+                    );
+                    if let Scan::Collecting(collected) = mode {
+                        collected.pip_file(oracle, file, *level, &extras);
+                    }
+                    evidence
                 })
             }))
         },
@@ -385,8 +422,18 @@ fn configuration(
                 |(files, overrides)| {
                     Evidence::first(files.iter().map(|(level, file)| {
                         check_file(file.path(), |content| {
-                            uv_config(content, overrides.cover(*level), &mut |value| {
-                                mode.declare(file, IndexFile::UvConfig, value)
+                            let overridden = overrides.cover(*level);
+                            let login = oracle.public_url_login;
+                            uv_config(content, overridden, login, &mut |uv| match mode {
+                                Scan::Collecting(collected) => {
+                                    if let Some(strategy) = uv.get("index-strategy") {
+                                        collected.uv_strategy(strategy.as_str());
+                                    }
+                                    uv_entries(uv).map(|entries| {
+                                        collected.uv_file(oracle, file, *level, overridden, entries)
+                                    })
+                                }
+                                Scan::Everything => None,
                             })
                         })
                     }))
@@ -400,8 +447,11 @@ fn configuration(
                 |files| {
                     Evidence::first(files.iter().map(|file| {
                         check_file(file.path(), |content| {
-                            pdm_config(content, &mut |value| {
-                                mode.declare(file, IndexFile::PdmConfig, value)
+                            let login = oracle.public_url_login;
+                            pdm_config(content, login, &mut |pypi| match mode {
+                                Scan::Collecting(collected) => pdm_entries(pypi)
+                                    .map(|entries| collected.pdm_file(oracle, file, entries)),
+                                Scan::Everything => None,
                             })
                         })
                     }))
@@ -436,7 +486,7 @@ fn pdm_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<ConfigSou
                 "Library/Application Support/pdm/config.toml",
                 ".pdm/config.toml",
             ]
-            .map(|file| ConfigSource::Usable(home.join(file))),
+            .map(|file| ConfigSource::standard(home.join(file))),
         );
     }
     files.extend(oracle.env_path(OperatorEnvVar::LocalAppData)?.map(|data| {
@@ -447,19 +497,26 @@ fn pdm_files(oracle: &RoutingOracle, dir: Option<&Path>) -> Result<Vec<ConfigSou
 }
 
 /// Whether any `url` in `table` or below is not the public index.
-fn names_other_url(table: &Table<'_>) -> bool {
+fn names_other_url(table: &Table<'_>, login: PublicUrlLogin) -> bool {
     table.iter().any(|(key, value)| {
         if key.name == "url" {
-            !value.as_str().is_some_and(is_public_pypi_index)
+            !value.as_str().is_some_and(|url| login.is_public(url))
         } else {
-            value.as_table().is_some_and(names_other_url)
+            value
+                .as_table()
+                .is_some_and(|table| names_other_url(table, login))
         }
     })
 }
 
-/// The `[pypi]` table of a PDM configuration, which holds the index and any extra sources. An
-/// index is offered to `declare` only when the table sets nothing but its `url`.
-fn pdm_config(content: &str, declare: &mut dyn FnMut(&str) -> bool) -> Evidence {
+/// The `[pypi]` table of a PDM configuration, which holds the index and any stored ones.
+/// `collect` takes what it names, answering `None` when it does not follow the table and
+/// `false` when an index of it cannot be used; without it every other index counts.
+fn pdm_config(
+    content: &str,
+    login: PublicUrlLogin,
+    collect: &mut dyn FnMut(&Table<'_>) -> Option<bool>,
+) -> Evidence {
     let Ok(document) = deps_core::parse_toml_checked(content) else {
         return Evidence::Unknown;
     };
@@ -469,13 +526,10 @@ fn pdm_config(content: &str, declare: &mut dyn FnMut(&str) -> bool) -> Evidence 
     let Some(pypi) = pypi.as_table() else {
         return Evidence::Rerouted;
     };
-    if pypi.len() == 1
-        && let Some(url) = pypi.get("url").and_then(Value::as_str)
-        && !is_public_pypi_index(url)
-    {
-        return Evidence::rerouted_if(!declare(url));
+    match collect(pypi) {
+        Some(taken) => Evidence::rerouted_if(!taken),
+        None => Evidence::rerouted_if(names_other_url(pypi, login)),
     }
-    Evidence::rerouted_if(names_other_url(pypi))
 }
 
 fn pip_files(
@@ -537,7 +591,7 @@ fn user_pip_files(
                 "Library/Application Support/pip/pip.conf",
                 "pip/pip.ini",
             ]
-            .map(|file| ConfigSource::Usable(home.join(file))),
+            .map(|file| ConfigSource::standard(home.join(file))),
         );
     }
     // ASSUMPTION: `%APPDATA%` is user-level, being where pip reads it on Windows.
@@ -549,25 +603,40 @@ fn user_pip_files(
     Ok(files)
 }
 
+/// Whether uv still finds `uv.toml` files itself: not with a true `UV_NO_CONFIG`, nor when
+/// `UV_CONFIG_FILE` names the one file it reads instead.
+fn uv_discovers_files(oracle: &RoutingOracle) -> Result<bool, Evidence> {
+    let off = oracle.var("UV_NO_CONFIG")?.is_some_and(|value| {
+        ["1", "true", "yes", "on", "y", "t"]
+            .iter()
+            .any(|truthy| value.trim().eq_ignore_ascii_case(truthy))
+    });
+    let named = oracle.env_path(OperatorEnvVar::UvConfigFile)?;
+    Ok(!off && !named.is_some_and(|path| may_exist(path.as_path())))
+}
+
 fn uv_files(
     oracle: &RoutingOracle,
     dir: Option<&Path>,
 ) -> Result<Vec<(Level, ConfigSource)>, Evidence> {
     let uv_toml = |dir: PathBuf| ConfigSource::Other(dir.join("uv").join("uv.toml"));
+    // ASSUMPTION: a project's file is read even when uv would not, as it can only add caution.
     let mut files: Vec<(Level, ConfigSource)> = above(dir)
         .map(|dir| (Level::Higher, ConfigSource::Other(dir.join("uv.toml"))))
         .collect();
-    files.push((Level::Machine, oracle.machine(MachineFile::UvToml)));
-    files.extend(config_dirs(oracle)?.map(|dir| (Level::Machine, uv_toml(dir))));
-    files.extend(
-        oracle
-            .user_config(dir, "uv", "uv.toml")?
-            .map(|file| (Level::User, file)),
-    );
-    files.extend(oracle.env_path(OperatorEnvVar::AppData)?.map(|data| {
-        let file = data.join("uv").join("uv.toml");
-        (Level::User, oracle.under_variable(file, dir))
-    }));
+    if uv_discovers_files(oracle)? {
+        files.push((Level::Machine, oracle.machine(MachineFile::UvToml)));
+        files.extend(config_dirs(oracle)?.map(|dir| (Level::Machine, uv_toml(dir))));
+        files.extend(
+            oracle
+                .user_config(dir, "uv", "uv.toml")?
+                .map(|file| (Level::User, file)),
+        );
+        files.extend(oracle.env_path(OperatorEnvVar::AppData)?.map(|data| {
+            let file = data.join("uv").join("uv.toml");
+            (Level::User, oracle.under_variable(file, dir))
+        }));
+    }
     files.extend(
         oracle
             .env_path(OperatorEnvVar::UvConfigFile)?
@@ -625,14 +694,16 @@ fn is_truthy(value: &str) -> bool {
 }
 
 /// Reads a `pip.conf`: its keys in any section. `declare` takes a `[global]` `index-url`
-/// naming another index and says whether it is used as the index; one it refuses counts like
-/// every other key. With `default_overridden`, pip never uses that `[global]` `index-url`.
+/// naming another index, and each `[global]` `extra-index-url`, and says whether it takes it;
+/// one it refuses counts like every other key. With `default_overridden`, pip never uses that
+/// `[global]` `index-url`.
 fn pip_config(
     content: &str,
     dir: Option<&Path>,
     includes: &mut Includes,
     default_overridden: bool,
-    declare: &mut dyn FnMut(&str) -> bool,
+    login: PublicUrlLogin,
+    declare: &mut dyn FnMut(PipKey, &str) -> bool,
 ) -> Evidence {
     // pip reads nothing of a file it rejects, so what that was meant to set is unknown.
     let Some(settings) = pip_settings(content) else {
@@ -647,20 +718,20 @@ fn pip_config(
         let found = match key {
             PipKey::IndexUrl if in_global && default_overridden => Evidence::Default,
             PipKey::IndexUrl
-                if in_global && !value.split_whitespace().all(is_public_pypi_index) =>
+                if in_global && !value.split_whitespace().all(|url| login.is_public(url)) =>
             {
-                Evidence::rerouted_if(!declare(value))
+                Evidence::rerouted_if(!declare(key, value))
             }
-            PipKey::IndexUrl | PipKey::PypiUrl | PipKey::ExtraIndexUrl => Evidence::rerouted_if(
-                value
-                    .split_whitespace()
-                    .any(|url| !is_public_pypi_index(url)),
-            ),
+            PipKey::ExtraIndexUrl if in_global && declare(key, value) => Evidence::Default,
+            PipKey::IndexUrl | PipKey::PypiUrl | PipKey::ExtraIndexUrl => {
+                Evidence::rerouted_if(value.split_whitespace().any(|url| !login.is_public(url)))
+            }
             PipKey::Constraint | PipKey::Requirement => Evidence::first(
                 value
                     .split_whitespace()
                     .map(|file| includes.judge(file, dir)),
             ),
+            PipKey::KeyringProvider => Evidence::Default,
             PipKey::FindLinks => Evidence::rerouted_if(!value.is_empty()),
             PipKey::NoIndex => Evidence::rerouted_if(!value.is_empty() && is_truthy(value)),
         };
@@ -672,8 +743,8 @@ fn pip_config(
 }
 
 /// Whether an index value, or every one of a list, is the public index.
-fn all_public(value: &Value<'_>) -> bool {
-    let public = |value: &Value<'_>| value.as_str().is_some_and(is_public_pypi_index);
+fn all_public(value: &Value<'_>, login: PublicUrlLogin) -> bool {
+    let public = |value: &Value<'_>| value.as_str().is_some_and(|url| login.is_public(url));
     match value.as_array() {
         Some(values) => values.iter().all(public),
         None => public(value),
@@ -681,10 +752,12 @@ fn all_public(value: &Value<'_>) -> bool {
 }
 
 /// Whether the `keys` naming indexes, `no-index` or `find-links` of `table` leave `PyPI`.
-fn moves_index(table: &Table<'_>, keys: &[&str]) -> bool {
-    keys.iter()
-        .any(|key| table.get(*key).is_some_and(|value| !all_public(value)))
-        || table.get("no-index").and_then(Value::as_bool) == Some(true)
+fn moves_index(table: &Table<'_>, keys: &[&str], login: PublicUrlLogin) -> bool {
+    keys.iter().any(|key| {
+        table
+            .get(*key)
+            .is_some_and(|value| !all_public(value, login))
+    }) || table.get("no-index").and_then(Value::as_bool) == Some(true)
         || table.get("find-links").is_some()
 }
 
@@ -731,7 +804,7 @@ fn hatch_table(hatch: &Table<'_>) -> bool {
 
 /// The index keys of a `uv.toml`, or of `[tool.uv]`. With `default_overridden`, uv never uses
 /// the default index the table names.
-fn uv_table(uv: &Table<'_>, default_overridden: bool) -> bool {
+fn uv_table(uv: &Table<'_>, default_overridden: bool, login: PublicUrlLogin) -> bool {
     const KEYS: [&str; 2] = ["index-url", "extra-index-url"];
     let top: &[&str] = if default_overridden {
         &["extra-index-url"]
@@ -741,60 +814,42 @@ fn uv_table(uv: &Table<'_>, default_overridden: bool) -> bool {
     // An explicit index serves only the packages bound to it by name.
     let harmless = |index: &Table<'_>| {
         index.get("explicit").and_then(Value::as_bool) == Some(true)
-            || index.get("url").is_some_and(all_public)
+            || index.get("url").is_some_and(|url| all_public(url, login))
             || (default_overridden && is_default_index(index))
     };
-    moves_index(uv, top)
+    moves_index(uv, top, login)
         || uv
             .get("index")
             .is_some_and(|indexes| lists_other(indexes, harmless))
-        || uv
-            .get("pip")
-            .is_some_and(|pip| pip.as_table().is_none_or(|pip| moves_index(pip, &KEYS)))
+        || uv.get("pip").is_some_and(|pip| {
+            pip.as_table()
+                .is_none_or(|pip| moves_index(pip, &KEYS, login))
+        })
 }
 
 /// The `pypi-options` of the project or of any of its pixi features.
 fn pixi_table(pixi: &Table<'_>) -> bool {
     pixi.iter().any(|(key, value)| {
         if key.name == "pypi-options" {
-            value
-                .as_table()
-                .is_none_or(|options| moves_index(options, &["index-url", "extra-index-urls"]))
+            value.as_table().is_none_or(|options| {
+                let keys = ["index-url", "extra-index-urls"];
+                moves_index(options, &keys, PublicUrlLogin::Reroutes)
+            })
         } else {
             value.as_table().is_some_and(pixi_table)
         }
     })
 }
 
-/// The only index of a `uv.toml` that sets nothing else about indexes: `index-url`, or one
-/// `[[index]]` that is the default and has at most a name beside its URL.
-fn uv_sole_index<'a>(uv: &'a Table<'_>) -> Option<&'a str> {
-    let other = ["extra-index-url", "find-links", "no-index", "pip"];
-    if other.iter().any(|key| uv.get(*key).is_some()) {
-        return None;
-    }
-    match (uv.get("index-url"), uv.get("index")) {
-        (Some(url), None) => url.as_str(),
-        (None, Some(indexes)) => {
-            let [index] = indexes.as_array()?.as_slice() else {
-                return None;
-            };
-            let index = index.as_table()?;
-            let plain = index
-                .keys()
-                .all(|key| ["name", "url", "default"].contains(&key.name.as_ref()));
-            (plain && is_default_index(index))
-                .then(|| index.get("url").and_then(Value::as_str))
-                .flatten()
-        }
-        (Some(_), Some(_)) | (None, None) => None,
-    }
-}
-
+/// The indexes of a `uv.toml`. `collect` takes what it names, answering `None` when it does
+/// not follow the file and `false` when an index of it cannot be used; without it every index
+/// but the public one counts. With `default_overridden`, uv never uses the default index the
+/// file names.
 fn uv_config(
     content: &str,
     default_overridden: bool,
-    declare: &mut dyn FnMut(&str) -> bool,
+    login: PublicUrlLogin,
+    collect: &mut dyn FnMut(&Table<'_>) -> Option<bool>,
 ) -> Evidence {
     let Ok(document) = deps_core::parse_toml_checked(content) else {
         return Evidence::Unknown;
@@ -802,13 +857,10 @@ fn uv_config(
     let Some(uv) = document.as_table() else {
         return Evidence::Default;
     };
-    if !default_overridden
-        && let Some(url) = uv_sole_index(uv)
-        && !is_public_pypi_index(url)
-    {
-        return Evidence::rerouted_if(!declare(url));
+    match collect(uv) {
+        Some(taken) => Evidence::rerouted_if(!taken),
+        None => Evidence::rerouted_if(uv_table(uv, default_overridden, login)),
     }
-    Evidence::rerouted_if(uv_table(uv, default_overridden))
 }
 
 /// A name as PEP 503 compares it.
@@ -857,7 +909,7 @@ fn pyproject(content: &str, name: &str) -> Evidence {
         source.get("priority").and_then(Value::as_str) == Some("explicit") || has_public_url(source)
     };
     Evidence::rerouted_if(
-        section("uv", &|uv| uv_table(uv, false))
+        section("uv", &|uv| uv_table(uv, false, PublicUrlLogin::Reroutes))
             || bound
             || listed("poetry", "source", poetry)
             || listed("pdm", "source", has_public_url)
@@ -871,7 +923,11 @@ fn pipfile(content: &str) -> Evidence {
     let Ok(document) = deps_core::parse_toml_checked(content) else {
         return Evidence::Unknown;
     };
-    let public = |source: &Table<'_>| source.get("url").is_some_and(all_public);
+    let public = |source: &Table<'_>| {
+        source
+            .get("url")
+            .is_some_and(|url| all_public(url, PublicUrlLogin::Reroutes))
+    };
     Evidence::rerouted_if(
         document
             .as_table()
@@ -917,9 +973,14 @@ mod tests {
             "[global]\rextra-index-url = https://r.example/simple\r",
         ] {
             assert_eq!(
-                pip_config(config, None, &mut Includes::default(), false, &mut |_| {
-                    false
-                }),
+                pip_config(
+                    config,
+                    None,
+                    &mut Includes::default(),
+                    false,
+                    PublicUrlLogin::Reroutes,
+                    &mut |_, _| { false }
+                ),
                 Evidence::Rerouted,
                 "{config}"
             );
@@ -931,9 +992,14 @@ mod tests {
             "# comment\n; another\n\n[global] \ntimeout = 5",
         ] {
             assert_eq!(
-                pip_config(config, None, &mut Includes::default(), false, &mut |_| {
-                    false
-                }),
+                pip_config(
+                    config,
+                    None,
+                    &mut Includes::default(),
+                    false,
+                    PublicUrlLogin::Reroutes,
+                    &mut |_, _| { false }
+                ),
                 Evidence::Default,
                 "{config}"
             );
@@ -955,9 +1021,14 @@ mod tests {
             "\u{feff}[global]\ntimeout = 5",
         ] {
             assert_eq!(
-                pip_config(config, None, &mut Includes::default(), false, &mut |_| {
-                    false
-                }),
+                pip_config(
+                    config,
+                    None,
+                    &mut Includes::default(),
+                    false,
+                    PublicUrlLogin::Reroutes,
+                    &mut |_, _| { false }
+                ),
                 Evidence::Unknown,
                 "{config:?}"
             );
@@ -973,9 +1044,14 @@ mod tests {
         let config = format!("[global]\nrequirement = /{}", file.display());
 
         assert_eq!(
-            pip_config(&config, None, &mut Includes::default(), false, &mut |_| {
-                false
-            }),
+            pip_config(
+                &config,
+                None,
+                &mut Includes::default(),
+                false,
+                PublicUrlLogin::Reroutes,
+                &mut |_, _| { false }
+            ),
             Evidence::Unknown
         );
     }

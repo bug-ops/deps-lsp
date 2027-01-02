@@ -93,6 +93,39 @@ pub fn exhausted_with(
         || usize::try_from(buffer_position).unwrap_or(usize::MAX) >= max_bytes
 }
 
+/// Displays a `quick-xml` error together with the cause it wraps.
+///
+/// Since `quick-xml` 0.43 the error's own `Display` is free of document content ("ill-formed
+/// XML") and the offending names are reported only through [`std::error::Error::source`], which
+/// a parse diagnostic needs. The result quotes the document, so it must be redacted before it is
+/// logged or shown, as [`crate::DepsError::parse_error`] does.
+///
+/// # Examples
+///
+/// ```
+/// use deps_core::xml_bounds::ErrorDetail;
+///
+/// #[derive(Debug, thiserror::Error)]
+/// #[error("ill-formed XML")]
+/// struct Outer(#[source] std::num::ParseIntError);
+///
+/// let cause = "x".parse::<u8>().unwrap_err();
+/// let shown = ErrorDetail(&Outer(cause.clone())).to_string();
+/// assert_eq!(shown, format!("ill-formed XML: {cause}"));
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorDetail<'a>(pub &'a dyn std::error::Error);
+
+impl std::fmt::Display for ErrorDetail<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.0, f)?;
+        match self.0.source() {
+            Some(cause) => write!(f, ": {cause}"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{MAX_METADATA_BYTES_SCANNED, MAX_METADATA_VERSIONS, exhausted, exhausted_with};

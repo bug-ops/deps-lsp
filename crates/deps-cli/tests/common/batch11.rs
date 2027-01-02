@@ -1,7 +1,7 @@
 //! Harness (tester-owned) for the batch 11 acceptance tests: a spawned `deps-cli` whose every
 //! upstream is one mock behind `DEPS_CLI_TEST_HTTP_MIRROR`.
 //!
-//! Included with `#[path = "common/batch11.rs"] mod batch11;`.
+//! Included with `#[path = "../common/batch11.rs"] mod batch11;`.
 
 #![expect(clippy::expect_used, reason = "test code")]
 #![expect(dead_code, reason = "each including file uses a part of the harness")]

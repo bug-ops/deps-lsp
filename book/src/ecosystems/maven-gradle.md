@@ -460,19 +460,45 @@ exhaust the budgets and stop every public lookup for the sample.
 </settings>
 ```
 
-It is queried anonymously over `https`, under the
-[common rules](../cli.md#operator-index). In
-[`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it.
+It is queried over `https`, under the [common rules](../cli.md#operator-index). The only login sent
+is a user name and password written in the mirror's URL. In
+[`deps-mcp`](../mcp.md#your-own-index), only `resolve_latest` queries it, and only without a
+login.
 
 The settings file qualifies when exactly one mirror moves repositories elsewhere, it is not blocked,
 its `mirrorOf` is `*`, `external:*` or `central`, and no other repository is declared. `<servers>`
-credentials are not read, so a mirror that needs them gives no data.
+credentials are not read, so a mirror that needs them and has no login in its URL gives no data.
 
 A mirror of `central`, and `MAVEN_REPO_CENTRAL`, serve only artifacts that come from Maven Central.
 Google Maven groups such as `androidx.*` are not asked there and stay unchecked. An unreadable
 `MAVEN_REPO_CENTRAL` means no mirror is used.
 
-Gradle has no equivalent: init scripts are code, so packages they reroute stay unchecked.
+<a id="gradle-mirror"></a>
+
+### Gradle
+
+Gradle has no variable for a mirror, and init scripts are code that these tools do not interpret, so
+packages an init script reroutes stay unchecked. Name the mirror in `DEPS_LSP_GRADLE_MIRROR` to
+check them:
+
+```bash
+DEPS_LSP_GRADLE_MIRROR=https://maven.corp.example/repository/all deps-cli check build.gradle
+```
+
+`deps-cli` and `deps-lsp` then ask the mirror for every dependency of a default repository, Google
+and Plugin Portal artifacts included, whatever your init scripts and JVM options say. For these
+dependencies they ask no public repository and send nothing to OSV or deps.dev, and they show no
+license. Repositories that the build declares itself are handled as before.
+
+- The URL follows the [common rules](../cli.md#operator-index). The
+  [login](../cli.md#operator-index-logins) comes from the URL or netrc.
+- A value that breaks the rules leaves these dependencies unchecked, with a notice that names the
+  variable.
+- There is no `deps.toml` key or editor option for it. The editor integration reads the environment
+  of the `deps-lsp` process.
+- `deps-mcp` does not use the mirror. With the variable set, it asks neither the mirror nor a public
+  repository: `resolve_latest` fails with `private_source`, and `check_manifest` reports the packages
+  as unchecked.
 
 ## Version Completion (Maven)
 

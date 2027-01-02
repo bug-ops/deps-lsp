@@ -3183,7 +3183,7 @@ pub trait OsvNaming: SourcePolicy + Send + Sync {
 /// A dependency type that can be built from nothing but a name and a source.
 ///
 /// This is the conformance hook behind the cross-ecosystem `non_public_route` guard
-/// (`deps-engine/tests/osv_non_public_routes.rs`): the test builds one real dependency per
+/// (`deps-engine/tests/it/osv_non_public_routes.rs`): the test builds one real dependency per
 /// ecosystem with a chosen [`DependencySource`](crate::parser::DependencySource) and asks that
 /// ecosystem's own [`DependencyFormatter`] how it routes it, so no synthetic cross-ecosystem
 /// dependency is needed.
@@ -3598,7 +3598,7 @@ pub trait DependencyFormatter: EcosystemFormatter + 'static {
     /// OSV scan is reported to the user. Default: [`crate::osv::NonPublicRoute::Private`], which
     /// stays silent. An ecosystem that overrides this must also map to an OSV ecosystem.
     ///
-    /// `deps-engine/tests/osv_non_public_routes.rs` guards the opt-ins across every ecosystem
+    /// `deps-engine/tests/it/osv_non_public_routes.rs` guards the opt-ins across every ecosystem
     /// (#1977): it builds each ecosystem's own dependency through [`ProbeDependency`] and asserts
     /// that only a `CustomRegistry` source in `deps-go` reports an unverified mirror, and that an
     /// `AlternateRegistry { mirrors_public_registry: false }` source stays

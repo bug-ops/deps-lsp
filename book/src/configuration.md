@@ -251,8 +251,8 @@ confined, so the client sends no `Referer` and the URL is never handed to a redi
 
 An index or mirror that your settings put **in place of** a public registry (PyPI, pub.dev,
 Packagist, rubygems.org, Maven Central) is a different rule, described in
-[Your own index or mirror](cli.md#operator-index). It is queried anonymously, and Gradle and
-`deps-mcp` have no such case.
+[Your own index or mirror](cli.md#operator-index). `deps-cli` and `deps-lsp` send it
+[your login](cli.md#operator-index-logins).
 
 ### Proxies and guarded registry traffic
 

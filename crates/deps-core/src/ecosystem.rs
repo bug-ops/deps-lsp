@@ -2500,7 +2500,7 @@ pub trait Ecosystem: EcosystemBase + typed::BlanketOnly {
     /// How this ecosystem's own formatter routes a dependency named `name` that resolves from
     /// `source` (see [`DependencyFormatter::non_public_route`]).
     ///
-    /// The conformance probe behind `deps-engine/tests/osv_non_public_routes.rs` (#1977): it
+    /// The conformance probe behind `deps-engine/tests/it/osv_non_public_routes.rs` (#1977): it
     /// builds a real dependency of this ecosystem through [`ProbeDependency`], so a
     /// cross-ecosystem test can iterate every registered ecosystem without a synthetic
     /// dependency. Only available with the `test-util` feature, never reachable from a

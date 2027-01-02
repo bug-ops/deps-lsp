@@ -69,6 +69,7 @@ use deps_core::net_policy::{
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, UserProfileSources};
 use deps_core::redact::sanitize_invisible;
+use deps_core::xml_bounds::ErrorDetail;
 use deps_core::{BlockedSourceClass, EcosystemId, PackageName, RejectedSourceClass};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -1388,7 +1389,7 @@ fn parse_nuget_config_raw(content: &str) -> RawNuGetConfigFile {
                 // #1243 M1: `quick_xml`'s `IllFormed::MismatchedEndTag` embeds the raw
                 // tag-name text verbatim, so it must be redacted the same way as the other
                 // parse-error log/`Display` sites (#1240/#1241) before it reaches `tracing`.
-                let raw = error.to_string();
+                let raw = ErrorDetail(&error).to_string();
                 let error = deps_core::net_policy::redact_parse_error_for_log(&raw);
                 tracing::warn!(
                     %error,

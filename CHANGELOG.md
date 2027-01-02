@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- **deps-core**: `IndexVariable` gains `GradleMirror` (#2669, #2760)
+- **deps-core**: `OperatorNoticeCause` gains `IndexLoginRejected` and `IndexLoginUnavailable` (#2666, #2760)
+- **deps-core**: `OperatorRoute` gains `Search` (#2667, #2760)
+- **deps-core**: `IndexReporter`, `OperatorEndpoint` and `IndexLookup` are no longer `UnwindSafe` or `RefUnwindSafe` (#2666, #2760)
+
+### Added
+- **deps-lsp, deps-cli**: `DEPS_LSP_GRADLE_MIRROR` names a mirror for Gradle dependencies (#2669, #2760)
+- **deps-lsp, deps-cli**: operator-configured indexes are queried with logins from URL userinfo, tool settings, netrc and `keyring` (#2666, #2760)
+- **deps-lsp, deps-cli**: the extra PyPI indexes the operator configured for pip, uv and PDM are searched (#2667, #2760)
+
+### Changed
+- **deps**: `jsonc-parser` 0.35, `quick-xml` 0.43, `rmcp` 3.17, `jsonschema` 0.68 and a refreshed lock file; JSON strings with unescaped control characters are now rejected (#2747, #2760)
+- **ci**: each crate's integration tests build as one target, and the coverage job builds without debug info (#2742, #2741, #2760)
+
+### Fixed
+- **deps-mcp, deps-lsp**: they compile on Rust 1.102 beta (#2740, #2760)
+
 ## [9.0.0] - 2026-12-26
 
 ### Breaking

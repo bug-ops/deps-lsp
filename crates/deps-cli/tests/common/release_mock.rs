@@ -1,7 +1,7 @@
 //! Mock registries and a mock deps.dev findings service behind the test HTTP mirror, shared by
 //! the CLI and LSP release check acceptance tests (tester-owned).
 //!
-//! Included with `#[path = "common/release_mock.rs"] mod release_mock;`; a file that uses only a
+//! Included with `#[path = "../common/release_mock.rs"] mod release_mock;`; a file that uses only a
 //! part of it expects `dead_code` on that declaration.
 
 #![expect(clippy::expect_used, reason = "test code")]

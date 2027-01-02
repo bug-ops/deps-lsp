@@ -16,7 +16,7 @@ use crate::types::{Pep792Status, PypiPackage, PypiVersion};
 use dashmap::DashMap;
 use deps_core::net_policy::{RegistryAccessPolicy, RegistryTrust};
 use deps_core::operator_routing::endpoint::{CONFIGURED_INDEX, OperatorEndpoint};
-use deps_core::operator_routing::{IndexReporter, OperatorIndex};
+use deps_core::operator_routing::{IndexReporter, OperatorIndex, SearchOrder};
 use deps_core::parser::DependencySource;
 #[cfg(test)]
 use deps_core::registry::MAX_ALTERNATE_REGISTRIES;
@@ -32,6 +32,8 @@ use serde::Deserialize;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
+
+mod search;
 
 const PYPI_BASE: &str = "https://pypi.org/pypi";
 
@@ -138,6 +140,21 @@ pub fn package_url(name: &str) -> String {
         return String::new();
     }
     format!("{}/{}", PYPI_URL, urlencoding::encode(&normalized))
+}
+
+/// The form of `name` to ask an index by; an error, before any request, when nothing is left
+/// of it, as the URL would then be that of the index root.
+fn request_name(name: &str, registry: &'static str) -> Result<String> {
+    let normalized = crate::name::normalize(name);
+    if normalized.is_empty() {
+        warn_rejected_value(
+            "pypi_normalized_name_empty",
+            "PyPI simple API request URL",
+            name,
+        );
+        return Err(DepsError::not_found_locally(name, registry));
+    }
+    Ok(normalized)
 }
 
 /// Builds the Simple API request URL for `normalized`'s version listing against `base`.
@@ -271,6 +288,9 @@ pub struct PypiRegistry {
     /// [`Self::register_alternate`] builds for a multi-hop chain. Never looked up by string key at
     /// fetch time; `Self::get_versions_chained` walks this `Vec` positionally.
     fallback_chain: Vec<Arc<Self>>,
+    /// Set on the head client of an operator's search: `fallback_chain` then holds the further
+    /// members, asked in this order.
+    search: Option<SearchOrder>,
 }
 
 impl PypiRegistry {
@@ -299,6 +319,7 @@ impl PypiRegistry {
             tier: PypiRegistryTier::Public,
             alternates: Arc::new(DashMap::new()),
             fallback_chain: Vec::new(),
+            search: None,
         }
     }
 
@@ -324,6 +345,7 @@ impl PypiRegistry {
             tier: PypiRegistryTier::Public,
             alternates: Arc::new(DashMap::new()),
             fallback_chain: Vec::new(),
+            search: None,
         }
     }
 
@@ -354,6 +376,7 @@ impl PypiRegistry {
             tier: PypiRegistryTier::WorkspaceDeclared,
             alternates: Arc::new(DashMap::new()),
             fallback_chain,
+            search: None,
         }
     }
 
@@ -405,22 +428,51 @@ impl PypiRegistry {
                     // the exact same URL either way; in a test built via
                     // `Self::with_public_base_for_test`, this hop follows the root to a mock
                     // server, making the implicit-fallback ordering behaviorally testable.
-                    fallback_chain.push(Arc::new(Self {
-                        cache: Arc::clone(&root.cache),
-                        index_url: root.index_url.clone(),
-                        simple_base: root.simple_base.clone(),
-                        endpoint: deps_core::CachedEndpoint::default(),
-                        index: Arc::new(crate::search::IndexCell::new()),
-                        tier: PypiRegistryTier::Public,
-                        alternates: Arc::new(DashMap::new()),
-                        fallback_chain: Vec::new(),
-                    }));
+                    fallback_chain.push(Arc::new(root.public_hop()));
                 }
 
                 let head = Self::with_base(Arc::clone(&root.cache), first_hop, fallback_chain);
                 Arc::new(head)
             },
         );
+    }
+
+    /// A leaf client for the public index at this root's own base.
+    fn public_hop(&self) -> Self {
+        Self {
+            cache: Arc::clone(&self.cache),
+            index_url: self.index_url.clone(),
+            simple_base: self.simple_base.clone(),
+            endpoint: deps_core::CachedEndpoint::default(),
+            index: Arc::new(crate::search::IndexCell::new()),
+            tier: PypiRegistryTier::Public,
+            alternates: Arc::new(DashMap::new()),
+            fallback_chain: Vec::new(),
+            search: None,
+        }
+    }
+
+    /// The URL and access of the operator's `index`, `None` when `policy` refuses its URL.
+    fn operator_access(
+        index: &OperatorIndex,
+        policy: &RegistryAccessPolicy,
+        reporter: IndexReporter,
+    ) -> Option<(PypiIndexUrl, OperatorEndpoint)> {
+        let setting = index.setting().to_string();
+        let declared = index
+            .registries()
+            .classify::<PypiIndexKind>(index.expose_url(), &setting, policy)
+            .ok()
+            .filter(|declared| declared.trust() == RegistryTrust::Trusted)?;
+        let endpoint = OperatorEndpoint::new(index, reporter)?;
+        Some((declared.url().clone(), endpoint))
+    }
+
+    /// A leaf client for an operator's index.
+    fn operator_hop(root: &Self, url: &PypiIndexUrl, endpoint: OperatorEndpoint) -> Self {
+        let mut client = Self::with_base(Arc::clone(&root.cache), url, Vec::new());
+        client.tier = PypiRegistryTier::OperatorDeclared(endpoint);
+        client
     }
 
     /// Registers the operator's `index` and returns the key a
@@ -436,28 +488,14 @@ impl PypiRegistry {
         policy: &RegistryAccessPolicy,
         reporter: IndexReporter,
     ) -> Option<String> {
-        let setting = index.setting().to_string();
-        let declared = index
-            .registries()
-            .classify::<PypiIndexKind>(index.expose_url(), &setting, policy)
-            .ok()
-            .filter(|declared| declared.trust() == RegistryTrust::Trusted)?;
-        let endpoint = OperatorEndpoint::new(index, reporter)?;
-        let key = deps_core::hash_routing_key(
-            "pypi-operator",
-            [setting.as_str(), declared.as_str()].into_iter(),
-        );
+        let (url, endpoint) = Self::operator_access(index, policy, reporter)?;
+        let key = index.routing_key("pypi-operator");
         let registered = register_capped(
             &root.alternates,
             key.clone(),
             EcosystemId::Pypi,
             KeyShape::Opaque,
-            || {
-                let mut client =
-                    Self::with_base(Arc::clone(&root.cache), declared.url(), Vec::new());
-                client.tier = PypiRegistryTier::OperatorDeclared(endpoint);
-                Arc::new(client)
-            },
+            || Arc::new(Self::operator_hop(root, &url, endpoint)),
         );
         matches!(registered, CapResult::Inserted | CapResult::AlreadyPresent).then_some(key)
     }
@@ -533,6 +571,9 @@ impl PypiRegistry {
         name: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<ParsedSimpleApi> {
+        if let Some(order) = self.search {
+            return self.search_catalog(order, name, deadline).await;
+        }
         let hops = || std::iter::once(self).chain(self.fallback_chain.iter().map(Arc::as_ref));
         // A chain is pypi.org only when every hop of it is.
         let label = if hops().all(|hop| hop.tier.is_public()) {
@@ -595,15 +636,7 @@ impl PypiRegistry {
         name: &str,
         deadline: Option<FetchDeadline>,
     ) -> Result<ParsedSimpleApi> {
-        let normalized = crate::name::normalize(name);
-        if normalized.is_empty() {
-            warn_rejected_value(
-                "pypi_normalized_name_empty",
-                "PyPI simple API request URL",
-                name,
-            );
-            return Err(DepsError::not_found_locally(name, self.tier.label()));
-        }
+        let normalized = request_name(name, self.tier.label())?;
         let url = simple_api_url(&self.simple_base, &normalized);
         let PypiRegistryTier::OperatorDeclared(endpoint) = &self.tier else {
             return self.fetch_catalog(name, &url).await;
@@ -620,7 +653,16 @@ impl PypiRegistry {
 
     /// Fetches and parses the project page at `url` through this tier's transport.
     async fn fetch_catalog(&self, name: &str, url: &str) -> Result<ParsedSimpleApi> {
-        let data = match &self.tier {
+        let data = self
+            .fetch_page(url)
+            .await
+            .map_err(|e| self.not_found_or_miss(e, name))?;
+        self.parse_page(name, data.as_ref())
+    }
+
+    /// The project page at `url`, through this tier's transport.
+    async fn fetch_page(&self, url: &str) -> Result<impl AsRef<[u8]> + use<>> {
+        match &self.tier {
             PypiRegistryTier::Public => {
                 let headers = [RequestHeader::Accept(SIMPLE_API_ACCEPT)];
                 self.cache.get_cached_with_headers(url, &headers).await
@@ -637,12 +679,13 @@ impl PypiRegistry {
                     .await
             }
         }
-        .map_err(|e| self.not_found_or_miss(e, name))?;
+    }
 
-        match (self.tier.is_public(), SimpleFormat::sniff(&data)) {
-            (false, SimpleFormat::Html) => parse_simple_html_catalog(name, &data)
-                .map_or_else(|| parse_simple_api_catalog(name, &data), Ok),
-            _ => parse_simple_api_catalog(name, &data),
+    fn parse_page(&self, name: &str, data: &[u8]) -> Result<ParsedSimpleApi> {
+        match (self.tier.is_public(), SimpleFormat::sniff(data)) {
+            (false, SimpleFormat::Html) => parse_simple_html_catalog(name, data)
+                .map_or_else(|| parse_simple_api_catalog(name, data), Ok),
+            _ => parse_simple_api_catalog(name, data),
         }
         .map_err(|mut error| {
             if let DepsError::ApiResponse { registry, .. } = &mut error {

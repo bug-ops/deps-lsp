@@ -43,7 +43,9 @@ use deps_core::fs_probe::{self, ConfigFile, EntryKind, read_config};
 use deps_core::lsp_helpers::exemption::WorkspaceRoots;
 use deps_core::net_policy::EnvSource;
 use deps_core::operator_routing::{
-    IndexFile, OperatorIndex, OperatorRoute, OperatorRoutes, OperatorRouting, OperatorSetting,
+    IndexFile, LoginPrompts, LoginScope, OperatorIndex, OperatorRoute, OperatorRoutes,
+    OperatorRouting, OperatorSetting, WorkspaceFolders, is_public_pypi_index,
+    is_public_pypi_index_ignoring_login,
 };
 use deps_core::{EcosystemId, PackageName};
 
@@ -170,10 +172,15 @@ const fn variable(name: &'static str) -> OperatorSetting {
 /// The route `found` amounts to: where a setting speaks against the public registry, the
 /// index `sole` finds those settings to replace it with, else nowhere public.
 fn route_of(found: Finding, sole: impl FnOnce() -> Option<OperatorIndex>) -> OperatorRoute {
+    route_to(found, || sole().map(OperatorRoute::Index))
+}
+
+/// [`route_of`] where `named` may name more than one index.
+fn route_to(found: Finding, named: impl FnOnce() -> Option<OperatorRoute>) -> OperatorRoute {
     let Some((setting, _)) = found else {
         return OperatorRoute::Default;
     };
-    sole().map_or(OperatorRoute::NotPublic(setting), OperatorRoute::Index)
+    named().unwrap_or(OperatorRoute::NotPublic(setting))
 }
 
 /// The one index all of `declared` name, `None` when there is none or they disagree.
@@ -234,8 +241,8 @@ enum Placement {
 
 /// A configuration file a package manager reads.
 enum ConfigSource {
-    /// The operator's, whose index can be used.
-    Usable(OperatorPath),
+    /// The operator's, whose index can be used, with the logins its scope allows.
+    Usable(OperatorPath, LoginScope),
     /// Any other: an index it names only keeps the public one from being asked.
     Other(PathBuf),
 }
@@ -244,14 +251,19 @@ impl ConfigSource {
     /// The index this file of kind `kind` names as `value`, `None` when it cannot be used.
     fn index(&self, kind: IndexFile, value: &str) -> Option<OperatorIndex> {
         match self {
-            Self::Usable(path) => OperatorIndex::from_file(path, kind, value),
+            Self::Usable(path, _) => OperatorIndex::from_file(path, kind, value),
             Self::Other(_) => None,
         }
     }
 
-    fn when(usable: bool, path: OperatorPath) -> Self {
+    /// A file where a tool looks by default.
+    const fn standard(path: OperatorPath) -> Self {
+        Self::Usable(path, LoginScope::Any)
+    }
+
+    fn when(usable: bool, path: OperatorPath, scope: LoginScope) -> Self {
         if usable {
-            Self::Usable(path)
+            Self::Usable(path, scope)
         } else {
             Self::Other(path.as_path().to_path_buf())
         }
@@ -259,7 +271,7 @@ impl ConfigSource {
 
     fn path(&self) -> &Path {
         match self {
-            Self::Usable(path) => path.as_path(),
+            Self::Usable(path, _) => path.as_path(),
             Self::Other(path) => path,
         }
     }
@@ -303,6 +315,25 @@ impl Project<'_> {
     }
 }
 
+/// What a login written into the URL of the public `PyPI` index makes of that URL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PublicUrlLogin {
+    /// Another source, for an adapter that reads no login.
+    #[default]
+    Reroutes,
+    /// Still the public index: an adapter that reads logins never sends one there.
+    Dropped,
+}
+
+impl PublicUrlLogin {
+    fn is_public(self, value: &str) -> bool {
+        match self {
+            Self::Reroutes => is_public_pypi_index(value),
+            Self::Dropped => is_public_pypi_index_ignoring_login(value),
+        }
+    }
+}
+
 /// Decides whether a package name may be sent to its ecosystem's public registry.
 ///
 /// Reads files and the environment on every call, so call [`Self::route`] off the async workers.
@@ -311,6 +342,9 @@ pub struct RoutingOracle {
     home: Option<OperatorPath>,
     env: Arc<dyn EnvSource + Send + Sync>,
     system_root: SystemRoot,
+    /// The folders no credential is read from, whose files are not the operator's either.
+    workspace: WorkspaceFolders,
+    public_url_login: PublicUrlLogin,
     #[cfg(any(feature = "npm", feature = "deno"))]
     npm_cache: deps_npm::config::NpmConfigCache,
     #[cfg(feature = "nuget")]
@@ -347,6 +381,8 @@ impl RoutingOracle {
             home,
             env,
             system_root: SystemRoot::host(),
+            workspace: WorkspaceFolders::default(),
+            public_url_login: PublicUrlLogin::default(),
             #[cfg(any(feature = "npm", feature = "deno"))]
             npm_cache: deps_npm::config::NpmConfigCache::new(),
             #[cfg(feature = "nuget")]
@@ -630,7 +666,7 @@ impl RoutingOracle {
     fn machine(&self, file: MachineFile) -> ConfigSource {
         let path = OperatorPath::machine(&self.system_root, file);
         let usable = path.as_path().is_absolute();
-        ConfigSource::when(usable, path)
+        ConfigSource::when(usable, path, LoginScope::Any)
     }
 
     /// The directory or file variable `var` points at, judged like [`Self::var_path`].
@@ -644,6 +680,9 @@ impl RoutingOracle {
 
     /// Where `path` lies relative to the project at `dir` and its repository.
     fn placement(&self, path: &Path, dir: Option<&Path>) -> Placement {
+        if self.workspace.encloses(path, self.home.as_ref()) {
+            return Placement::Inside;
+        }
         let roots = WorkspaceRoots::new(dir.map(Path::to_path_buf), self.home.as_ref());
         if roots.is_empty() {
             Placement::Unjudgeable
@@ -654,17 +693,32 @@ impl RoutingOracle {
         }
     }
 
+    /// What may be sent to the index of a file a variable points at: one that shares a folder
+    /// with a project may have been written by that project.
+    fn login_scope(&self, path: &Path, dir: Option<&Path>) -> LoginScope {
+        if self
+            .workspace
+            .shares_a_folder(path, dir, self.home.as_ref())
+        {
+            LoginScope::HostBound
+        } else {
+            LoginScope::Any
+        }
+    }
+
     /// A file a variable names: usable only when it is known to lie outside the project.
     fn named_by_variable(&self, path: OperatorPath, dir: Option<&Path>) -> ConfigSource {
         let usable = self.placement(path.as_path(), dir) == Placement::Outside;
-        ConfigSource::when(usable, path)
+        let scope = self.login_scope(path.as_path(), dir);
+        ConfigSource::when(usable, path, scope)
     }
 
     /// A file under a variable's configuration directory: usable unless it lies inside the
     /// project.
     fn under_variable(&self, path: OperatorPath, dir: Option<&Path>) -> ConfigSource {
         let usable = self.placement(path.as_path(), dir) != Placement::Inside;
-        ConfigSource::when(usable, path)
+        let scope = self.login_scope(path.as_path(), dir);
+        ConfigSource::when(usable, path, scope)
     }
 
     /// `app`'s `file` in the per-user configuration directory, `XDG_CONFIG_HOME` or `~/.config`.
@@ -679,7 +733,7 @@ impl RoutingOracle {
             None => self
                 .home
                 .as_ref()
-                .map(|home| ConfigSource::Usable(home.join(".config").join(app).join(file))),
+                .map(|home| ConfigSource::standard(home.join(".config").join(app).join(file))),
         })
     }
 }
@@ -720,6 +774,16 @@ impl OperatorConfig {
         }
     }
 
+    /// For an adapter that reads index logins: takes no index from a configuration file that a
+    /// variable places inside `folders`, the workspace, and takes the public index's URL with a
+    /// login for the public index.
+    #[must_use]
+    pub(crate) fn with_workspace(mut self, folders: WorkspaceFolders) -> Self {
+        self.oracle.workspace = folders;
+        self.oracle.public_url_login = PublicUrlLogin::Dropped;
+        self
+    }
+
     /// [`RoutingOracle::with_system_root`] for these checks.
     #[cfg(any(test, feature = "test-util"))]
     #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
@@ -750,16 +814,47 @@ pub fn process_operator_routes(env: Arc<dyn EnvSource + Send + Sync>) -> Operato
     OperatorRoutes::new(Arc::new(OperatorConfig::new(OperatorPath::home(), env)))
 }
 
+/// [`process_operator_routes`] that also reads and sends index logins.
+///
+/// `folders` are the checked projects: no login, program or configuration file a variable
+/// points at is taken from them. `prompts` says whether `keyring` can ask for a password.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use deps_core::net_policy::ProcessEnv;
+/// use deps_core::operator_routing::{LoginPrompts, WorkspaceFolders};
+/// use deps_engine::routing::process_operator_routes_with_logins;
+///
+/// let folders = WorkspaceFolders::default();
+/// let routes = process_operator_routes_with_logins(
+///     Arc::new(ProcessEnv),
+///     LoginPrompts::Unanswerable,
+///     folders.clone(),
+/// );
+/// folders.set(Vec::new());
+/// ```
+#[must_use]
+pub fn process_operator_routes_with_logins(
+    env: Arc<dyn EnvSource + Send + Sync>,
+    prompts: LoginPrompts,
+    folders: WorkspaceFolders,
+) -> OperatorRoutes {
+    let config = OperatorConfig::new(OperatorPath::home(), env).with_workspace(folders.clone());
+    OperatorRoutes::new(Arc::new(config)).with_full_index_access(prompts, folders)
+}
+
 impl OperatorRouting for OperatorConfig {
     fn judge(&self, ecosystem: EcosystemId, project: Option<&Path>) -> OperatorRoute {
         let oracle = &self.oracle;
-        let found = match ecosystem {
-            EcosystemId::Pypi => return python::route(oracle, project),
-            EcosystemId::Dart => return packages::dart_route(oracle),
-            EcosystemId::Bundler => return packages::bundler_route(oracle, project),
-            EcosystemId::Composer => return packages::composer_route(oracle, project),
-            EcosystemId::Maven => return jvm::maven_route(oracle, project),
-            EcosystemId::Gradle => jvm::gradle_operator(oracle),
+        match ecosystem {
+            EcosystemId::Pypi => python::route(oracle, project),
+            EcosystemId::Dart => packages::dart_route(oracle),
+            EcosystemId::Bundler => packages::bundler_route(oracle, project),
+            EcosystemId::Composer => packages::composer_route(oracle, project),
+            EcosystemId::Maven => jvm::maven_route(oracle, project),
+            EcosystemId::Gradle => jvm::gradle_route(oracle),
             // The Cargo, npm, Deno and NuGet parsers read the operator's configuration
             // themselves, Go applies `GOPRIVATE` and `GOPROXY` at lookup, and the others have
             // no setting that moves their registry.
@@ -771,9 +866,8 @@ impl OperatorRouting for OperatorConfig {
             | EcosystemId::Swift
             | EcosystemId::GithubActions
             | EcosystemId::GitlabCi
-            | EcosystemId::PreCommit => None,
-        };
-        route_of(found, || None)
+            | EcosystemId::PreCommit => OperatorRoute::Default,
+        }
     }
 }
 

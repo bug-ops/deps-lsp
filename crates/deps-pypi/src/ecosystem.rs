@@ -23,7 +23,7 @@ use deps_core::{
 use deps_core::ecosystem::{DynamicWatch, DynamicWatchScope};
 use deps_core::operator_routing::UnreadSource;
 use deps_core::operator_routing::pip_files::{PipIncludes, PipOrigin, PipSource};
-use deps_core::operator_routing::{IndexReach, OperatorRoute};
+use deps_core::operator_routing::{IndexReach, OperatorRoute, PublicIndex};
 use deps_core::parser::DependencySource;
 use deps_core::policy_config::{AtomicToggle, NativeCooldownMode};
 
@@ -190,6 +190,40 @@ impl PypiEcosystem {
         }
     }
 
+    /// Registers the index or search `route` sends packages to.
+    fn operator_target(&self, route: &OperatorRoute) -> OperatorTarget {
+        let ecosystem = deps_core::EcosystemId::Pypi;
+        match route {
+            OperatorRoute::Index(index) => OperatorTarget {
+                index: PypiRegistry::register_operator_index(
+                    &self.registry,
+                    index,
+                    &self.policy,
+                    self.operator_routes.index_reporter(ecosystem, index),
+                )
+                .map(|key| (key, PypiIndexRoute::ReplacesPublic)),
+                reaches: index.reaches().collect(),
+            },
+            OperatorRoute::Search(search) => {
+                let index_route = match search.public() {
+                    PublicIndex::Member => PypiIndexRoute::SupplementsPublic,
+                    PublicIndex::Absent => PypiIndexRoute::ReplacesPublic,
+                };
+                OperatorTarget {
+                    index: PypiRegistry::register_operator_search(
+                        &self.registry,
+                        search,
+                        &self.policy,
+                        |member| self.operator_routes.index_reporter(ecosystem, member),
+                    )
+                    .map(|key| (key, index_route)),
+                    reaches: search.reaches().collect(),
+                }
+            }
+            OperatorRoute::Default | OperatorRoute::NotPublic(_) => OperatorTarget::default(),
+        }
+    }
+
     /// Applies the operator's settings, and the index declarations the parser does not read, to
     /// the dependencies that would ask pypi.org.
     ///
@@ -249,27 +283,12 @@ impl PypiEcosystem {
         let ecosystem = deps_core::EcosystemId::Pypi;
         let route = self.operator_routes.judge_manifest(ecosystem, uri);
         let setting = route.setting();
-        let operator_index = match &route {
-            OperatorRoute::Index(index) => PypiRegistry::register_operator_index(
-                &self.registry,
-                index,
-                &self.policy,
-                self.operator_routes.index_reporter(ecosystem, index),
-            ),
-            OperatorRoute::Default | OperatorRoute::NotPublic(_) => None,
-        };
+        let target = self.operator_target(&route);
         let unread = self.unread_declarations(kind, content, uri);
-        let moves = |reach: IndexReach| match &route {
-            OperatorRoute::Index(index) => index.reaches().any(|found| found == reach),
-            OperatorRoute::Default | OperatorRoute::NotPublic(_) => false,
-        };
-        let movable = match &route {
-            OperatorRoute::Index(index) => index.reaches().any(|reach| reads(reach, kind)),
-            OperatorRoute::Default | OperatorRoute::NotPublic(_) => false,
-        };
+        let movable = target.reaches.iter().any(|reach| reads(*reach, kind));
         // Pipenv's mirror takes the place of pypi.org even where a Pipfile names it.
-        let replaces_public_sources =
-            moves(IndexReach::Pipenv) && matches!(kind, PypiManifestKind::Pipfile);
+        let replaces_public_sources = target.reaches.contains(&IndexReach::Pipenv)
+            && matches!(kind, PypiManifestKind::Pipfile);
         let mut unresolved_by_setting = false;
         let mut held_by_unread = false;
         let mut looked_up_publicly = false;
@@ -289,7 +308,7 @@ impl PypiEcosystem {
             } else {
                 default_source && dependency.index_declaration == IndexDeclaration::Silent
             };
-            if let Some(key) = &operator_index
+            if let Some((key, index_route)) = &target.index
                 && movable
                 && declarable
                 && declared == IndexDeclaration::Silent
@@ -300,7 +319,7 @@ impl PypiEcosystem {
                         index: key.clone(),
                         mirrors_public_registry: false,
                     };
-                    dependency.index_route = Some(PypiIndexRoute::ReplacesPublic);
+                    dependency.index_route = Some(*index_route);
                 } else {
                     dependency.source = DependencySource::UnresolvedRepository;
                     held_by_unread = true;
@@ -436,6 +455,15 @@ const fn reads(reach: IndexReach, kind: PypiManifestKind) -> bool {
             false
         }
     }
+}
+
+/// Where an operator's settings move a plain dependency.
+#[derive(Default)]
+struct OperatorTarget {
+    /// The registered index or search and how hover describes it.
+    index: Option<(String, PypiIndexRoute)>,
+    /// The manifests those settings reach.
+    reaches: Vec<IndexReach>,
 }
 
 /// How a source reaches pypi.org.

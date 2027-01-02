@@ -231,7 +231,8 @@ the lookup. It gets a [note](ecosystems/pypi.md#indexes-declared-in-other-files)
 
 <a id="operator-index"></a>**Your own index or mirror.** When your settings do nothing but replace a
 public registry with one index, `deps-cli` and `deps-lsp` ask that index for versions instead of
-leaving the packages unchecked:
+leaving the packages unchecked. For PyPI they also search
+[several indexes](ecosystems/pypi.md#several-indexes):
 
 | Ecosystem | Setting | Details |
 |---|---|---|
@@ -240,12 +241,15 @@ leaving the packages unchecked:
 | Composer | your global `config.json` | [Composer](ecosystems/composer.md#your-own-mirror) |
 | Bundler | a mirror for rubygems.org | [Bundler](ecosystems/bundler.md#your-own-mirror) |
 | Maven | `settings.xml` mirror, `MAVEN_REPO_CENTRAL` | [Maven](ecosystems/maven-gradle.md#your-own-mirror) |
+| Gradle | `DEPS_LSP_GRADLE_MIRROR` | [Gradle](ecosystems/maven-gradle.md#gradle-mirror) |
 
-Gradle has no such setting. In [`deps-mcp`](mcp.md#your-own-index), only `resolve_latest` queries
-these indexes.
+[`deps-mcp`](mcp.md#your-own-index) is narrower. Only its `resolve_latest` queries your index, and
+only a single one without a login. It does not search several indexes and does not use the Gradle
+variable.
 
-- The URL must use `https`, with no user name or password, query, fragment or `$`.
-- Access is anonymous: no credentials are read or sent, and a redirect to another origin is refused.
+- The URL must use `https`, with no query, fragment or `$`. A user name and password in the URL are
+  used as the [login](#operator-index-logins); `PUB_HOSTED_URL` must not contain them.
+- A login goes only to the index's own `https` origin, and a redirect to another origin is refused.
 - These packages are not sent to OSV, so they appear in the "registry not verified as a public
   mirror" note and `--fail-on unchecked` fails on them.
 - `update` cannot apply the release cooldown when the index reports no publish date, and says so
@@ -255,11 +259,138 @@ If the index gives no data, the notice says which setting named it:
 
 ```text
 the PyPI index set by PIP_INDEX_URL returned no data for at least one package, which was not checked
-the PyPI index set by PIP_INDEX_URL refused anonymous access (credentials are not used), so packages were not checked
+the PyPI index set by PIP_INDEX_URL refused access and no credentials for it were found, so packages were not checked
+the PyPI index set by PIP_INDEX_URL rejected the credentials found for it, so packages were not checked
+the PyPI index set by PIP_INDEX_URL rejected the user name or token in its URL, sent without a password because none was found, so packages were not checked
+the login for the PyPI index set by PIP_INDEX_URL could not be read (netrc or keyring), so packages were not checked
 ```
+
+When `deps-cli` finds no login and did not ask the keyring that pip and PDM use by default, the
+"no credentials" and "user name or token" messages end with
+`set PIP_KEYRING_PROVIDER=subprocess to use it`. See
+[Keyring](#operator-index-keyring).
 
 In the editor, public name search follows the operator's registry settings; see
 [Package-Name Completion](cross-ecosystem/conventions.md#package-name-completion).
+
+<a id="operator-index-logins"></a>
+
+### Logins for your own index
+
+If your index asks for a password, `deps-cli` and `deps-lsp` send the login your tools already use.
+Often there is nothing to configure: with this `~/.netrc`, the command below reads your private
+index.
+
+```text
+machine pypi.corp.example
+login ci-reader
+password <token>
+```
+
+```bash
+PIP_INDEX_URL=https://pypi.corp.example/simple deps-cli check requirements.txt
+```
+
+Logins are sent only to indexes that your own settings name. An index declared in a project file
+gets none. `deps-mcp` sends none at all.
+
+The first source that has a login wins:
+
+1. a user name and password in the index URL (`https://user:password@host/simple`);
+2. the tool's own settings: `UV_INDEX_<NAME>_USERNAME` and `UV_INDEX_<NAME>_PASSWORD` for a named
+   uv index; `PDM_PYPI_USERNAME` and `PDM_PYPI_PASSWORD` for PDM's default index, and
+   `pypi.username`, `pypi.password` and `pypi.<name>.username`/`password` in your PDM
+   configuration;
+3. netrc;
+4. the `keyring` program.
+
+| Index set by | URL | netrc | keyring |
+|---|---|---|---|
+| pip, uv, PDM | yes | yes | yes |
+| Pipenv, `DEPS_LSP_GRADLE_MIRROR` | yes | yes | no |
+| Composer, Bundler, Maven | yes | no | no |
+| Dart (`PUB_HOSTED_URL`) | no | no | no |
+
+Credential stores of other tools, such as Maven's `<servers>`, Composer's `auth.json`,
+`BUNDLE_<HOST>` variables, `pub` tokens and `uv auth`, are not read.
+
+**A URL with a user name only**, such as `https://ci-reader@host/simple`, takes the password from a
+netrc entry (the `default` entry included) only when that entry's `login` is the same user.
+Otherwise it comes from `keyring`, and the name is sent with an empty password when neither has one.
+pip and PDM would also take an entry for another user; these tools do not.
+
+**netrc** is `~/.netrc` (`~/_netrc` on Windows), or the file `NETRC` names, which must be an
+absolute path outside the project. When the file cannot be read or parsed, the index is asked
+without a login. A [uv search](ecosystems/pypi.md#several-indexes) makes no request instead.
+
+Two settings that name the same URL with different logins leave the packages unchecked. A login in
+a public PyPI URL is ignored and never sent.
+
+**A configuration file beside your project.** A variable (`XDG_CONFIG_HOME`, `PIP_CONFIG_FILE`,
+`UV_CONFIG_FILE`, `APPDATA` or `LOCALAPPDATA`) can point at a file that lies under the highest folder
+above a checked project, short of your home directory and the filesystem root. An index that only
+such a file names gets only logins tied to its host:
+
+- the login written in that file or in the index URL;
+- the netrc `machine` entry for the host, never the `default` entry;
+- `keyring` entries under the index URL and `host[:port]`, not `pdm-pypi-<name>`.
+
+`UV_INDEX_<NAME>_*` and `PDM_PYPI_*` login variables are not used for it. Name the same index in an
+environment variable to get every login source.
+
+**A refused login.** An index can answer `401` for a single package, so one refusal does not stop the
+others:
+
+- a refused package is not asked again for 5 minutes;
+- after 3 refused packages within 5 minutes, the login is paused for the whole index for 5 minutes,
+  then tried with one request;
+- until the index gives a first answer other than `401` or a server error, at most 3 requests carry
+  the login and the rest wait. A slow index can leave some packages unchecked in one `deps-cli` run.
+
+An index that refuses 3 or more packages to a valid login is therefore checked only in part, with
+the "rejected the credentials" notice.
+
+<a id="operator-index-keyring"></a>
+
+#### Keyring
+
+`keyring` is the Python command-line program that pip and uv can also use. It must be on your
+`PATH`.
+
+| Index set by | `keyring` is asked when |
+|---|---|
+| pip | `PIP_KEYRING_PROVIDER` or `keyring-provider` in your `pip.conf` is `subprocess`, `import` or `auto`. With nothing set, only `deps-lsp` asks it |
+| PDM | pip's setting applies (`PIP_KEYRING_PROVIDER` or `keyring-provider` in your `pip.conf`). With nothing set, only `deps-lsp` asks it |
+| uv | `UV_KEYRING_PROVIDER` or `keyring-provider` in your `uv.toml` is `subprocess`, `import` or `auto`. With nothing set, never |
+
+`deps-cli` cannot answer a password prompt, so it skips the default use. To use keyring in CI or in
+a terminal, turn it on:
+
+```bash
+PIP_KEYRING_PROVIDER=subprocess PIP_INDEX_URL=https://pypi.corp.example/simple \
+  deps-cli check requirements.txt
+```
+
+A project file can turn keyring off, never on. uv's `authenticate = "never"` sends no login, and
+`"always"` without a login sends no request.
+
+- **When it is asked.** For pip and PDM, only after the index answers `401`. A user name or token
+  in the URL is first sent with an empty password. For uv, before the request, for a user name
+  without a password and under `authenticate = "always"`.
+- **Under which names.** The index URL, then `host[:port]`, and for PDM also `pdm-pypi-<name>`.
+  A lookup without a user name needs a `keyring` that supports `--mode=creds`.
+- **Which program.** The first `keyring` on `PATH` outside your project folders and their virtual
+  environments.
+- **Environment.** The program gets your home, locale and session variables, the proxy and
+  certificate variables and `PYTHON_KEYRING_BACKEND`. Other variables, `PYTHONPATH` and
+  `VIRTUAL_ENV` included, are not passed.
+- **Waiting.** A prompt can stay open for up to 2 minutes. A check that cannot wait that long
+  reports that the login could not be read, and a later one uses the answer.
+- **Retries.** After "no entry", `keyring` is asked again in 5 minutes, then at doubling intervals
+  up to 1 hour. A refused unlock prompt is not repeated until restart, and after 5 runs in a row
+  without an accepted login no more are started until restart. When the index refuses a `keyring`
+  login, the program runs again, at most once every 5 minutes.
+- **Offline.** `keyring` is not started.
 
 ### GitHub token in CI
 
